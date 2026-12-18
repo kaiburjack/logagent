@@ -1367,8 +1367,9 @@ static void test_mem_eq(void)
 static void test_mem_find(void)
 {
     for (size_t pad = 0; pad < 16; pad++) {
-        for (size_t n = 0; n <= 70; n++) {
-            char *block = malloc(pad + n + 1);
+        for (size_t n = 0; n <= 196; n++) {
+            size_t bytes = pad + n;
+            char *block = malloc(bytes ? bytes : 1);
             CHECK(block != nullptr);
             if (!block)
                 return;

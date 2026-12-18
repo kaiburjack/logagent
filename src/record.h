@@ -71,13 +71,15 @@ typedef struct {
 
 static_assert(LOG_SEV_FATAL < 8, "record severity fits in three bits");
 
+static constexpr uint32_t RECORD_WIDE_SEQ = (1u << 24) - 1;
+
 typedef struct {
     uint64_t     ts_ns;
-    uint64_t     seq;
     source      *src;
+    uint32_t     seq : 24;
+    uint32_t     extra : 8;
     uint32_t     read_ms;
     uint32_t     msg_len;
-    uint32_t     footprint;
     uint8_t      refs;
     uint8_t      field_count;
     log_stream   stream : 1;
@@ -123,14 +125,28 @@ static inline uint32_t record_stamp(uint64_t ns)
     return (uint32_t)((ns * 0x9e3779b97f4a7c15ull) >> 32);
 }
 
-static inline size_t record_footprint(const record *r)
+// The message is followed by [extended size] fields [origin] [64-bit sequence].
+// The size counts everything after the message, including the size word itself.
+static inline size_t record_extra(const record *r)
 {
-    return r->footprint;
+    return r->extra == UINT8_MAX ? load_u32(r->msg + r->msg_len) : r->extra;
+}
+
+static inline const char *record_blob(const record *r)
+{
+    return r->msg + r->msg_len + (r->extra == UINT8_MAX ? sizeof(uint32_t) : 0);
 }
 
 static inline size_t record_blob_len(const record *r)
 {
-    return r->footprint - sizeof(*r) - r->msg_len - (r->has_origin ? sizeof(record_origin) : 0);
+    return record_extra(r) - (r->extra == UINT8_MAX ? sizeof(uint32_t) : 0) -
+           (r->has_origin ? sizeof(record_origin) : 0) -
+           (r->seq == RECORD_WIDE_SEQ ? sizeof(uint64_t) : 0);
+}
+
+static inline size_t record_footprint(const record *r)
+{
+    return sizeof(*r) + r->msg_len + record_extra(r);
 }
 
 static inline uint8_t record_value_index(const record *r)
@@ -143,7 +159,7 @@ static inline record_origin record_origin_of(const record *r)
     if (!r->has_origin)
         return (record_origin){ .stamp = record_stamp(r->ts_ns), .line_count = 1 };
     record_origin origin;
-    memcpy(&origin, r->msg + r->msg_len + record_blob_len(r), sizeof(origin));
+    memcpy(&origin, record_blob(r) + record_blob_len(r), sizeof(origin));
     return origin;
 }
 

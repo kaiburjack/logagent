@@ -4045,7 +4045,7 @@ in bytes.
   request buffer is a large *allocation* but barely any resident memory,
   faulted in only as used.
 
-On a 64-bit build each queued record takes 40 bytes plus the message, field
+On a 64-bit build each queued record takes 32 bytes plus the message, field
 names, values and their lengths, before allocator rounding. Add 16 bytes once
 if the record has multiple lines or goes to Cloud Logging or to Elasticsearch
 with `document_ids: true`. The longest field name or value in the record
@@ -4056,6 +4056,12 @@ The source file holds the table pointer once. A repeated last value, such as a
 logger name, can also live in the table. If the remaining values and lengths
 take 16 to 31 bytes, a matching record can store a single byte for all its
 fields. The table reserves 1 KiB per pipeline for these combinations.
+
+An individual source adds eight bytes per record once its sequence number
+reaches 16,777,215. If all data after the message totals 255 bytes or more,
+add four bytes for its length. The message itself can be long without
+incurring this charge.
+
 When a queue drains, the next burst reuses the start of its array of record
 pointers.
 

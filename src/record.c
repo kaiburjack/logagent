@@ -361,8 +361,12 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
         }
     }
 
-    bool   origin    = spec->end_offset || spec->stamp_ns || spec->line_count > 1;
-    size_t footprint = sizeof(record) + spec->msg_len + blob + (origin ? sizeof(record_origin) : 0);
+    bool   origin   = spec->end_offset || spec->stamp_ns || spec->line_count > 1;
+    bool   wide_seq = spec->seq >= RECORD_WIDE_SEQ;
+    size_t extra    = blob + (origin ? sizeof(record_origin) : 0) + (wide_seq ? sizeof(uint64_t) : 0);
+    if (extra >= UINT8_MAX)
+        extra += sizeof(uint32_t);
+    size_t footprint = sizeof(record) + spec->msg_len + extra;
     if (footprint > UINT32_MAX)
         return nullptr;
     record *r = block_take(footprint);
@@ -370,11 +374,11 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
         return nullptr;
 
     r->ts_ns           = spec->ts_ns;
-    r->seq             = spec->seq;
+    r->seq             = (wide_seq ? RECORD_WIDE_SEQ : (uint32_t)spec->seq) & RECORD_WIDE_SEQ;
+    r->extra           = extra >= UINT8_MAX ? UINT8_MAX : (uint8_t)extra;
     r->src             = src;
     r->read_ms         = spec->read_ms;
     r->msg_len         = (uint32_t)spec->msg_len;
-    r->footprint       = (uint32_t)footprint;
     r->has_origin      = origin;
     r->refs            = 1;
     r->field_count     = (uint8_t)spec->field_count;
@@ -397,21 +401,28 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
     }
 
     record_copy_message(r->msg, spec->msg, spec->msg_len);
+    char *fields = r->msg + spec->msg_len;
+    if (extra >= UINT8_MAX) {
+        uint32_t bytes = (uint32_t)extra;
+        memcpy(fields, &bytes, sizeof(bytes));
+        fields += sizeof(bytes);
+    }
     if (row >= 0)
-        r->msg[spec->msg_len] = (char)row;
+        *fields = (char)row;
     else if (pack)
-        memcpy(r->msg + spec->msg_len, packed, blob);
+        memcpy(fields, packed, blob);
     else if (spec->field_count)
-        store_fields(r->msg + spec->msg_len, spec->fields, spec->field_count, width, keys != nullptr,
-                     shared_tail);
+        store_fields(fields, spec->fields, spec->field_count, width, keys != nullptr, shared_tail);
     if (origin) {
         record_origin data = {
             .end_offset = spec->end_offset,
             .stamp      = record_stamp(spec->stamp_ns ? spec->stamp_ns : spec->ts_ns),
             .line_count = spec->line_count ? spec->line_count : 1,
         };
-        memcpy(r->msg + spec->msg_len + blob, &data, sizeof(data));
+        memcpy(fields + blob, &data, sizeof(data));
     }
+    if (wide_seq)
+        memcpy((char *)r + footprint - sizeof(spec->seq), &spec->seq, sizeof(spec->seq));
 
     source_ref(src);
     g_live_bytes += footprint;
@@ -448,8 +459,13 @@ uint16_t record_key_lengths(const record *r)
 
 static void record_drop(record *r, bool settle)
 {
-    if (settle)
-        source_ack(r->src, r->seq);
+    size_t footprint = record_footprint(r);
+    if (settle) {
+        uint64_t seq = r->seq;
+        if (seq == RECORD_WIDE_SEQ)
+            seq = load_u64((char *)r + footprint - sizeof(seq));
+        source_ack(r->src, seq);
+    }
     if (r->shared_keys && --r->src->key_users == 0) {
         record_keys *keys = r->src->field_keys;
         r->src->field_keys = nullptr;
@@ -460,7 +476,6 @@ static void record_drop(record *r, bool settle)
         }
     }
     source_release(r->src);
-    size_t footprint = record_footprint(r);
     g_live_bytes -= footprint;
     g_live_count--;
     block_give(r, footprint);
@@ -485,7 +500,7 @@ void record_abandon(record *r)
 void record_fields_begin(const record *r, record_field_iter *it)
 {
     const value_row *row = record_row(r);
-    it->p     = row ? row->data : r->msg + r->msg_len;
+    it->p     = row ? row->data : record_blob(r);
     it->end   = it->p + (row ? row->len : record_blob_len(r));
     it->width = r->field_width;
     it->keys  = r->shared_keys ? r->src->field_keys->names : nullptr;

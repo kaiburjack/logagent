@@ -546,11 +546,16 @@ int buf_append_json_escaped(buf *b, const char *s, size_t n)
 
 static constexpr size_t BLOCK = sizeof(block16);
 
+static inline lanes16 block16_matches(const char *p, lanes16 needle)
+{
+    block16 in;
+    memcpy(in.b, p, sizeof(in.b));
+    return (lanes16)(in.v == needle);
+}
+
 static inline size_t block16_find(const char *p, lanes16 needle)
 {
-    block16 in, hit;
-    memcpy(in.b, p, sizeof(in.b));
-    hit.v = (lanes16)(in.v == needle);
+    block16 hit = { .v = block16_matches(p, needle) };
     if (hit.w[0])
         return swar_first(hit.w[0]);
     if (hit.w[1])
@@ -565,7 +570,17 @@ const char *mem_find(const char *s, int c, size_t n)
     if (n >= BLOCK) {
         const lanes16 needle = { want, want, want, want, want, want, want, want,
                                  want, want, want, want, want, want, want, want };
-        size_t        i      = 0;
+        size_t i = 0;
+        // Skip four blocks per test until one contains a hit, then search in order.
+        while (n - i >= 4 * BLOCK) {
+            block16 hit;
+            hit.v = block16_matches(s + i, needle) | block16_matches(s + i + BLOCK, needle) |
+                    block16_matches(s + i + 2 * BLOCK, needle) |
+                    block16_matches(s + i + 3 * BLOCK, needle);
+            if (hit.w[0] | hit.w[1])
+                break;
+            i += 4 * BLOCK;
+        }
         for (; n - i >= BLOCK; i += BLOCK) {
             size_t at = block16_find(s + i, needle);
             if (at < BLOCK)

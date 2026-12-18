@@ -67,7 +67,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     httplog_val slot[HTTPLOG_COUNT] = { 0 };
     field_mask  mask                = httplog_slots(r, slot);
 
-    const char *blob     = r->msg + r->msg_len;
+    const char *blob     = record_blob(r);
     const char *blob_end = blob + record_blob_len(r);
 
     uint32_t taken = 0;

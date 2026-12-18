@@ -102,7 +102,7 @@ encoded bytes. The redactor computes a minimum length from the configured rules.
 a structured field's name separately, so a secret field with a one-byte value is still masked.
 
 **Queued records keep only the origin data their destinations need.** On a 64-bit build the
-header occupies 40 bytes. The field count and reference count each fit in one byte. The pipeline
+header occupies 32 bytes. The field count and reference count each fit in one byte. The pipeline
 can attach up to 128 fields and send the record to eight sinks. Two more bytes hold the stream,
 severity, flags and the number of bytes used for each field length. The last selected sink
 takes the original reference. Each additional sink needs one more reference.
@@ -110,10 +110,15 @@ takes the original reference. Each additional sink needs one more reference.
 Cloud Logging and Elasticsearch with document IDs need the original end offset and a hash
 of the input timestamp to distinguish entries across restarts. The pipeline checks the selected
 destinations on each record. If any needs an ID, or the record spans multiple lines, a 16-byte
-block after the fields holds the offset, hash and line count. The sequence number for
-acknowledgements always stays in the header. Each record stores its allocation size so queues
-can charge and release it without consulting the current routes. Loki and OTLP estimate request
+block after the fields holds the offset, hash and line count. Loki and OTLP estimate request
 sizes independently of the optional block.
+
+The header reserves 24 bits for the source sequence number. From sequence 16,777,215
+onwards, the record stores the full 64-bit number at the end. Acknowledgements use the
+original sequence even if the source has since been repositioned. The remaining byte
+stores the size of everything after the message. At 255 bytes or more, a four-byte
+size immediately after the message includes its own length. The queue can therefore
+account for a record without walking its fields or consulting the current routes.
 
 **Queued records can share field names and values.** Each pipeline can hold one
 table with up to 512 bytes of length-prefixed names. Records with at least two plain keys and

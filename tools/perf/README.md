@@ -583,6 +583,37 @@ on the repeated values. With 65,536 queued records in `drills/queued.py`,
 plain text used the same live bytes and both JSON inputs used 1,028
 extra bytes for the table. Median RSS changed by at most 8 KiB.
 
+The next comparison starts with the shared values and per-chunk updates
+above. Of 6,506 user-space samples on 2.7 million Spring lines, 22.8%
+were in Snappy, 10.8% in record construction and 4.5% in `mem_find`.
+The new build reuses bytes from the Snappy match search for the next
+hash, scans four 16-byte blocks at a time for delimiters, and uses a
+byte loop for the short gaps in Spring headers. The common record header
+shrinks from 40 to 32 bytes.
+
+These are arm64 glibc medians with the same four-round backlog drill
+and eight side-by-side runs as above. In each pair at 30,000 lines/s,
+the new agent used less CPU time and had lower peak RSS.
+
+| Spring input | CPU before | CPU after | Peak RSS before | Peak RSS after |
+|---|---:|---:|---:|---:|
+| 1.2 million queued lines on disk | 344.1 ms | 324.0 ms | 5,414 KiB | 5,088 KiB |
+| 300,000 lines at 30,000/s | 107.8 ms | 102.6 ms | 5,414 KiB | 5,158 KiB |
+
+CPU time changed by at most 0.6% on the other four inputs. Callgrind
+counted more instructions on 60,000 Spring lines, from 285.7 to 291.2
+million. The CPU timings are specific to this machine. All 40 compressed
+requests in the single-file comparison matched byte for byte.
+
+At 16,384 Spring records behind a stalled receiver, live bytes fell from
+1,789,635 to 1,658,563 and median RSS from 5,704 to 5,504 KiB. With
+65,536 queued records, each input to `drills/queued.py --rounds 3`
+saved 512 KiB of live storage. Median RSS fell from 9,244 to 8,212 KiB
+for plain text and from 13,360 to 12,340 KiB for twelve JSON fields.
+Five JSON fields stayed in the same allocator size class and median RSS
+changed by 8 KiB. Large field sets and long-lived sources can require
+extra length or sequence bytes as described in [the design](../../docs/design.md).
+
 ## experiments/
 
 Changes measured but not taken, each with what it is waiting on.

@@ -141,6 +141,9 @@ static void test_short_literals(void)
         memset(data + 80 + match, 0xff, 16);
         round_trip("match followed by a mismatch", data, 96 + match);
         round_trip("match at the input margin", data, 80 + match);
+        memcpy(data + 80 + match, data + 1, 16);
+        round_trip("another match just inside the search limit", data, 96 + match);
+        round_trip("another match just outside the search limit", data, 95 + match);
     }
 
     for (size_t lit = 1; lit <= 20; lit++) {

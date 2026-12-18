@@ -391,7 +391,7 @@ static void test_record_accounting(void)
     }
     CHECK_U64(record_live_bytes(), sizeof(record) + 10);
     CHECK_U64(record_footprint(r), sizeof(record) + 10);
-    CHECK(record_footprint(r) <= 40 + spec.msg_len);
+    CHECK(record_footprint(r) <= 32 + spec.msg_len);
     CHECK(!r->has_origin);
     CHECK_U64(record_origin_of(r).line_count, 1);
     CHECK_U64(record_origin_of(r).stamp, record_stamp(spec.ts_ns));
@@ -411,6 +411,72 @@ static void test_record_accounting(void)
     }
     CHECK_U64(record_live_bytes(), 0);
     CHECK_U64(s->safe_offset, 20);
+    source_release(s);
+}
+
+static void test_record_extended_sizes_and_sequences(void)
+{
+    uint64_t before = record_live_bytes();
+    source  *s = make_source(8);
+    s->ring_head = s->ring_tail = RECORD_WIDE_SEQ - 1;
+    char value[256];
+    memset(value, 'x', sizeof(value));
+    log_field field = { "k", 1, value, 0 };
+    record_spec spec = { .src = s, .msg = "odd", .msg_len = 3, .fields = &field, .field_count = 1 };
+    record *rows[4];
+    size_t held = 0;
+    for (unsigned i = 0; i < _Countof(rows); i++) {
+        spec.end_offset = 100 + i;
+        CHECK(source_track(s, spec.end_offset, &spec.seq));
+        // Cross the size escape with a wide sequence and an unaligned origin.
+        size_t tail = 253 + i;
+        size_t blob = tail - sizeof(record_origin) - (i ? sizeof(uint64_t) : 0);
+        field.val_len = (uint32_t)blob - 3;
+        record *r = rows[i] = record_new(&spec);
+        CHECK(r != nullptr);
+        if (!r)
+            continue;
+        size_t bytes = sizeof(record) + spec.msg_len + tail + (tail >= 255 ? sizeof(uint32_t) : 0);
+        held += bytes;
+        CHECK_U64(record_live_bytes(), before + held);
+        CHECK_U64(record_footprint(r), bytes);
+        CHECK_U64(record_blob_len(r), blob);
+        CHECK_U64(record_origin_of(r).end_offset, spec.end_offset);
+        record_field_iter it;
+        log_field got = { 0 };
+        record_fields_begin(r, &it);
+        CHECK(record_field_next(&it, &got));
+        CHECK_MEM(got.key, got.key_len, "k");
+        CHECK(got.val_len == field.val_len && memcmp(got.val, value, got.val_len) == 0);
+        CHECK(!record_field_next(&it, &got));
+    }
+    record_release(rows[3]);
+    record_release(rows[1]);
+    CHECK_U64(s->safe_offset, 0);
+    record_release(rows[0]);
+    CHECK_U64(s->safe_offset, 101);
+    record_release(rows[2]);
+    CHECK_U64(s->safe_offset, 103);
+    // A record from before a seek must not acknowledge the new entry with the
+    // same low sequence bits.
+    spec.field_count = 0;
+    spec.end_offset = 0;
+    CHECK(source_track(s, 104, &spec.seq));
+    record *old = record_new(&spec);
+    source_seek(s, 0);
+    s->ring_head = s->ring_tail = spec.seq + (UINT64_C(1) << 32);
+    CHECK(source_track(s, 20, &spec.seq));
+    record *fresh = record_new(&spec);
+    CHECK(old && fresh);
+    if (fresh) {
+        CHECK_U64(record_blob_len(fresh), 0);
+        CHECK_U64(record_footprint(fresh), sizeof(record) + spec.msg_len + sizeof(uint64_t));
+    }
+    record_release(old);
+    CHECK_U64(s->safe_offset, 0);
+    record_release(fresh);
+    CHECK_U64(s->safe_offset, 20);
+    CHECK_U64(record_live_bytes(), before);
     source_release(s);
 }
 
@@ -1358,6 +1424,7 @@ static void test_record_shared_value_rows(void)
 {
     uint64_t     before = record_live_bytes();
     source      *a = make_source(8), *b = make_source(8);
+    b->ring_head = b->ring_tail = UINT64_C(1) << 34;
     record_keys *keys = nullptr;
     char         value[29];
     log_field fields[] = {
@@ -1409,6 +1476,8 @@ static void test_record_shared_value_rows(void)
             CHECK(!record_field_next(&it, &field));
             record_release(r);
         }
+        CHECK_U64(a->safe_offset, 100 * len + 1);
+        CHECK_U64(b->safe_offset, 100 * len + 3);
         CHECK_U64(record_live_bytes(), before);
     }
     source_release(a);
@@ -1530,7 +1599,8 @@ static void test_record_header_limits(void)
     CHECK(r != nullptr);
     if (r) {
         CHECK(r->has_origin);
-        CHECK_U64(record_footprint(r), sizeof(record) + record_blob_len(r) + sizeof(record_origin));
+        CHECK_U64(record_footprint(r), sizeof(record) + sizeof(uint32_t) + record_blob_len(r) +
+                                           sizeof(record_origin));
         CHECK_U64(r->ts_ns, spec.ts_ns);
         CHECK_U64(record_origin_of(r).end_offset, spec.end_offset);
         CHECK_U64(r->read_ms, spec.read_ms);
@@ -1808,6 +1878,7 @@ void suite_source(void)
     test_run("record/release-acks", test_record_release_acks);
     test_run("record/keeps-source-alive", test_record_keeps_source_alive);
     test_run("record/accounting", test_record_accounting);
+    test_run("record/extended-sizes-and-sequences", test_record_extended_sizes_and_sequences);
     test_run("record/cache", test_record_cache_keeps_blocks_for_the_next);
     test_run("source/a-program-is-made-again-for-its-own-pod",
              test_a_program_is_made_again_for_its_own_pod);

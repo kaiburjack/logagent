@@ -100,21 +100,27 @@ static char *emit_copy(char *op, size_t offset, size_t len)
 static constexpr size_t SN_MAX_OFFSET = 65535u;
 static_assert((SN_MAX_OFFSET & (SN_MAX_OFFSET + 1)) == 0, "a mask: one less than a power of two");
 
-static inline size_t match_length(const char *a, const char *b, size_t n)
+static inline size_t match_length(const char *a, const char *b, size_t n, uint32_t *next)
 {
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    static_assert(SN_INPUT_MARGIN >= 12, "a match starts with at least twelve bytes available");
     size_t i = 4;
-    do {
-        uint64_t diff = load_u64(a + i) ^ load_u64(b + i);
-        if (diff)
-            return i + ((size_t)__builtin_ctzll(diff) >> 3);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    while (i < SN_SPLIT_AT && n - i >= 12) {
+        uint64_t word = load_u64(a + i);
+        uint64_t diff = word ^ load_u64(b + i);
+        if (diff) {
+            // The next hash starts at the mismatch. Two overlapping words let us
+            // load all four bytes without waiting for the mismatch position.
+            unsigned off = (unsigned)__builtin_ctzll(diff) >> 3;
+            uint64_t hi  = load_u64(a + i + 4);
+            *next = (uint32_t)((off < 4 ? word : hi) >> (8 * (off & 3u)));
+            return i + off;
+        }
         i += 8;
-    } while (i < SN_SPLIT_AT && n - i >= 8);
-    return i + mem_same(a + i, b + i, n - i);
-#else
-    return 4 + mem_same(a + 4, b + 4, n - 4);
+    }
 #endif
+    i += mem_same(a + i, b + i, n - i);
+    *next = n - i > SN_INPUT_MARGIN ? load_u32(a + i) : 0;
+    return i;
 }
 
 [[gnu::always_inline]] static inline char *compress_block(char *op, const char *base, size_t n,
@@ -152,9 +158,10 @@ static inline size_t match_length(const char *a, const char *b, size_t n)
 
             op = emit_literal(op, next_emit, (size_t)(ip - next_emit), true);
 
+            uint32_t bytes;
             do {
                 const char *match_start = ip;
-                size_t matched = match_length(ip, candidate, (size_t)(ip_end - ip));
+                size_t matched = match_length(ip, candidate, (size_t)(ip_end - ip), &bytes);
                 ip += matched;
 
                 op        = emit_copy(op, (size_t)(match_start - candidate), matched);
@@ -163,11 +170,11 @@ static inline size_t match_length(const char *a, const char *b, size_t n)
                     goto remainder;
 
                 table[hash4(load_u32(ip - 1), shift)] = (uint16_t)(ip - 1 - base);
-                uint32_t cur = hash4(load_u32(ip), shift);
+                uint32_t cur = hash4(bytes, shift);
                 uint32_t at  = (uint32_t)(ip - base);
                 candidate    = ip - ((at - table[cur]) & SN_MAX_OFFSET);
                 table[cur]   = (uint16_t)at;
-            } while (candidate != ip && load_u32(ip) == load_u32(candidate));
+            } while (candidate != ip && bytes == load_u32(candidate));
 
             next_hash = hash4(load_u32(++ip), shift);
         }

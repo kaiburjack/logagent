@@ -980,7 +980,7 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
     size_t   ts_len = spring_timestamp(line, len, &ts_ns, &zoned);
     if (!ts_len)
         return false;
-    size_t i   = swar_skip_byte(line, ts_len, len, ' ');
+    size_t i   = skip_byte(line, ts_len, len, ' ');
     size_t lvl = i;
     while (i < len && line[i] >= 'A' && line[i] <= 'Z')
         i++;
@@ -988,14 +988,14 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
     if (i == lvl || !log_severity_parse(line + lvl, i - lvl, &sev))
         return false;
 
-    i          = swar_skip_byte(line, i, len, ' ');
+    i          = skip_byte(line, i, len, ' ');
     size_t pid = i;
     i          = skip_digits(line, i, len);
     if (i == pid)
         return false;
     size_t pid_end = i;
 
-    i = swar_skip_byte(line, i, len, ' ');
+    i = skip_byte(line, i, len, ' ');
     if (i + 3 > len || memcmp(line + i, "---", 3) != 0)
         return false;
     i += 3;
@@ -1003,7 +1003,7 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
     token braced[2];
     uint32_t nb = 0;
     while (nb < 2) {
-        size_t at = swar_skip_byte(line, i, len, ' ');
+        size_t at = skip_byte(line, i, len, ' ');
         if (at >= len || line[at] != '[')
             break;
         size_t close_at = swar_find_byte(line, at + 1, len, ']');
@@ -1026,7 +1026,7 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
     if (nb == 0)
         return false;
 
-    size_t logger = swar_skip_byte(line, i, len, ' ');
+    size_t logger = skip_byte(line, i, len, ' ');
     i             = swar_find_byte(line, logger, len, ' ');
     if (i == logger)
         return false;
