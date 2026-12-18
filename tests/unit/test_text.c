@@ -208,6 +208,20 @@ static void test_logfmt_repeated_key(void)
 
 static void test_logfmt_crlf(void)
 {
+    // The first CR is data. Only the second belongs to the separator.
+    static const text_mode modes[] = { TEXT_LOGFMT, TEXT_ISTIO, TEXT_GO };
+    for (unsigned i = 0; i < _Countof(modes); i++) {
+        parsed_line pl = run(modes[i], "id=7 msg=ok\r\r\n  detail");
+        CHECK(pl.matched && pl.lift_incomplete);
+        CHECK_MEM(pl.msg, pl.msg_len, "ok\r\r\n  detail");
+        pl = run(modes[i], "msg=ok id=7\r\r\n  detail");
+        CHECK(pl.matched && field_is(&pl, "id", "7\r"));
+        CHECK_MEM(pl.msg, pl.msg_len, "ok\r\n  detail");
+        pl = run(modes[i], "a=1 b=2\r\n  detail");
+        CHECK(pl.matched && field_is(&pl, "b", "2"));
+        CHECK_MEM(pl.msg, pl.msg_len, "a=1 b=2\r\n  detail");
+    }
+
     const char *const logs[] = {
         "method=GET response_code=200 route_name=\"-\"\r",
         "method=GET route_name=\"-\" response_code=200\r",

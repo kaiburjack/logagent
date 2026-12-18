@@ -971,6 +971,7 @@ static void test_editable_presets(void)
         "msg=\"hello\\nworld\" k1=foo k2=\"a\\\"b\"",
         "time=bad level=unknown msg=\"\" id=7", "k=1 k=2 msg=hello", "  k=1 k2=two",
         "level=info msg=top\r\n\tat App.run()\n  cause",
+        "id=7 msg=ok\r\r\n  detail", "msg=ok id=7\r\r\n  detail", "a=1 b=2\r\n  detail",
         "level=error msg=\"unterminated",
         "2026-08-25T14:07:21.21Z\tinfo\tFLAG: --concurrency=\"0\"",
         "2026-08-25T14:07:21.21Z\twarn\tads\tpush\tid=1 node=n",

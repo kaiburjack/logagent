@@ -521,15 +521,31 @@ bool text_project_logfmt(arena *scratch, const json_parse_config *cfg, const cha
     return true;
 }
 
+static bool logfmt_event(arena *scratch, const json_parse_config *cfg, const char *line,
+                         size_t len, parsed_line *out, bool probe)
+{
+    // Both scanners consume one trailing CR themselves. Pass the same
+    // physical line as the single-line path, even for a joined record.
+    const char *nl = mem_find(line, '\n', len);
+    size_t head = nl ? (size_t)(nl - line) : len;
+    bool ok = probe ? text_probe_logfmt_single(scratch, cfg, line, head, out)
+                    : parse_pairs(scratch, cfg, line, head, out, nullptr, 0);
+    if (!ok)
+        return false;
+    if (nl) {
+        // The raw fallback already includes the CR. A selected message
+        // needs the complete original separator appended to it.
+        if (out->msg + out->msg_len != nl)
+            head = without_cr(line, head);
+        append_detail(scratch, out, line, head, len);
+    }
+    return true;
+}
+
 static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, const char *line,
                               size_t len, parsed_line *out)
 {
-    size_t head = first_line(line, len);
-    if (!parse_pairs(scratch, cfg, line, head, out, nullptr, 0))
-        return false;
-    if (head < len)
-        append_detail(scratch, out, line, head, len);
-    return true;
+    return logfmt_event(scratch, cfg, line, len, out, false);
 }
 
 static bool looks_like_pairs(const char *s, size_t len)
@@ -2766,12 +2782,7 @@ bool text_probe_logfmt_single(arena *scratch, const json_parse_config *cfg, cons
 static bool probe_logfmt(arena *scratch, const json_parse_config *cfg, const char *s,
                          size_t len, parsed_line *out)
 {
-    size_t head = first_line(s, len);
-    if (!text_probe_logfmt_single(scratch, cfg, s, head, out))
-        return false;
-    if (head < len)
-        append_detail(scratch, out, s, head, len);
-    return true;
+    return logfmt_event(scratch, cfg, s, len, out, true);
 }
 
 static bool parse_istio_mode(arena *scratch, const json_parse_config *cfg, const char *line,
