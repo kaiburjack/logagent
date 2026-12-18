@@ -93,6 +93,8 @@ static void test_integers_of_every_length(void)
         { "1.0", false, 0 },
         { "1e3", false, 0 },
     };
+    json_key_prefix prefix;
+    CHECK(json_key_prefix_init(&prefix, "n", 1, true));
     for (size_t i = 0; i < _Countof(EDGE); i++) {
         json_value *v = parse(EDGE[i].text);
         CHECK(v != nullptr && v->kind == JSON_NUMBER);
@@ -101,6 +103,20 @@ static void test_integers_of_every_length(void)
         CHECK(v->u.num.is_int == EDGE[i].fits);
         if (EDGE[i].fits)
             CHECK(v->u.num.i == EDGE[i].want);
+
+        char             input[64];
+        json_scan        sc;
+        json_scan_member members[2];
+        uint32_t         count, matched;
+        snprintf(input, sizeof(input), "{\"n\":%s}", EDGE[i].text);
+        CHECK(json_scan_begin(&sc, &g_arena, input, strlen(input)));
+        CHECK(json_scan_prefixed(&sc, members, 2, &count, &prefix, 1, &matched) == 0);
+        CHECK_U64(count, 1);
+        CHECK_U64(matched, 1);
+        CHECK(members[0].val.kind == JSON_NUMBER && members[0].val.is_int == EDGE[i].fits);
+        if (EDGE[i].fits)
+            CHECK(members[0].val.i == EDGE[i].want);
+        CHECK_MEM(members[0].val.s, members[0].val.len, EDGE[i].text);
     }
 }
 

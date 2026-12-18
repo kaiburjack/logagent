@@ -27,7 +27,7 @@ def message(shape, line, container):
             % (line, container, suffix))
 
 
-def generate(root, shape, lines):
+def generate(root, shape, lines, files=FILES):
     batching = "batch_entries: 1000\n    batch_timeout: 100ms"
     if shape == "bursts":
         batching = "queue_records: 262144\n    batch_entries: 1024\n    batch_timeout: 10ms"
@@ -49,7 +49,7 @@ sinks:
 routes:
   - {{ match: {{}}, sinks: [loki] }}
 """)
-    for i in range(FILES):
+    for i in range(files):
         folder = root / f"pods/ns{i}_pod{i}_{i:08d}-0000-0000-0000-000000000000/app"
         folder.mkdir(parents=True)
         with (folder / "0.log").open("w") as log:
@@ -132,13 +132,14 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("before")
     parser.add_argument("after")
+    parser.add_argument("--files", type=int, default=FILES)
     parser.add_argument("--lines", type=int, default=80000)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--bursts", action="store_true",
                         help="drain a 262144-slot queue after each of 32 bursts of 8192 lines")
     args = parser.parse_args()
-    if args.rounds < 1 or not 1 <= args.lines <= 1000000000:
-        parser.error("use positive rounds and 1 to 1000000000 lines per file")
+    if args.rounds < 1 or not 1 <= args.files <= 512 or not 1 <= args.lines <= 1000000000:
+        parser.error("use positive rounds, 1 to 512 files and 1 to 1000000000 lines per file")
     stub = subprocess.Popen([sys.executable, "scripts/gcp-stub.py", "19701"])
     try:
         wait_for_receiver(stub)
@@ -147,14 +148,14 @@ def main():
         for shape in shapes:
             with tempfile.TemporaryDirectory() as work:
                 root = Path(work)
-                generate(root, shape, args.lines)
+                generate(root, shape, args.lines, args.files)
                 runs = [[], []]
                 for _ in range(args.rounds):
                     for i in (0, 1, 1, 0):
                         if stub.poll() is not None:
                             raise RuntimeError("local receiver exited")
                         binary = (args.before, args.after)[i]
-                        runs[i].append(measure(binary, root, FILES * args.lines, args.bursts))
+                        runs[i].append(measure(binary, root, args.files * args.lines, args.bursts))
                 for label, samples in zip(("before", "after"), runs):
                     cpu, rss, wire = map(median, zip(*samples))
                     print(f"{shape:7} {label:6} {cpu:.6f} CPU s  {rss:g} KiB {when}  "

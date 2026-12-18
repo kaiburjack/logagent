@@ -420,6 +420,29 @@ static void test_short_values(void)
     CHECK_MEM(f[5].val, f[5].val_len, "12");
 }
 
+static void test_shortest_matches(void)
+{
+    redact_rule r = { .shapes = REDACT_SHAPE_BEARER };
+    CHECK_MASKED(&r, "Basic dTpwYXNz", "Basic [REDACTED]", 1);
+    r.keys[r.key_count++] = "token";
+    r.keys[r.key_count++] = "id";
+    CHECK_MASKED(&r, "id=x", "id=[REDACTED]", 1);
+    CHECK_MASKED(&r, "ID:y", "ID:[REDACTED]", 1);
+    CHECK_MASKED(&r, "id=", "id=", 0);
+
+    log_field fields[] = {
+        { "id", 2, "q", 1 }, { "user[ID]", 8, "z", 1 },
+        { "a", 1, "id=x", 4 }, { "d", 1, "ok", 2 },
+    };
+    const char *msg = nullptr;
+    size_t      len = 0;
+    CHECK_U64(redact_apply(&r, scratch(), &g_out, &msg, &len, fields, _Countof(fields)), 3);
+    CHECK_MEM(fields[0].val, fields[0].val_len, REDACT_MASK);
+    CHECK_MEM(fields[1].val, fields[1].val_len, REDACT_MASK);
+    CHECK_MEM(fields[2].val, fields[2].val_len, "id=" REDACT_MASK);
+    CHECK_MEM(fields[3].val, fields[3].val_len, "ok");
+}
+
 static void test_fields_masking(void)
 {
     redact_rule r = std_rule();
@@ -1075,6 +1098,7 @@ void suite_redact(void)
     test_run("redact/overflow_covers_a_credential_in_the_key",
              test_overflow_covers_a_credential_in_the_key);
     test_run("redact/fields_masking", test_fields_masking);
+    test_run("redact/shortest_matches", test_shortest_matches);
     test_run("redact/a_long_field_name_is_read_by_its_tail", test_a_long_field_name_is_read_by_its_tail);
     test_run("redact/short_values", test_short_values);
     test_run("redact/texts_proven_alike_at_every_length",

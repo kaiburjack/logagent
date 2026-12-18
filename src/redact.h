@@ -45,6 +45,8 @@ typedef struct {
     } open[REDACT_MAX_KEYS + 10];
     uint8_t  open_count;
     uint8_t  open_min;
+    uint8_t  scan_min;
+    uint8_t  key_min;
     bool     unproven;
     uint32_t group_open[8];
 } redact_plan;

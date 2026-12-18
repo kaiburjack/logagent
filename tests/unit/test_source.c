@@ -155,6 +155,37 @@ static void test_ring_full_is_backpressure(void)
     source_release(s);
 }
 
+static void test_ring_grows_with_out_of_order_acks(void)
+{
+    for (unsigned shift = 0; shift < 2 * SOURCE_RING_MIN; shift++) {
+        uint64_t seq[128], extra;
+        source  *s = make_source(_Countof(seq));
+        for (unsigned i = 0; i < shift; i++) {
+            CHECK(source_track(s, i + 1, &extra));
+            source_ack(s, extra);
+        }
+        for (unsigned i = 0; i < _Countof(seq); i++) {
+            CHECK(source_track(s, shift + i + 1, &seq[i]));
+            if (i == 0)
+                CHECK_U64(s->ring_cap, 8);
+            if (i % 2)
+                source_ack(s, seq[i]);
+        }
+        CHECK_U64(s->safe_offset, shift);
+        CHECK(source_ring_full(s));
+        CHECK(!source_track(s, 1000, &extra));
+        for (unsigned i = 0; i < _Countof(seq); i += 2) {
+            source_ack(s, seq[i]);
+            CHECK_U64(s->safe_offset, shift + i + 2);
+        }
+        CHECK_U64(source_inflight(s), 0);
+        CHECK(source_track(s, 1000, &extra));
+        source_ack(s, extra);
+        CHECK_U64(s->safe_offset, 1000);
+        source_release(s);
+    }
+}
+
 static void test_ring_decays_after_a_burst(void)
 {
     source  *s = make_source(8192);
@@ -1478,6 +1509,7 @@ void suite_source(void)
     test_run("source/serial-moves-with-the-workload", test_serial_moves_with_the_workload);
     test_run("source/ring-full-backpressure", test_ring_full_is_backpressure);
     test_run("source/ring-wraps", test_ring_wraps);
+    test_run("source/ring-grows-with-out-of-order-acks", test_ring_grows_with_out_of_order_acks);
     test_run("source/ring-decays-after-a-burst", test_ring_decays_after_a_burst);
     test_run("source/series-remembered-per-file", test_series_are_remembered_per_file);
     test_run("source/series-claimed-once-per-labels", test_series_are_claimed_once_per_labels);

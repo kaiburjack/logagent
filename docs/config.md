@@ -3818,6 +3818,11 @@ A container that is most of a node's traffic cannot fill a batch larger than
 its allowance. It is read at that many lines per round trip, whatever
 `batch_entries` says.
 
+When a busy file reaches its allowance, the agent can still read other files
+while the shared sink queue has room. If that queue fills, all files feeding
+it can fall behind. Watch `logagent_unread_bytes` to see whether the agent
+catches up after a burst.
+
 Left unset, the allowance follows the sinks: `batch_entries` times `batches_in_flight` of the
 sink that can carry the most, and at least 1024. That covers a batch of a
 thousand with nothing else set, or four thousand behind a sink with four
@@ -4127,17 +4132,16 @@ retry sends again. On a replica of a development node with Loki, gzipped
 Elasticsearch and gzipped OTLP, this lowers the heap's peak from 1.84 MB to
 1.49 MB.
 
-**A quiet file holds nothing for records.** A file's first record creates its
-in-flight ring, which grows towards `inflight_per_file` while records wait on a
-sink. After two checkpoint intervals with nothing in flight, the agent frees
-the ring. With it go the hundred bytes naming the file's metric series, and the
+**A quiet file holds nothing for records.** The first record allocates eight
+in-flight slots, 64 bytes in all. A busy file doubles its ring as needed up to
+its `inflight_per_file` allowance. With an allowance of 1024, the largest ring
+uses 8 KiB. Once a burst drains, a quieter run can shrink the ring again.
+
+After two checkpoint intervals with nothing in flight, the agent frees the
+ring. With it go the hundred bytes naming the file's metric series, and the
 file's empty buffers. A buffer holding half a line or an open multi-line group
 stays. The tailer's read buffer is freed after the same time with nothing
-read. The next record recreates them. A slot is eight bytes, and a ring is at
-most twice what its file has had in flight. At the default `inflight_per_file`
-of 1024, a container logging at an ordinary rate holds half a kilobyte of
-ring. One saturating a sink holds at most 8 KB. On a node of 110 containers
-with a handful logging at a time, the rings total a few kilobytes.
+read. The next record recreates them.
 
 **`malloc_trim()`.** `free()` returns memory to malloc, not to the kernel.
 glibc also raises its dynamic mmap threshold when a large mmap'd block is

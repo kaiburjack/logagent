@@ -4171,6 +4171,44 @@ static void scenario_loki_backpressure(void)
     env_done(&e);
 }
 
+static void scenario_busy_pod_leaves_room_for_another(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, IT_STUB_HANG));
+
+    char *busy  = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char *quiet = it_make_container_dir(e.root, "prod", "web-1", UID_B, "app", "0.log");
+    loki_config(&e, port, "    queue_records: 4096\n    batch_entries: 1000\n");
+    env_start_config(&e);
+
+    write_lines_at_once(busy, 65536, "busy");
+    CHECK(it_wait_metric(e.port, "logagent_records_live", 1024, 8000));
+    write_lines_at_once(quiet, 4, "quiet");
+    CHECK(it_wait_metric(e.port, "logagent_records_live", 1028, 8000));
+    unsigned long long live = 0, sent = 0, dropped = 0;
+    CHECK(it_metric(e.port, "logagent_records_live", &live));
+    CHECK_U64(live, 1028);
+
+    it_stub_stop(&stub);
+    it_stub resumed;
+    CHECK(it_stub_start(&resumed, port, e.root, 204));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 65540, 30000));
+    CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
+    CHECK(it_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", &sent));
+    CHECK_U64(sent, 65540);
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"loki\"}", &dropped));
+    CHECK_U64(dropped, 0);
+
+    env_stop(&e);
+    it_stub_stop(&resumed);
+    free(busy);
+    free(quiet);
+    env_done(&e);
+}
+
 static void scenario_loki_flushes_when_stalled(void)
 {
     env e;
@@ -32398,6 +32436,7 @@ int main(int argc, char **argv)
     test_run("a deleted file past the budget is let go",
              scenario_a_deleted_file_past_the_budget_is_let_go);
     test_run("loki backpressure holds and recovers", scenario_loki_backpressure);
+    test_run("busy pod leaves room for another", scenario_busy_pod_leaves_room_for_another);
     test_run("loki flushes when reading stalls", scenario_loki_flushes_when_stalled);
     test_run("route with no match drops", scenario_route_no_match_drops);
     test_run("route fans out to two sinks", scenario_route_fans_out);

@@ -19,7 +19,7 @@ SHAPES = {
 }
 
 
-def wait_for_backlog(agent, address):
+def wait_for_backlog(agent, address, expected):
     deadline = time.monotonic() + 15
     live = 0
     while time.monotonic() < deadline:
@@ -34,21 +34,21 @@ def wait_for_backlog(agent, address):
         counts = {line.split()[0].split("{")[0]: int(line.split()[-1])
                   for line in metrics if line.startswith("logagent_records_live")}
         live = counts.get("logagent_records_live", 0)
-        if live == FILES * LINES:
+        if live == expected:
             return counts["logagent_records_live_bytes"]
-    raise TimeoutError(f"held {live} of {FILES * LINES} records")
+    raise TimeoutError(f"held {live} of {expected} records")
 
 
-def measure(binary, shape):
+def measure(binary, shape, files, lines):
     with tempfile.TemporaryDirectory() as work, socket.socket() as stalled:
         stalled.bind(("127.0.0.1", 0))
         stalled.listen()
         root = Path(work)
         line = f"2026-08-23T10:00:00.000000000Z stdout F {SHAPES[shape]}\n".encode()
-        for i in range(FILES):
+        for i in range(files):
             folder = root / f"pods/ns{i}_pod{i}_{i:08d}-0000-0000-0000-000000000000/app"
             folder.mkdir(parents=True)
-            (folder / "0.log").write_bytes(line * LINES)
+            (folder / "0.log").write_bytes(line * lines)
         config = root / "config.yaml"
         config.write_text(f"""
 input: {{ pods_dir: {root}/pods, start_position: beginning, inflight_per_file: 8192 }}
@@ -69,10 +69,10 @@ routes:
         command = [binary, "-c", config, "-p", root / "positions", "-a", address, "-l", "warn"]
         with subprocess.Popen(command) as agent:
             try:
-                held = wait_for_backlog(agent, address)
+                held = wait_for_backlog(agent, address, files * lines)
                 smaps = Path(f"/proc/{agent.pid}/smaps_rollup").read_text().splitlines()
                 rss = next(row.split()[1] for row in smaps if row.startswith("Rss:"))
-                print(binary, shape, FILES * LINES, held, rss, flush=True)
+                print(binary, shape, files * lines, held, rss, flush=True)
             finally:
                 agent.kill()
 
@@ -81,9 +81,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Measure memory with a stalled Loki sink")
     parser.add_argument("binaries", nargs="+")
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--files", type=int, default=FILES)
+    parser.add_argument("--lines", type=int, default=LINES)
     args = parser.parse_args()
+    if args.rounds < 1 or not 1 <= args.files <= 512 or not 1 <= args.lines <= 8192:
+        parser.error("use positive rounds, 1 to 512 files and 1 to 8192 lines per file")
+    if args.files * args.lines > 100000:
+        parser.error("the stalled sink can hold up to 100000 records in this drill")
     print("binary shape records record_bytes rss_KiB")
     for name in SHAPES:
         for _ in range(args.rounds):
             for path in args.binaries:
-                measure(path, name)
+                measure(path, name, args.files, args.lines)

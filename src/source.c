@@ -272,17 +272,19 @@ static bool grow_ring(source *src)
     if (src->ring_cap >= src->ring_max)
         return false;
 
-    uint32_t cap = src->ring_cap * 2;
-    if (cap == 0)
-        cap = src->ring_max < SOURCE_RING_MIN ? src->ring_max : SOURCE_RING_MIN;
-    inflight_slot *ring = calloc(cap, sizeof(*ring));
+    uint32_t       old  = src->ring_cap;
+    uint32_t       cap  = old ? 2 * old : LA_MIN(src->ring_max, SOURCE_RING_MIN);
+    inflight_slot *ring = realloc(src->ring, cap * sizeof(*ring));
     if (!ring)
         return false;
 
-    for (uint64_t seq = src->ring_head; seq < src->ring_tail; seq++)
-        ring[seq & (cap - 1)] = src->ring[seq & (src->ring_cap - 1)];
-
-    free(src->ring);
+    if (old) {
+        uint32_t head = (uint32_t)src->ring_head & (old - 1);
+        if (src->ring_head & old)
+            memcpy(ring + old + head, ring + head, (old - head) * sizeof(*ring));
+        else
+            memcpy(ring + old, ring, head * sizeof(*ring));
+    }
     src->ring     = ring;
     src->ring_cap = cap;
     return true;
@@ -293,7 +295,8 @@ bool source_track(source *src, uint64_t end_offset, uint64_t *out_seq)
     if (source_ring_full(src))
         return false;
 
-    if (source_inflight(src) >= src->ring_cap && !grow_ring(src))
+    uint32_t inflight = source_inflight(src);
+    if (inflight >= src->ring_cap && !grow_ring(src))
         return false;
 
     uint64_t seq                         = src->ring_tail++;
@@ -301,9 +304,8 @@ bool source_track(source *src, uint64_t end_offset, uint64_t *out_seq)
     src->ring_rested                     = false;
     *out_seq                             = seq;
 
-    uint32_t inflight = source_inflight(src);
-    if (inflight > src->ring_hw)
-        src->ring_hw = inflight;
+    if (inflight + 1 > src->ring_hw)
+        src->ring_hw = inflight + 1;
     return true;
 }
 

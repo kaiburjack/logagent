@@ -61,6 +61,12 @@ to set that marker. The *safe offset* is the end of the longest fully acknowledg
 It is the only thing written to the position file. A restart replays from the last byte
 every sink confirmed so it can duplicate records without losing any.
 
+The ring starts with eight slots. A full ring doubles in size up to the file's allowance.
+The low bits of the sequence number index the ring. Doubling adds one bit to that index,
+so just one contiguous part of the old ring moves into the upper half. The slots keep their
+offsets and acknowledgement flags. The tailer sizes reads against the file's allowance,
+independently of how many slots it has allocated so far.
+
 **Backpressure is a refusal, not a buffer.** When a sink queue or the in-flight ring is full, the
 pipeline refuses the record. The tailer stops mid-file and keeps its read offset. The kubelet's
 log files become the buffer: already sized, already rotated, and not the agent's memory.
@@ -84,6 +90,11 @@ filter from the current names. If two names set the same bit, normal field selec
 duplicates. On fallback the pipeline waits 64 eligible lines before learning another layout.
 During that wait the scanner can still match the leading keys shared by successive records.
 Reloading the configuration discards the layout.
+
+**Redaction can skip short strings.** A key in a message needs room for a separator
+and at least one byte of value. The shortest token shape is `Basic ` followed by eight
+encoded bytes. The redactor computes a minimum length from the configured rules. It checks
+a structured field's name separately, so a secret field with a one-byte value is still masked.
 
 **Queued records can share field names.** On a 64-bit build the record header occupies 56
 bytes. The field count and reference count each fit in one byte. The pipeline can attach up to

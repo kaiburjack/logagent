@@ -46,7 +46,11 @@ static inline bool record_name_is_plain(const char *k, size_t len)
 {
     if (len == 0 || len > RECORD_PLAIN_MAX || k[0] < 'a' || k[0] > 'z')
         return false;
-    for (size_t i = 1; i < len; i++)
+    size_t i = 1;
+    for (; len - i >= 8; i += 8)
+        if (!swar_all_label_bytes(load_u64(k + i), false))
+            return false;
+    for (; i < len; i++)
         if (!((k[i] >= 'a' && k[i] <= 'z') || (k[i] >= '0' && k[i] <= '9') || k[i] == '_'))
             return false;
     return true;

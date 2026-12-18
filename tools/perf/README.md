@@ -138,8 +138,8 @@ compare them only with each other.
   Each round runs the pair in both orders against the same files and checks
   that every record reached the local Loki stub. The drill reports median
   agent CPU seconds, peak RSS and compressed bytes. Defaults are five rounds
-  and 80,000 lines per file across 16 files. Use `--rounds` and `--lines`
-  for shorter runs.
+  and 80,000 lines per file across 16 files. Use `--files 1 --lines 1280000`
+  to concentrate the same traffic in a single pod.
   With `--bursts` the drill writes 32 bursts of 8,192 plain lines to one
   file, waiting for delivery between bursts. This mode uses a 262,144-slot
   queue and reports RSS from `smaps_rollup` after the last delivery.
@@ -147,7 +147,9 @@ compare them only with each other.
 - `python3 tools/perf/drills/queued.py <old binary> <new binary>` holds
   65,536 records behind a local Loki listener that never replies. It prints
   live record bytes and process RSS in KiB for plain text and two JSON
-  shapes. Both binaries run in turn for three rounds per shape. Compare
+  shapes. Both binaries run in turn for three rounds per shape. Use
+  `--files 512 --lines 4` for many lightly loaded files or
+  `--files 8 --lines 8192` to fill eight files to their limits. Compare
   builds with the same allocator. Allocator size classes can hide a saving
   in record bytes or turn it into a larger drop in RSS.
 - `gkemem.sh` -- 110 containers' backlogs over TLS to Cloud Logging: peak and
@@ -412,6 +414,41 @@ CPU differences this small are sensitive to host load and batch boundaries.
 With 4,000 lines per file and the four-second wait described above,
 Callgrind measured 401.6 million instructions for access logs before and
 395.8 million after. The other three inputs were within 0.2% of baseline.
+
+On arm64, starting each file's ring at eight slots cut RSS by 240–244 KiB
+with four records pending from each of 512 pods. These are medians of
+three runs of `drills/queued.py --files 512 --lines 4` against `59704ca`.
+
+| Input | RSS before | RSS after |
+|---|---:|---:|
+| Plain text | 2,672 KiB | 2,428 KiB |
+| Five JSON fields | 2,748 KiB | 2,508 KiB |
+| Twelve JSON fields | 2,872 KiB | 2,628 KiB |
+
+With eight files at 8,192 records each, or 16 files at 4,096 each, the
+agent held the same 65,536 records and used 8 KiB more RSS in every case.
+Live record bytes were unchanged. The saving comes from the space reserved
+for pending acknowledgements on lightly loaded files.
+
+On `59704ca`, scanning repeated JSON prefixes took 18% of task-clock
+samples for access logs. Redaction took another 12%. The scanner consumes
+the first digit once. The agent checks long field names eight bytes at a
+time and skips redaction scans on strings too short to match. The table includes these
+changes and the smaller initial rings. Each run delivered 1.28 million
+records. The 16-file medians use seven rounds of `drills/loki-cpu.py`.
+The single-file medians use five rounds with `--files 1 --lines 1280000`.
+
+| Input | 16 files before | 16 files after | One file before | One file after |
+|---|---:|---:|---:|---:|
+| Repeated JSON keys | 224.0 ms | 220.3 ms | 212.9 ms | 212.9 ms |
+| JSON access logs | 415.5 ms | 405.7 ms | 387.0 ms | 378.4 ms |
+| Changing last key | 274.4 ms | 266.4 ms | 252.8 ms | 252.1 ms |
+| Plain text | 202.2 ms | 203.3 ms | 186.6 ms | 185.9 ms |
+
+Median peak RSS was unchanged in each pair. With 4,000 lines per file
+and the four-second wait, Callgrind measured 395.8 million instructions
+for access logs before and 377.7 million after. Plain text was within
+0.1% of baseline.
 
 ## experiments/
 

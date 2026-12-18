@@ -558,13 +558,13 @@ static inline bool swar_digits8(const char *s, uint32_t *out)
 #endif
 }
 
-static inline bool swar_all_label_bytes(uint64_t v)
+static inline bool swar_all_label_bytes(uint64_t v, bool allow_upper)
 {
     if (v & SWAR_HIGHS)
         return false;
     uint64_t g     = v | SWAR_HIGHS;
     uint64_t digit = (g - SWAR_ONES * '0') & ~(g - SWAR_ONES * ('9' + 1));
-    uint64_t f     = v | SWAR_ONES * 0x20 | SWAR_HIGHS;
+    uint64_t f     = allow_upper ? g | SWAR_ONES * 0x20 : g;
     uint64_t alpha = (f - SWAR_ONES * 'a') & ~(f - SWAR_ONES * ('z' + 1));
     uint64_t under = swar_is_byte(v, '_');
     return ((digit | alpha | under) & SWAR_HIGHS) == SWAR_HIGHS;

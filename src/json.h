@@ -105,7 +105,7 @@ typedef struct {
 
 bool json_key_prefix_init(json_key_prefix *prefix, const char *key, size_t len, bool first);
 
-int json_scan_prefixed(json_scan *sc, json_scan_member *out, uint32_t max, uint32_t *count,
+int json_scan_prefixed(json_scan *sc, json_scan_member *restrict out, uint32_t max, uint32_t *count,
                        const json_key_prefix *prefixes, uint32_t expected, uint32_t *matched);
 
 double json_number_text_double(const char *raw, size_t raw_len);

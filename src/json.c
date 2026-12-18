@@ -643,20 +643,24 @@ static inline __attribute__((always_inline)) bool scan_number_at(json_scan *sc, 
 {
     const char *s   = sc->s;
     size_t      len = sc->len;
-    size_t      q   = at;
-    bool        neg = s[q] == '-';
-    q += neg;
-    if (q >= len || (unsigned char)(s[q] - '0') > 9)
+    bool        neg = s[at] == '-';
+    size_t      q   = at + neg;
+    if (q >= len)
         return false;
-    size_t   digits = q;
-    uint64_t whole  = 0;
-    if (s[q] == '0')
-        q++;
-    else
-        while (q < len && (unsigned char)(s[q] - '0') <= 9)
-            whole = whole * 10 + (uint64_t)(s[q++] - '0');
-    digits = q - digits;
-    if (digits > 18 || (q < len && (s[q] == '.' || s[q] == 'e' || s[q] == 'E'))) {
+    size_t   start = q;
+    uint64_t whole = (unsigned char)(s[q++] - '0');
+    if (whole > 9)
+        return false;
+    if (whole) {
+        while (q < len) {
+            unsigned digit = (unsigned char)(s[q] - '0');
+            if (digit > 9)
+                break;
+            whole = whole * 10 + digit;
+            q++;
+        }
+    }
+    if (q - start > 18 || (q < len && (s[q] == '.' || s[q] == 'e' || s[q] == 'E'))) {
         sc->i = at;
         if (!scan_number(sc, out))
             return false;
@@ -853,7 +857,7 @@ static inline bool prefix_matches(const char *a, const char *b, size_t width)
     return mem_eq(a, b, width);
 }
 
-int json_scan_prefixed(json_scan *sc, json_scan_member *out, uint32_t max, uint32_t *count,
+int json_scan_prefixed(json_scan *sc, json_scan_member *restrict out, uint32_t max, uint32_t *count,
                        const json_key_prefix *prefixes, uint32_t expected, uint32_t *matched)
 {
     *matched = 0;

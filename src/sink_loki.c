@@ -590,13 +590,13 @@ static bool key_is_label(const char *k, size_t len)
         for (; i + sizeof(uint64_t) <= len; i += sizeof(uint64_t)) {
             uint64_t v;
             memcpy(&v, k + i, sizeof(v));
-            if (!swar_all_label_bytes(v))
+            if (!swar_all_label_bytes(v, true))
                 return false;
         }
         if (i < len) {
             uint64_t v;
             memcpy(&v, k + (len - sizeof(v)), sizeof(v));
-            if (!swar_all_label_bytes(v))
+            if (!swar_all_label_bytes(v, true))
                 return false;
         }
         return true;

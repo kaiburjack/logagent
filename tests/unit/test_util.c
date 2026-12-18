@@ -294,14 +294,16 @@ static void test_swar_helpers(void)
     }
 
     for (int c = 0; c < 256; c++) {
-        char w[8];
-        memcpy(w, "aZ09__zA", 8);
-        w[3] = (char)c;
-        uint64_t v;
-        memcpy(&v, w, 8);
         bool want = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
                     c == '_';
-        CHECK(swar_all_label_bytes(v) == want);
+        for (size_t at = 0; at < 8; at++) {
+            char w[8];
+            memcpy(w, "az09__za", 8);
+            w[at] = (char)c;
+            uint64_t v = load_u64(w);
+            CHECK(swar_all_label_bytes(v, true) == want);
+            CHECK(swar_all_label_bytes(v, false) == (want && !(c >= 'A' && c <= 'Z')));
+        }
     }
 }
 

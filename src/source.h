@@ -193,7 +193,7 @@ void pod_identity_free(pod_identity *id);
 
 const char *source_log_instance(const char *name, uint64_t *instance);
 
-static constexpr unsigned SOURCE_RING_MIN = 64u;
+static constexpr unsigned SOURCE_RING_MIN = 8u;
 
 source *source_new(const char *path, dev_t dev, ino_t ino, uint32_t ring_cap);
 

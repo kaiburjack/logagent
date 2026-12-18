@@ -271,6 +271,10 @@ static bool open_found(const redact_plan *pl, const char *s, size_t len, size_t 
     return false;
 }
 
+static constexpr int BEARER_MIN_TOKEN = 16;
+static constexpr int BASIC_MIN_TOKEN  = 8;
+static constexpr int SHORTEST_SHAPE   = sizeof("Basic ") - 1 + BASIC_MIN_TOKEN;
+
 void redact_plan_init(redact_plan *plan, const redact_rule *r)
 {
     if (!g_class_ready)
@@ -284,6 +288,8 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
     memset(plan->group_open, 0, sizeof(plan->group_open));
     plan->open_count = 0;
     plan->open_min   = UINT8_MAX;
+    plan->scan_min   = r->shapes ? SHORTEST_SHAPE : UINT8_MAX;
+    plan->key_min    = UINT8_MAX;
     plan->unproven   = false;
     unsigned turn = 0;
     for (uint32_t k = 0; k < r->key_count && k < REDACT_MAX_KEYS; k++) {
@@ -291,8 +297,13 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
         plan->key_len[k] = n > REDACT_MAX_KEY_LEN ? 255 : (uint8_t)n;
         if (n)
             plan->by_last[(uint8_t)key_fold(r->keys[k][n - 1]) & 31u] |= (uint16_t)(1u << k);
-        if (n && n <= REDACT_MAX_KEY_LEN)
+        if (n && n <= REDACT_MAX_KEY_LEN) {
+            if (n < plan->key_min)
+                plan->key_min = (uint8_t)n;
+            if (n + 2 < plan->scan_min)
+                plan->scan_min = (uint8_t)(n + 2);
             open_add(plan, &turn, r->keys[k], n, OPEN_KEY);
+        }
     }
     if (r->shapes & REDACT_SHAPE_BEARER) {
         open_add(plan, &turn, "bearer ", 7, OPEN_CASELESS);
@@ -511,11 +522,11 @@ static bool may_mask_scalar(const redact_plan *pl, const char *s, size_t len)
 
 static constexpr size_t PROOF_MIN = 16;
 
-bool redact_may_mask(const redact_plan *plan, const char *s, size_t len)
+static inline bool may_mask(const redact_plan *plan, const char *s, size_t len, uint8_t min_len)
 {
     if (plan->unproven)
         return true;
-    if (len < plan->open_min)
+    if (len < min_len)
         return false;
 #if defined(__aarch64__)
     return len >= PROOF_MIN ? may_mask_neon(plan, s, len) : may_mask_neon_short(plan, s, len);
@@ -527,6 +538,11 @@ bool redact_may_mask(const redact_plan *plan, const char *s, size_t len)
 #endif
     return may_mask_scalar(plan, s, len);
 #endif
+}
+
+bool redact_may_mask(const redact_plan *plan, const char *s, size_t len)
+{
+    return may_mask(plan, s, len, plan->open_min);
 }
 
 bool redact_may_mask_by(const redact_plan *plan, const char *way, const char *s, size_t len,
@@ -555,17 +571,9 @@ bool redact_may_mask_by(const redact_plan *plan, const char *way, const char *s,
     return false;
 }
 
-static bool key_names_secret(const redact_plan *pl, const char *tok, size_t tok_len)
+static bool matching_suffix(const redact_plan *pl, const char *tok, size_t tok_len, unsigned ks)
 {
-    if (tok_len == 0)
-        return false;
-    if (tok[tok_len - 1] == ']') {
-        size_t lb = tok_len - 1;
-        while (lb > 0 && tok[lb - 1] != '[')
-            lb--;
-        return lb > 0 && key_names_secret(pl, tok + lb, tok_len - 1 - lb);
-    }
-    for (unsigned ks = pl->by_last[(uint8_t)key_fold(tok[tok_len - 1]) & 31u]; ks; ks &= ks - 1) {
+    for (; ks; ks &= ks - 1) {
         unsigned k    = (unsigned)__builtin_ctz(ks);
         size_t   klen = pl->key_len[k];
         if (klen > tok_len)
@@ -575,6 +583,25 @@ static bool key_names_secret(const redact_plan *pl, const char *tok, size_t tok_
             continue;
         if (tail_is(tok, p, tok_len, pl->rule->keys[k]))
             return true;
+    }
+    return false;
+}
+
+static inline bool key_names_secret(const redact_plan *pl, const char *tok, size_t tok_len)
+{
+    while (tok_len >= pl->key_min) {
+        char last = tok[tok_len - 1];
+        if (last != ']') {
+            unsigned ks = pl->by_last[(uint8_t)key_fold(last) & 31u];
+            return ks && matching_suffix(pl, tok, tok_len, ks);
+        }
+        size_t lb = tok_len - 1;
+        while (lb > 0 && tok[lb - 1] != '[')
+            lb--;
+        if (!lb)
+            break;
+        tok_len -= lb + 1;
+        tok += lb;
     }
     return false;
 }
@@ -593,9 +620,6 @@ static bool lit_ci(const char *s, size_t len, size_t i, const char *lit, size_t 
             return false;
     return true;
 }
-
-static constexpr int BEARER_MIN_TOKEN = 16;
-static constexpr int BASIC_MIN_TOKEN  = 8;
 
 static bool basic_is_user_and_password(const char *tok, size_t n)
 {
@@ -1449,7 +1473,7 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
 static uint32_t scan_masked(const redact_plan *pl, const char *s, size_t len, redact_span *spans,
                             uint32_t cap)
 {
-    if (!redact_may_mask(pl, s, len))
+    if (!may_mask(pl, s, len, pl->scan_min))
         return 0;
     return scan_all(pl, s, len, spans, cap);
 }
