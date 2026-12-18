@@ -514,6 +514,38 @@ static void test_auto_initial_go_indent(void)
     teardown(&f);
 }
 
+static void test_detail_scratch(void)
+{
+    fixture f;
+    compile(&f, "version: 1\n"
+        "formats:\n"
+        "  custom:\n"
+        "    rules: [{emit: {detail: [{pattern: builtin.logfmt, message: raw}]}}]\n"
+        "    fallback: raw\n"
+        "  projected:\n"
+        "    rules: [{emit: {detail: [{pattern: builtin.logfmt, message: kv.msg}]}}]\n"
+        "    fallback: raw\n");
+    // Both rules successfully decode a map on every detail line. Only the
+    // second needs an output buffer, and it must survive scratch reuse.
+    enum { LINES = 512 };
+    static const char line[] = "\r\nid=42 msg=\"ok\\t1\" tag=abcdefghij";
+    static const char part[] = "\r\nok\t1";
+    char raw[sizeof("head") + LINES * (sizeof(line) - 1)] = "head";
+    char projected[sizeof("head") + LINES * (sizeof(part) - 1)] = "head";
+    for (unsigned i = 0; i < LINES; i++) {
+        memcpy(raw + 4 + i * (sizeof(line) - 1), line, sizeof(line) - 1);
+        memcpy(projected + 4 + i * (sizeof(part) - 1), part, sizeof(part) - 1);
+    }
+    CHECK(run(&f, raw));
+    CHECK(f.out.msg == raw && f.out.msg_len == sizeof(raw) - 1);
+    CHECK(arena_bytes(&f.scratch) <= 64 * 1024);
+    select_format(&f, "projected");
+    CHECK(run(&f, raw));
+    CHECK_MEM(f.out.msg, f.out.msg_len, projected);
+    CHECK(arena_bytes(&f.scratch) <= 64 * 1024);
+    teardown(&f);
+}
+
 static void test_bounded_detail(void)
 {
     fixture f;
@@ -1053,6 +1085,7 @@ void suite_format(void)
     test_run("format/preference-and-includes", test_preference_and_includes);
     test_run("format/lists-and-required-values", test_lists_and_required_values);
     test_run("format/duplicates-and-caps", test_duplicates_and_caps);
+    test_run("format/detail-scratch", test_detail_scratch);
     test_run("format/bounded-detail", test_bounded_detail);
     test_run("format/copied-crlf", test_copied_crlf);
     test_run("format/configured-role-crlf", test_configured_role_crlf);

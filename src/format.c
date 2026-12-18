@@ -1190,6 +1190,14 @@ static bool render_detail(const format_action *a, const emission *e, writer *w)
             emission part = { .ctx = &line, .match = &match };
             writer before = *w;
             if (render_message(&part, &d->message, w)) {
+                // The separator made the writer nonempty. Unless it grew,
+                // new bytes are contiguous input or already in its buffer.
+                // Keep only the input endpoint needed for CRLF handling.
+                if (w->copy == before.copy) {
+                    if (w->last_end != line.event + at)
+                        w->last_end = nullptr;
+                    arena_rewind(line.scratch, mark);
+                }
                 applied = true;
                 break;
             }
