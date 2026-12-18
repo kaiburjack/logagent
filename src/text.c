@@ -175,8 +175,8 @@ static void put_field(parsed_line *out, const char *key, size_t key_len, bool pl
                                             size_t key_len, bool plain, const char *val,
                                             size_t val_len, uint64_t bit)
 {
-    if (!cfg->lift_fields || out->field_count >= PARSE_MAX_FIELDS ||
-        out->field_count >= cfg->max_fields || key_len == 0) {
+    if (out->field_count >= PARSE_MAX_FIELDS || out->field_count >= cfg->max_fields ||
+        !cfg->lift_fields || key_len == 0) {
         out->lift_incomplete = true;
         return false;
     }
@@ -1209,14 +1209,27 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
     size_t   ts_len = spring_timestamp(line, len, &ts_ns, &zoned);
     if (!ts_len)
         return false;
-    size_t i   = skip_byte(line, ts_len, len, ' ');
-    size_t lvl = i;
-    while (i < len && line[i] >= 'A' && line[i] <= 'Z')
-        i++;
+    // spring_timestamp verifies the first space. Match the usual
+    // right-aligned level and its delimiter together when possible.
+    size_t i = ts_len + 1;
     log_severity sev;
-    if (i == lvl || !log_severity_parse(line + lvl, i - lvl, &sev))
-        return false;
-
+    if (len - i >= 6 && !memcmp(line + i, " INFO ", 6)) {
+        sev = LOG_SEV_INFO;
+        i += 6;
+    } else if (len - i >= 6 && !memcmp(line + i, " WARN ", 6)) {
+        sev = LOG_SEV_WARN;
+        i += 6;
+    } else if (len - i >= 6 && !memcmp(line + i, "ERROR ", 6)) {
+        sev = LOG_SEV_ERROR;
+        i += 6;
+    } else {
+        size_t lvl = skip_byte(line, i, len, ' ');
+        i = lvl;
+        while (i < len && line[i] >= 'A' && line[i] <= 'Z')
+            i++;
+        if (i == lvl || !log_severity_parse(line + lvl, i - lvl, &sev))
+            return false;
+    }
     i          = skip_byte(line, i, len, ' ');
     size_t pid = i;
     i          = skip_digits(line, i, len);

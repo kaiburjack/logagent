@@ -1151,6 +1151,33 @@ static void test_spring_default_layout(void)
     CHECK(memcmp(pl.msg, "order 8411 accepted for customer cust-4", pl.msg_len) == 0);
 }
 
+static void test_spring_levels(void)
+{
+    static const struct {
+        const char *level;
+        log_severity severity;
+    } cases[] = {
+        { " INFO ", LOG_SEV_INFO }, { " WARN ", LOG_SEV_WARN }, { "ERROR ", LOG_SEV_ERROR },
+        { "INFO ", LOG_SEV_INFO }, { "   ERROR   ", LOG_SEV_ERROR },
+        { "DEBUG ", LOG_SEV_DEBUG }, { "TRACE ", LOG_SEV_TRACE }, { "WARNING ", LOG_SEV_WARN }
+    };
+    const char *prefix = "2026-08-24T10:11:33.957+01:00 ";
+    char line[128];
+    for (unsigned i = 0; i < _Countof(cases); i++) {
+        snprintf(line, sizeof(line), "%s%s17 --- [main] a.B : test", prefix, cases[i].level);
+        parsed_line pl = run(TEXT_SPRING, line);
+        CHECK(pl.matched && pl.severity == cases[i].severity && pl.has_ts);
+        CHECK(field_is(&pl, "pid", "17"));
+        CHECK_MEM(pl.msg, pl.msg_len, "test");
+        for (size_t n = 0; n <= strlen(cases[i].level); n++) {
+            snprintf(line, sizeof(line), "%s%.*s", prefix, (int)n, cases[i].level);
+            CHECK(!run(TEXT_SPRING, line).matched);
+        }
+    }
+    CHECK(!run(TEXT_SPRING, "2026-08-24T10:11:33Z  INFOX 1 --- [main] a.B : bad").matched);
+    CHECK(!run(TEXT_SPRING, "2026-08-24T10:11:33Z  Warn 1 --- [main] a.B : bad").matched);
+}
+
 static void test_spring_repeated_timestamp(void)
 {
     const char *line = "2026-08-24T10:11:33.957+01:00  INFO 1 --- [app] [thread] dev.Log : one";
@@ -3010,6 +3037,7 @@ void suite_text(void)
     test_run("text/local-clocks-and-console-tags", test_local_clocks_and_console_tags);
     test_run("text/console-near-misses", test_console_near_misses);
     test_run("text/spring-default-layout", test_spring_default_layout);
+    test_run("text/spring-levels", test_spring_levels);
     test_run("text/spring-repeated-timestamp", test_spring_repeated_timestamp);
     test_run("text/literal-names-are-plain", test_literal_names_are_plain);
     test_run("text/spring-single-bracket", test_spring_single_bracket);
