@@ -50,6 +50,7 @@ int main(int argc, char **argv)
         { "tlscrypto", suite_tlscrypto },
         { "yaml", suite_yaml },     { "json", suite_json },
         { "multiline", suite_multiline },
+        { "events", suite_events },
         { "parse", suite_parse },   { "route", suite_route },
         { "config", suite_config },   { "proto", suite_proto },
         { "snappy", suite_snappy },

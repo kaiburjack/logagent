@@ -591,8 +591,271 @@ static void test_json_line_is_never_a_continuation(void)
     CHECK(multiline_classify(&ts, head, hlen, plain, strlen(plain)) == ML_CONTINUE);
 }
 
+typedef struct {
+    multiline_mode   mode;
+    const char      *group;
+    const char      *line;
+    multiline_action explicit_action;
+    multiline_action auto_action;
+} boundary_case;
+
+// Auto has already selected a mode for the stream. Give both classifiers the
+// same input, including the distinction between an empty group and no group.
+static void check_boundaries(const boundary_case *cases, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        const boundary_case *c = &cases[i];
+        multiline_rule r = { .mode = c->mode };
+        size_t n = c->group ? strlen(c->group) : 0;
+        size_t head = c->group ? strcspn(c->group, "\n") : 0;
+        size_t len = strlen(c->line);
+        multiline_action explicit_action = multiline_classify(&r, c->group, head, c->line, len);
+        multiline_action auto_action =
+            multiline_classify_auto(c->mode, c->group, head, n, c->line, len);
+        test_checks++;
+        if (explicit_action != c->explicit_action || auto_action != c->auto_action)
+            test_failf(__FILE__, __LINE__,
+                       "case %zu, mode %d, group <%s>, line <%s>: explicit/auto %d/%d, want %d/%d",
+                       i, (int)c->mode, c->group ? c->group : "(none)", c->line,
+                       (int)explicit_action, (int)auto_action, (int)c->explicit_action,
+                       (int)c->auto_action);
+    }
+}
+
+static void test_stack_boundaries(void)
+{
+    static const char PANIC[] = "panic: out of bounds";
+    static const char ERROR[] = "RangeError [ERR_OUT_OF_RANGE]: bad offset";
+    static const boundary_case CASES[] = {
+        { ML_GO, nullptr, "exit status 1", ML_START, ML_START },
+        { ML_GO, PANIC, "exit status 1\r", ML_END, ML_END },
+        { ML_GO, PANIC, "exit status", ML_CONTINUE, ML_CONTINUE },
+        { ML_GO, PANIC, "SIGILL: illegal instruction", ML_START, ML_START },
+        { ML_GO, PANIC, "[signal SIGFPE: divide by zero]", ML_CONTINUE, ML_CONTINUE },
+        { ML_GO, "trace", "created by example.run in goroutine 8", ML_CONTINUE, ML_CONTINUE },
+        { ML_GO, "trace", "created bytes", ML_START, ML_START },
+        { ML_GO, "http: panic serving client", "main.run(\r", ML_START, ML_START },
+        { ML_GO, "http: panic serving client", "main.run()\r", ML_CONTINUE, ML_CONTINUE },
+        { ML_NODE, nullptr, "}", ML_START, ML_START },
+        { ML_NODE, ERROR, "}\r", ML_END, ML_END },
+        { ML_NODE, ERROR, "  }", ML_CONTINUE, ML_CONTINUE },
+        { ML_NODE, ERROR, "} trailing text", ML_START, ML_START },
+        { ML_NODE, "RangeError [ERR-BAD]: invalid", "}", ML_START, ML_START },
+        { ML_NODE, "console.trace", "\tat f (x:1:2)", ML_CONTINUE, ML_CONTINUE },
+        { ML_NODE, "console.trace", "\tat ", ML_START, ML_START },
+        { ML_NODE, "console.trace", "at f (x:1:2)", ML_START, ML_START },
+        { ML_NODE, "[10:00:00.002] WARN", "\tport: 80", ML_CONTINUE, ML_CONTINUE },
+        { ML_NODE, "[10:00:00.02] WARN", "\tport: 80", ML_START, ML_START },
+        { ML_TIMESTAMP, nullptr, "", ML_START, ML_START },
+        { ML_TIMESTAMP, "", "more", ML_CONTINUE, ML_CONTINUE },
+        { ML_TIMESTAMP, ERROR, "}", ML_CONTINUE, ML_END },
+        { ML_TIMESTAMP, ERROR, "recovered", ML_CONTINUE, ML_START },
+        { ML_TIMESTAMP, ERROR, "  detail", ML_CONTINUE, ML_CONTINUE },
+        { ML_TIMESTAMP, "12:01:02 [critical] failed", ERROR, ML_CONTINUE, ML_CONTINUE },
+        { ML_TIMESTAMP, "12:01:02 [warn] failed", ERROR, ML_CONTINUE, ML_START },
+        { ML_TIMESTAMP, "12:01:02 [2] started", ERROR, ML_CONTINUE, ML_START },
+        { ML_TIMESTAMP, "12:01:02 failed:\r", ERROR, ML_CONTINUE, ML_CONTINUE },
+        { ML_TIMESTAMP, "12:01:02 ERROR failed\n  details", ERROR, ML_CONTINUE, ML_START },
+        { ML_GO, PANIC, ERROR, ML_CONTINUE, ML_START },
+    };
+    check_boundaries(CASES, _Countof(CASES));
+}
+
+static void test_auto_access_boundaries(void)
+{
+#define NGINX "192.0.2.1 - user [21/Dec/2026:03:04:05 +0000] \"GET / HTTP/1.1\" "
+#define PROXY "haproxy[5]: 192.0.2.1:12 [21/Dec/2026:03:04:05.001] f b/s "
+#define ENVOY "[2026-12-21T03:04:05.001Z] "
+    static const char HEAD[] = "12:34:56 proxy started";
+    static const boundary_case CASES[] = {
+        { ML_TIMESTAMP, nullptr, NGINX "204 -", ML_START, ML_SINGLE },
+        { ML_TIMESTAMP, HEAD, NGINX "200 1\r", ML_CONTINUE, ML_SINGLE },
+        { ML_TIMESTAMP, HEAD, NGINX "20 1", ML_CONTINUE, ML_CONTINUE },
+        { ML_TIMESTAMP, HEAD, NGINX "200 1ms", ML_CONTINUE, ML_CONTINUE },
+        { ML_TIMESTAMP, HEAD, "\t" NGINX "200 1", ML_CONTINUE, ML_CONTINUE },
+        { ML_GO, "panic: bad proxy", NGINX "400 32", ML_CONTINUE, ML_SINGLE },
+        { ML_GO, "panic: bad proxy", PROXY "0/1/2 +53\r", ML_CONTINUE, ML_SINGLE },
+        { ML_TIMESTAMP, HEAD, PROXY "0/0/1/2/3 502 1", ML_CONTINUE, ML_SINGLE },
+        { ML_TIMESTAMP, HEAD, PROXY "0/0/1/2/3 502", ML_CONTINUE, ML_CONTINUE },
+        { ML_TIMESTAMP, HEAD, PROXY "0/1/2/3 502 1", ML_CONTINUE, ML_CONTINUE },
+        { ML_TIMESTAMP, HEAD, ENVOY "\"GET / HTTP/2\" 200 -", ML_START, ML_SINGLE },
+        { ML_TIMESTAMP, HEAD, ENVOY "\"GET / HTTP/2\" 2xx -", ML_START, ML_START },
+        { ML_TIMESTAMP, HEAD, ENVOY "[info] listener ready", ML_START, ML_START },
+        { ML_INDENTED, nullptr, ENVOY "\"- - -\" 0 UF", ML_START, ML_SINGLE },
+    };
+#undef ENVOY
+#undef PROXY
+#undef NGINX
+    check_boundaries(CASES, _Countof(CASES));
+}
+
+static void test_auto_klog_and_bracket_boundaries(void)
+{
+#define KLOG "W1201 03:04:05.123456 listener.go:42] "
+    static const char BLOCK[] = KLOG "\"failed\" detail=<\r";
+    static const char PANIC[] = "panic: timeout";
+    static const boundary_case CASES[] = {
+        { ML_INDENTED, BLOCK, "\t{}\r", ML_SINGLE, ML_CONTINUE },
+        { ML_INDENTED, BLOCK, "  {}\r", ML_SINGLE, ML_SINGLE },
+        { ML_INDENTED, KLOG "plain", "\t{}", ML_SINGLE, ML_SINGLE },
+        { ML_INDENTED, "plain detail=<", "\t{}", ML_SINGLE, ML_SINGLE },
+        { ML_INDENTED, BLOCK, " > extra=<\r", ML_CONTINUE, ML_CONTINUE },
+        { ML_INDENTED, BLOCK, " > extra=2\r", ML_CONTINUE, ML_END },
+        { ML_INDENTED, BLOCK, " >> not closed", ML_CONTINUE, ML_CONTINUE },
+        { ML_INDENTED, BLOCK, "\t>", ML_CONTINUE, ML_CONTINUE },
+        { ML_TIMESTAMP, BLOCK, "\t{a: 1}", ML_START, ML_CONTINUE },
+        { ML_TIMESTAMP, BLOCK, " >\r", ML_CONTINUE, ML_END },
+        { ML_TIMESTAMP, KLOG "ready", "listening", ML_CONTINUE, ML_START },
+        { ML_GO, PANIC, KLOG "ready", ML_CONTINUE, ML_START },
+        { ML_GO, PANIC, "W1201 03:04:05.123456 listener:42] ready", ML_CONTINUE, ML_CONTINUE },
+        { ML_GO, PANIC, "W1201 03:04:05.123456 listener.go:x] ready", ML_CONTINUE, ML_CONTINUE },
+        { ML_GO, PANIC, "[Err]\tlookup failed", ML_CONTINUE, ML_START },
+        { ML_GO, PANIC, "[informational] running", ML_CONTINUE, ML_START },
+        { ML_GO, PANIC, "[INFO]no separator", ML_CONTINUE, ML_CONTINUE },
+        { ML_GO, PANIC, "[INFO", ML_CONTINUE, ML_CONTINUE },
+        { ML_GO, PANIC, "[3] index", ML_CONTINUE, ML_CONTINUE },
+        { ML_GO, PANIC, "[running] stack", ML_CONTINUE, ML_CONTINUE },
+        { ML_GO, PANIC, "  [ERROR] quoted", ML_CONTINUE, ML_CONTINUE },
+    };
+#undef KLOG
+    check_boundaries(CASES, _Countof(CASES));
+}
+
+static void test_postgres_prefix_boundaries(void)
+{
+#define STAMP "2026-12-01 03:04:05.123 UTC "
+    static const char PG[] = STAMP "user=a,pid=42,db=d ERROR:  bad query";
+    static const char POOL[] = "2026-12-01 03:04:05.124: main pid 10: LOG:  connection";
+    static const boundary_case CASES[] = {
+        { ML_TIMESTAMP, PG, STAMP "[42] HINT:  fix it", ML_START, ML_CONTINUE },
+        { ML_TIMESTAMP, PG, STAMP "[420] HINT:  other", ML_START, ML_START },
+        { ML_TIMESTAMP, PG, STAMP "[42] HINT: one space", ML_START, ML_START },
+        { ML_TIMESTAMP, PG, STAMP "[42] NOTICE:  ready", ML_START, ML_START },
+        { ML_TIMESTAMP, "03:04:05 service", STAMP "[42] QUERY:  select", ML_START, ML_START },
+        { ML_POSTGRES, PG, STAMP "db=d,pid=42 CONTEXT:  f()", ML_CONTINUE, ML_CONTINUE },
+        { ML_POSTGRES, PG, STAMP "db=d,pid=41 CONTEXT:  g()", ML_START, ML_START },
+        { ML_POSTGRES, PG, STAMP "LOCATION:  q.c:7", ML_CONTINUE, ML_CONTINUE },
+        { ML_POSTGRES, PG, STAMP "[42] BACKTRACE:  frame\r", ML_CONTINUE, ML_CONTINUE },
+        { ML_POSTGRES, POOL, STAMP "main pid 10: DETAIL:  a", ML_CONTINUE, ML_CONTINUE },
+        { ML_POSTGRES, POOL, STAMP "main pid 11: DETAIL:  b", ML_START, ML_START },
+    };
+#undef STAMP
+    check_boundaries(CASES, _Countof(CASES));
+}
+
+static void test_python_trace_boundaries(void)
+{
+#define TRACE "Traceback (most recent call last):"
+#define FRAME "  File \"client.py\", line 6"
+#define FAILED TRACE "\r\n" FRAME "\r\napp.ClientError: timeout\r\n \t\r"
+    // Auto tracks Python only while the traceback is open. The next line is
+    // reconsidered under the stream's previous mode when continuation fails.
+    static const struct {
+        const char      *group;
+        const char      *line;
+        multiline_action action;
+    } CASES[] = {
+        { TRACE, "app.V2Error: failed", ML_CONTINUE },
+        { TRACE, "io.driver.EOF", ML_CONTINUE },
+        { TRACE, ".Error: failed", ML_START },
+        { TRACE, "io..Error: failed", ML_START },
+        { TRACE, "io.2Error: failed", ML_START },
+        { TRACE, "io.error: failed", ML_START },
+        { TRACE, "io.: empty class", ML_START },
+        { TRACE, "    {}", ML_SINGLE },
+        { TRACE "\n" FRAME, "    {}\r", ML_CONTINUE },
+        { TRACE "\n" FRAME, "   {}", ML_SINGLE },
+        { TRACE "\n" FRAME "\n", "    {}", ML_SINGLE },
+        { TRACE "\n" FRAME "\n    code()", "    {}", ML_SINGLE },
+        { FAILED, "SecondError: failed again", ML_START },
+        { FAILED, FRAME, ML_START },
+        { FAILED, TRACE, ML_START },
+        { FAILED "\nThe above exception was the direct cause of the following exception:\n",
+          TRACE, ML_CONTINUE },
+    };
+    multiline_rule r = { .mode = ML_PYTHON };
+    for (size_t i = 0; i < _Countof(CASES); i++) {
+        const char *group = CASES[i].group, *line = CASES[i].line;
+        size_t n = strlen(group), len = strlen(line);
+        multiline_action act = multiline_classify(&r, group, n, line, len);
+        bool cont = multiline_python_continuation(group, n, line, len);
+        test_checks++;
+        if (act != CASES[i].action || cont != (CASES[i].action == ML_CONTINUE))
+            test_failf(__FILE__, __LINE__, "Python case %zu <%s>: action %d, continues %d, want %d",
+                       i, line, (int)act, cont, (int)CASES[i].action);
+    }
+    static const char PLAIN[] = "startup\nClientError: fail";
+    CHECK(multiline_python_exception(FAILED, sizeof(FAILED) - 1));
+    CHECK(!multiline_python_exception(TRACE, sizeof(TRACE) - 1));
+    CHECK(!multiline_python_exception(TRACE "\n" FRAME, sizeof(TRACE "\n" FRAME) - 1));
+    CHECK(!multiline_python_exception(PLAIN, sizeof(PLAIN) - 1));
+    CHECK(!multiline_python_header(TRACE " continued", sizeof(TRACE " continued") - 1));
+    CHECK(!multiline_python_header(FRAME, sizeof("  File \"client.py\", line") - 1));
+    CHECK(!multiline_python_header(FRAME, sizeof("  File \"client.py\", line ") - 1));
+    CHECK(multiline_python_header(FRAME, sizeof(FRAME) - 1));
+    static const char QUOTED[] = "  File \"file\", line name.py\", line 123, in test\r";
+    CHECK(multiline_python_header(QUOTED, sizeof(QUOTED) - 1));
+#undef FAILED
+#undef FRAME
+#undef TRACE
+}
+
+static void test_go_register_adjacency(void)
+{
+    static const char SIGNAL[] = "SIGBUS: bus error";
+    static const char REGS[] = "PC=0xab m=4 sigcode=2 addr=0x40";
+    static const struct {
+        const char *group;
+        const char *line;
+        bool        registers;
+    } CASES[] = {
+        { SIGNAL, REGS, true },
+        { "intro\r\nSIGABRT: abort\r", REGS, true },
+        { "SIGBUS: bus error\n", REGS, false },
+        { "SIGBUS: bus error\n\tstack", REGS, false },
+        { "SIGTERM: terminated", REGS, false },
+        { "panic: failed", REGS, false },
+        { "[signal SIGBUS: bus error]", REGS, false },
+        { "", REGS, false },
+        { SIGNAL, "PC=0xab m=4 addr=0x40", false },
+        { SIGNAL, "PC=0xab sigcode=2 addr=0x40", false },
+        { SIGNAL, "PC=10 m=4 sigcode=2", false },
+    };
+    for (size_t i = 0; i < _Countof(CASES); i++) {
+        const char *g = CASES[i].group, *l = CASES[i].line;
+        test_checks++;
+        if (multiline_go_registers(g, strlen(g), l, strlen(l)) != CASES[i].registers)
+            test_failf(__FILE__, __LINE__, "Go registers case %zu: <%s> after <%s>", i, l, g);
+    }
+}
+
+static void test_explicit_format_overrides(void)
+{
+    static const char *const PATTERN[] = {
+        "BEGIN\r", "{\"standalone\":true}", "  {}", "BEGIN", "BEGINNING", "",
+    };
+    multiline_rule pattern = { .mode = ML_PATTERN, .start = "BEGIN", .cont = "  *" };
+    CHECK_SHAPE(&pattern, PATTERN, "[++[++");
+    pattern.start = "";
+    CHECK_SHAPE(&pattern, PATTERN, "[[+[[[");
+
+    static const char *const JAVA[] = {
+        "Exception", "Suppressed: detail", "Suppressed count", "Caused by process",
+        "Caused by: nested", "  {}", "  new frame", "... 2 more",
+    };
+    multiline_rule java = { .mode = ML_JAVA };
+    CHECK_SHAPE(&java, JAVA, "[+[[+=[+");
+}
+
 void suite_multiline(void)
 {
+    test_run("multiline/python-trace-boundaries", test_python_trace_boundaries);
+    test_run("multiline/go-register-adjacency", test_go_register_adjacency);
+    test_run("multiline/explicit-format-overrides", test_explicit_format_overrides);
+    test_run("multiline/stack-boundaries", test_stack_boundaries);
+    test_run("multiline/auto-access-boundaries", test_auto_access_boundaries);
+    test_run("multiline/auto-klog-brackets", test_auto_klog_and_bracket_boundaries);
+    test_run("multiline/postgres-prefixes", test_postgres_prefix_boundaries);
     test_run("multiline/json-line-never-continues", test_json_line_is_never_a_continuation);
     test_run("multiline/node-mode", test_node_mode);
     test_run("multiline/postgres-mode", test_postgres_mode);

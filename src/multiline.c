@@ -94,8 +94,25 @@ bool multiline_python_header(const char *line, size_t len)
     static const char TRACE[] = "Traceback (most recent call last):";
     if (len && line[len - 1] == '\r')
         len--;
-    return (len == sizeof(TRACE) - 1 && starts_with(line, len, TRACE)) ||
-           (starts_with(line, len, "  File \"") && memmem(line, len, "\", line ", 8));
+    if (len == sizeof(TRACE) - 1 && starts_with(line, len, TRACE))
+        return true;
+    if (!starts_with(line, len, "  File \""))
+        return false;
+    // A standalone syntax-error frame can open a traceback. Require a line
+    // number so an ordinary file notice cannot claim the following event.
+    static const char MARK[] = "\", line ";
+    const char *at = line + 8;
+    const char *end = line + len;
+    while ((at = memmem(at, (size_t)(end - at), MARK, sizeof(MARK) - 1))) {
+        at += sizeof(MARK) - 1;
+        if (at == end || !is_digit(*at))
+            continue;
+        while (at < end && is_digit(*at))
+            at++;
+        if (at == end || *at == ',')
+            return true;
+    }
+    return false;
 }
 
 static bool python_exception_line(const char *s, size_t n)

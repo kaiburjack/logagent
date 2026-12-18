@@ -11,6 +11,7 @@ void suite_queue(void);
 void suite_yaml(void);
 void suite_json(void);
 void suite_multiline(void);
+void suite_events(void);
 void suite_parse(void);
 void suite_route(void);
 void suite_config(void);
