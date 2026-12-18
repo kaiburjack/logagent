@@ -11289,14 +11289,17 @@ static void scenario_json_lift_fields_off(void)
     env e;
     env_init(&e);
 
-    char *log = parse_env(&e, "parse:\n  json:\n    enabled: true\n    lift_fields: false\n");
+    char *log = parse_env(&e, "parse:\n  json:\n    enabled: true\n    lift_fields: false\n"
+                             "  text: {use: builtin.spring}\n  multiline: {default: none}\n");
     env_start_config(&e);
 
     it_append_cri(log, TS, "stdout", "F",
                   "{\"level\":\"error\",\"msg\":\"boom\",\"request_id\":\"abc\"}");
     it_append_cri(log, TS, "stdout", "F", "{\"t\":3,\"msg\":\"epoch\"}");
+    it_append_cri(log, TS, "stdout", "F",
+                  "2026-08-24T10:11:33.100Z  WARN 1 --- [billing] [main] a.B : late");
 
-    if (expect_lines(&e, 2, 5000)) {
+    if (expect_lines(&e, 3, 5000)) {
         it_lines l = it_read_lines(e.out);
         char    *sev = it_json_str(l.line[0], "severity");
         char    *msg = it_json_str(l.line[0], "message");
@@ -11305,7 +11308,16 @@ static void scenario_json_lift_fields_off(void)
         CHECK(strstr(l.line[0], "request_id") == nullptr);
         free(sev);
         free(msg);
-        CHECK(l.count == 2 && strstr(l.line[1], "\"fields\"") == nullptr);
+        CHECK(l.count == 3 && strstr(l.line[1], "\"fields\"") == nullptr);
+        if (l.count == 3) {
+            CHECK(strstr(l.line[2], "\"fields\"") == nullptr);
+            sev = it_json_str(l.line[2], "severity");
+            msg = it_json_str(l.line[2], "message");
+            CHECK_STR(sev ? sev : "", "WARNING");
+            CHECK_STR(msg ? msg : "", "late");
+            free(sev);
+            free(msg);
+        }
         it_free_lines(&l);
     }
 

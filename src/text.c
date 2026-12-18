@@ -175,8 +175,8 @@ static void put_field(parsed_line *out, const char *key, size_t key_len, bool pl
                                             size_t key_len, bool plain, const char *val,
                                             size_t val_len, uint64_t bit)
 {
-    if (out->field_count >= PARSE_MAX_FIELDS || out->field_count >= cfg->max_fields ||
-        key_len == 0) {
+    if (!cfg->lift_fields || out->field_count >= PARSE_MAX_FIELDS ||
+        out->field_count >= cfg->max_fields || key_len == 0) {
         out->lift_incomplete = true;
         return false;
     }
@@ -1274,9 +1274,11 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
         { "thread", 6, braced[nb - 1].s, (uint32_t)braced[nb - 1].len },
         { "logger", 6, line + logger, (uint32_t)(logger_end - logger) },
     };
-    if (nb == 2 && !out->field_count && cfg->max_fields >= _Countof(fields) &&
-        fields[0].val_len <= cfg->max_field_bytes && fields[1].val_len <= cfg->max_field_bytes &&
-        fields[2].val_len <= cfg->max_field_bytes && fields[3].val_len <= cfg->max_field_bytes) {
+    if (!cfg->lift_fields) {
+        out->lift_incomplete = true;
+    } else if (nb == 2 && !out->field_count && cfg->max_fields >= _Countof(fields) &&
+               fields[0].val_len <= cfg->max_field_bytes && fields[1].val_len <= cfg->max_field_bytes &&
+               fields[2].val_len <= cfg->max_field_bytes && fields[3].val_len <= cfg->max_field_bytes) {
         memcpy(out->fields, fields, sizeof(fields));
         out->layout = RECORD_KEYS_SPRING;
         out->field_count = _Countof(fields);

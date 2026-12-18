@@ -1035,6 +1035,40 @@ static void test_editable_presets(void)
     teardown(&f);
 }
 
+static void test_lifting_disabled(void)
+{
+    static const struct {
+        const char *profile;
+        const char *line;
+        const char *message;
+        log_severity severity;
+    } cases[] = {
+        { "builtin.spring", "2026-08-24T10:11:33.100Z  INFO 7 --- [billing] [main] a.B : ready",
+          "ready", LOG_SEV_INFO },
+        { "builtin.auto", "2026-08-24T10:11:33.100Z ERROR 7 --- [main] a.B : failed",
+          "failed", LOG_SEV_ERROR },
+        { "builtin.envoy", "[2026-12-18T14:31:06.123Z][19][warning][config] missing",
+          "missing", LOG_SEV_WARN },
+        { "builtin.logfmt", "level=info msg=ready id=4", "ready", LOG_SEV_INFO },
+        { "builtin.spring_common", "2026-08-24T10:11:33.100Z  WARN 1 --- [billing] [main] a.B : late",
+          "late", LOG_SEV_WARN },
+    };
+    fixture f;
+    setup(&f);
+    CHECK(load(&f, "version: 1\n"));
+    for (unsigned i = 0; i < _Countof(cases); i++) {
+        select_format(&f, cases[i].profile);
+        f.json.lift_fields = true;
+        CHECK(run(&f, cases[i].line) && f.out.field_count);
+        f.json.lift_fields = false;
+        CHECK(run(&f, cases[i].line));
+        CHECK_U64(f.out.field_count, 0);
+        CHECK(f.out.severity == cases[i].severity);
+        CHECK_MEM(f.out.msg, f.out.msg_len, cases[i].message);
+    }
+    teardown(&f);
+}
+
 static void test_declined_scratch(void)
 {
     fixture f;
@@ -1087,6 +1121,7 @@ void suite_format(void)
     test_run("format/lists-and-required-values", test_lists_and_required_values);
     test_run("format/duplicates-and-caps", test_duplicates_and_caps);
     test_run("format/detail-scratch", test_detail_scratch);
+    test_run("format/lifting-disabled", test_lifting_disabled);
     test_run("format/bounded-detail", test_bounded_detail);
     test_run("format/copied-crlf", test_copied_crlf);
     test_run("format/configured-role-crlf", test_configured_role_crlf);
