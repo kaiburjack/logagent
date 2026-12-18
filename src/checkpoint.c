@@ -517,8 +517,29 @@ static void take_end(checkpoint *cp, cp_entry *e, const source *src)
     }
 }
 
+static void drop_guard(checkpoint *cp, cp_entry *e)
+{
+    if (!e->guard_len)
+        return;
+    e->guard_len     = 0;
+    cp->guards_dirty = true;
+}
+
 static void take_guard(checkpoint *cp, cp_entry *e, const source *src)
 {
+    // The first checkpoint after a cut may already know the file by its
+    // rotated name. Replace its guard only once the new position is on disk.
+    if (e->guard_len && e->guard_cuts != src->cuts) {
+        if (!e->prior) {
+            e->prior      = true;
+            e->prior_at   = e->guard_at;
+            e->prior_hash = e->guard_hash;
+            e->prior_by   = e->guard_by;
+            e->prior_len  = e->guard_len;
+        }
+        drop_guard(cp, e);
+        cp->urgent = true;
+    }
     if (e->guard_len || !src->guard_len)
         return;
     e->guard_at      = src->read_offset;
@@ -618,14 +639,6 @@ void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
     cp->dirty = true;
 }
 
-static void drop_guard(checkpoint *cp, cp_entry *e)
-{
-    if (!e->guard_len)
-        return;
-    e->guard_len     = 0;
-    cp->guards_dirty = true;
-}
-
 static void point_at(checkpoint *cp, cp_entry *e, const char *path)
 {
     if (e->path && strcmp(e->path, path) == 0)
@@ -652,17 +665,6 @@ void checkpoint_update(checkpoint *cp, const source *src)
         if (!e)
             return;
         cp->dirty = true;
-    }
-    if (e->guard_len && e->guard_cuts != src->cuts) {
-        if (!e->prior) {
-            e->prior      = true;
-            e->prior_at   = e->guard_at;
-            e->prior_hash = e->guard_hash;
-            e->prior_by   = e->guard_by;
-            e->prior_len  = e->guard_len;
-        }
-        drop_guard(cp, e);
-        cp->urgent = true;
     }
     take_guard(cp, e, src);
     take_voices(cp, e, src);
@@ -1689,19 +1691,18 @@ static void load_voices(checkpoint *cp)
     bool ok = fgets(line, sizeof(line), f) &&
               strncmp(line, CHECKPOINT_VOICES_MAGIC "\n", sizeof(CHECKPOINT_VOICES_MAGIC)) == 0;
     while (ok && fgets(line, sizeof(line), f)) {
-        unsigned long long dev, ino, birth, at0, at1;
-        unsigned           v0, v1;
-        if (sscanf(line, "%llu %llu %llu %u %llu %u %llu", &dev, &ino, &birth, &v0, &at0, &v1,
-                   &at1) != 7 ||
-            v0 > UINT8_MAX || v1 > UINT8_MAX)
+        unsigned long long dev, ino, birth, voice[2], at[2];
+        if (sscanf(line, "%llu %llu %llu %llu %llu %llu %llu", &dev, &ino, &birth,
+                   &voice[0], &at[0], &voice[1], &at[1]) != 7)
             continue;
         cp_entry *e = find(cp, (dev_t)dev, (ino_t)ino, birth);
         if (!e)
             continue;
-        e->voice[0]    = (uint8_t)v0;
-        e->voice_at[0] = at0;
-        e->voice[1]    = (uint8_t)v1;
-        e->voice_at[1] = at1;
+        // An unknown nonzero lock would prevent auto-detection on that stream.
+        for (int s = 0; s < 2; s++) {
+            e->voice[s]    = voice[s] <= SOURCE_ML_AUTO_MAX ? (uint8_t)voice[s] : 0;
+            e->voice_at[s] = e->voice[s] ? at[s] : 0;
+        }
     }
     if (!ok)
         log_warn("checkpoint: %s is not a voices file; multiline auto decides again where "

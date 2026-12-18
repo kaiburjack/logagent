@@ -884,9 +884,13 @@ filter_result pipeline_accept_file(void *ud, const pod_identity *id)
     if (n && lc_first_match(&mr[0].match, sizeof(*mr), n, id, &p->meta) == -2)
         return FILTER_UNKNOWN;
     const text_override *tr = config_logconfig_text(p->lc, &n);
-    if (n && lc_first_match(&tr[0].match, sizeof(*tr), n, id, &p->meta) == -2)
+    int at = n ? lc_first_match(&tr[0].match, sizeof(*tr), n, id, &p->meta) : -1;
+    if (at == -2)
         return FILTER_UNKNOWN;
-    if (p->cfg_text_needs_meta && config_text_undecided(p->cfg, id, &p->meta))
+    // As in text_mode_for(), only auto consults lower-priority parser rules.
+    // A standalone agent without a pod cache cannot resolve missing labels.
+    if ((at < 0 || tr[at].mode == TEXT_AUTO) && p->cfg_text_needs_meta && p->meta.known &&
+        config_text_undecided(p->cfg, id, &p->meta))
         return FILTER_UNKNOWN;
     return FILTER_ACCEPT;
 }
@@ -1170,8 +1174,10 @@ bool pipeline_emit(void *ud, const entry *e)
     if (!pl.matched && !e->made) {
         text_mode mode = text_mode_for(p, e->src);
         int       si   = e->stream == LOG_STREAM_STDERR ? 1 : 0;
-        if (e->logfmt && (mode == TEXT_ISTIO || mode == TEXT_GO || mode == TEXT_LOGFMT ||
-                          (mode == TEXT_AUTO && e->src->text_memo[si] == TEXT_LOGFMT))) {
+        // Only joined records need a search for the end of the header.
+        if ((mode == TEXT_LOGFMT && !e->joined) ||
+            (e->logfmt && (mode == TEXT_ISTIO || mode == TEXT_GO ||
+                           (mode == TEXT_AUTO && e->src->text_memo[si] == TEXT_LOGFMT)))) {
             text_matched = text_parse_logfmt_scan(&p->scratch, &p->cfg->json, e->msg,
                                                   e->msg_len, &pl, e->logfmt);
         } else if (mode == TEXT_AUTO) {
@@ -1194,6 +1200,9 @@ bool pipeline_emit(void *ud, const entry *e)
          (e->joined && pl.severity != LOG_SEV_FATAL &&
           multiline_go_dump_within(e->msg, e->msg_len))))
         pl.severity = LOG_SEV_FATAL;
+    if (e->joined && pl.severity == LOG_SEV_UNKNOWN &&
+        multiline_python_exception(e->msg, e->msg_len))
+        pl.severity = LOG_SEV_ERROR;
 
     if (pl.severity == LOG_SEV_UNKNOWN && pl.field_count && !e->made)
         (void)parse_severity_from_fields(pl.fields, pl.field_count, &pl.severity);

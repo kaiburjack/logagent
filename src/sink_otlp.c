@@ -373,7 +373,9 @@ static bool body_sent(const otlp_sink *os, const record *r)
 {
     if (!r->msg_len || os->body_mode == SINK_BODY_NONE)
         return false;
-    if (os->body_mode == SINK_BODY_LINE || !r->field_count || r->msg_parsed || r->lift_incomplete)
+    // Fields parsed from the header cannot account for joined stack frames.
+    if (os->body_mode == SINK_BODY_LINE || !r->field_count || r->msg_parsed || r->joined ||
+        r->lift_incomplete)
         return true;
 
     if (record_field_data_bytes(r) > OTLP_ATTR_MAX) {

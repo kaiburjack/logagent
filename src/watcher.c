@@ -110,6 +110,7 @@ struct watcher {
         uint32_t unrouted;
         uint32_t collect_off;
         uint32_t deferred;
+        uint32_t open_deferred;
         uint32_t limit_hits;
         uint32_t deferred_full;
         uint32_t copies_waiting;
@@ -2101,12 +2102,23 @@ void watcher_scan(watcher *w)
     if (w->cfg.accept || w->cfg.routes_nowhere) {
         for (uint32_t i = 0; i < w->count; i++) {
             source *src = w->sources[i];
-            if (src->excluded || src->forget_position || src->fd < 0 ||
-                (!src->seen && !src->retired))
+            if (src->excluded || src->forget_position ||
+                (!src->awaiting_rules && (src->fd < 0 || (!src->seen && !src->retired))))
                 continue;
 
             bool          unroutable;
             filter_result v = verdict_of(w, &src->pod, &unroutable);
+            // A new selector can need labels even for a file already open.
+            // Leave its pending lines and group intact until the rule is known.
+            if (v == FILTER_UNKNOWN) {
+                src->awaiting_rules = true;
+                w->scan.open_deferred++;
+                continue;
+            }
+            if (src->awaiting_rules) {
+                src->awaiting_rules = false;
+                src->maybe_more     = true;
+            }
             if (v == FILTER_SELF) {
                 stop_by_rule(w, src);
                 metric_inc(w->m.retired_by_filter);
@@ -2129,6 +2141,10 @@ void watcher_scan(watcher *w)
             metric_inc(w->m.retired_by_filter);
         }
     }
+
+    for (uint32_t i = 0; i < w->count; i++)
+        if (!w->sources[i]->awaiting_rules)
+            tailer_refresh_group(&w->t, w->sources[i]);
 
     deferred_sweep(w);
     unread_sweep(w);
@@ -2154,7 +2170,7 @@ void watcher_scan(watcher *w)
     metric_set(w->m.filtered, w->scan.filtered);
     metric_set(w->m.unrouted, w->scan.unrouted);
     metric_set(w->m.collect_off, w->scan.collect_off);
-    metric_set(w->m.deferred, w->scan.deferred);
+    metric_set(w->m.deferred, w->scan.deferred + w->scan.open_deferred);
 
     metric_set(w->m.over_limit, w->scan.limit_hits);
     for (unsigned c = 0; c < FILE_ERR_CAUSES; c++) {
@@ -2284,11 +2300,23 @@ static bool end_awaited(const source *src)
            !src->compressed && !src->excluded && !src->forget_position && !src->read_failed;
 }
 
+static bool waiting_file_drained(const source *src)
+{
+    return src->retired && (src->eof || src->fd < 0) && !src->end_owed && !src->read_failed &&
+           !src->cut_pending && !src->skipping && !tailer_has_buffered(src) &&
+           !source_inflight(src) && src->safe_offset == src->read_offset;
+}
+
 static void arm_due(watcher *w, uint64_t now)
 {
     uint64_t due = UINT64_MAX;
     for (uint32_t i = 0; i < w->count; i++) {
         const source *src = w->sources[i];
+        if (src->awaiting_rules) {
+            if (waiting_file_drained(src))
+                due = LA_MIN(due, src->idle_since_ms + w->cfg.rotated_linger_ms);
+            continue;
+        }
         if (src->join_active && src->join_deadline_ms < due)
             due = src->join_deadline_ms;
         if ((src->retired || src->finished) && src->fd >= 0 && !src->excluded && src->eof &&
@@ -2327,6 +2355,16 @@ static void checkpoint_source(watcher *w, source *src)
 {
     if (src->forget_position) {
         checkpoint_stopped(w, src);
+    } else if (src->cut_pending) {
+        // The old file's trace is still waiting for a sink. Its ACKs, guard
+        // and multiline mode say nothing about the replacement contents.
+        source fresh = { .dev = src->dev, .ino = src->ino, .birth_ns = src->birth_ns,
+                         .path = src->path, .fd = src->fd, .cuts = src->cuts + 1,
+                         .end_owed = source_owes_end(src) };
+        if (!src->retired || !checkpoint_update_kept(w->cp, &fresh))
+            checkpoint_update(w->cp, &fresh);
+        if (fresh.fd >= 0)
+            note_size(w, &fresh);
     } else if ((src->retired || src->finished) && !src->excluded && src->unlinked) {
         if (delivered(src)) {
             if (!src->left_to_copy) {
@@ -2436,12 +2474,30 @@ static void say_end(watcher *w, source *src, uint64_t now)
     }
 }
 
+static bool end_unchanged(const source *src, const struct stat *st)
+{
+    if ((uint64_t)st->st_size != src->read_offset)
+        return false;
+    size_t n = src->guard_len;
+    if (!n)
+        return true;
+    uint8_t guard[SOURCE_GUARD];
+    return pread(src->fd, guard, n, (off_t)(src->read_offset - n)) == (ssize_t)n &&
+           memcmp(guard, src->guard, n) == 0;
+}
+
 static void reap(watcher *w)
 {
     uint64_t now = now_mono_ms();
 
     for (uint32_t i = 0; i < w->count;) {
         source *src = w->sources[i];
+        if (src->awaiting_rules &&
+            (!waiting_file_drained(src) ||
+             (src->fd >= 0 && now - src->idle_since_ms < w->cfg.rotated_linger_ms))) {
+            i++;
+            continue;
+        }
 
         if (src->forget_position && !src->excluded && src->read_offset >= src->stop_at)
             retire(src, true, now);
@@ -2455,6 +2511,19 @@ static void reap(watcher *w)
                 src->maybe_more = true;
                 src->eof        = false;
             }
+        }
+
+        if (src->awaiting_rules) {
+            // Metadata cannot change a record already delivered. Check for late
+            // writes and same-size replacements before giving up this slot.
+            if (src->fd >= 0 && (!stat_ok || !end_unchanged(src, &st))) {
+                src->eof = false;
+                i++;
+                continue;
+            }
+            src->maybe_more = false;
+            w->scan.open_deferred--;
+            metric_set(w->m.deferred, w->scan.deferred + w->scan.open_deferred);
         }
 
         if ((src->retired || src->finished) && src->fd >= 0 && src->eof && !src->maybe_more &&
@@ -2513,6 +2582,12 @@ static void reap(watcher *w)
     metric_set(w->m.files_open, w->count);
 }
 
+static bool ready_to_read(const source *src)
+{
+    return src->fd >= 0 && !src->excluded && !src->awaiting_rules &&
+           (!src->eof || src->maybe_more);
+}
+
 bool watcher_work(void *ud)
 {
     watcher *w = ud;
@@ -2535,7 +2610,8 @@ bool watcher_work(void *ud)
     uint64_t now = now_mono_ms();
     for (uint32_t i = 0; i < w->count; i++) {
         source *src = w->sources[i];
-        if (src->join_active && !(src->drain_capped && went_on_past_the_stop(src)))
+        if (src->join_active && !src->awaiting_rules &&
+            !(src->drain_capped && went_on_past_the_stop(src)))
             tailer_flush_expired(&w->t, src, now);
     }
 
@@ -2548,7 +2624,7 @@ bool watcher_work(void *ud)
     for (uint32_t i = 0; i < w->count; i++) {
         source *src  = w->sources[i];
         bool    held = held_back(src);
-        waiting += !held && !(src->fd < 0 || src->excluded || (src->eof && !src->maybe_more));
+        waiting += !held && ready_to_read(src);
     }
 
     uint32_t first = UINT32_MAX;
@@ -2556,7 +2632,7 @@ bool watcher_work(void *ud)
     for (uint32_t i = 0; i < w->count; i++) {
         uint32_t at  = (w->cursor + i) % w->count;
         source  *src = w->sources[at];
-        if (src->fd < 0 || src->excluded || (src->eof && !src->maybe_more))
+        if (!ready_to_read(src))
             continue;
         if (held_back(src)) {
             w->blocked = true;
@@ -2575,13 +2651,16 @@ bool watcher_work(void *ud)
             waiting--;
         if (slice > share)
             slice = share;
-        bool blocked = false;
+        bool   blocked = false;
+        bool   retry   = src->cut_pending;
         size_t n       = tailer_pump(&w->t, src, slice, &blocked);
         budget -= n;
         if (n > 0)
             src->idle_since_ms = now;
 
         if (blocked) {
+            if (src->cut_pending && !retry && !src->forget_position)
+                checkpoint_cut(w->cp, src->dev, src->ino, src->birth_ns, 0);
             src->maybe_more = true;
             w->blocked      = true;
             continue;
@@ -2598,7 +2677,7 @@ bool watcher_work(void *ud)
     bool tell = false;
     for (uint32_t i = 0; i < w->count; i++) {
         source *src = w->sources[i];
-        if (!src->ahead || src->fd < 0 || src->excluded || (src->eof && !src->maybe_more))
+        if (!src->ahead || !ready_to_read(src))
             continue;
         if (!held_back(src)) {
             more = true;
@@ -3036,7 +3115,7 @@ void watcher_drain_begin(watcher *w)
     for (uint32_t i = 0; i < w->count; i++) {
         source     *src = w->sources[i];
         struct stat st;
-        if (src->fd < 0 || src->excluded || fstat(src->fd, &st) != 0)
+        if (src->fd < 0 || src->excluded || src->awaiting_rules || fstat(src->fd, &st) != 0)
             continue;
         src->drain_to     = (uint64_t)st.st_size;
         src->drain_capped = true;
@@ -3116,7 +3195,7 @@ uint32_t watcher_flush(watcher *w)
 {
     uint32_t stuck = 0;
     for (uint32_t i = 0; i < w->count; i++) {
-        if (!tailer_flush(&w->t, w->sources[i]))
+        if (!w->sources[i]->awaiting_rules && !tailer_flush(&w->t, w->sources[i]))
             stuck++;
     }
     return stuck;
@@ -3246,7 +3325,7 @@ uint32_t watcher_watches(const watcher *w)
 
 uint32_t watcher_deferred_count(const watcher *w)
 {
-    uint32_t n = 0;
+    uint32_t n = w->scan.open_deferred;
     for (uint32_t i = 0; i < w->deferred_count; i++)
         n += !w->deferred_files[i].decided;
     return n;

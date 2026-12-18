@@ -1210,17 +1210,26 @@ static bool bind_telemetry(binder *b, yaml_node *root)
     return true;
 }
 
-static bool bind_multiline_rule(binder *b, yaml_node *n, const char *path, multiline_rule *out)
+static bool bind_multiline_rule(binder *b, yaml_node *n, const char *path, const char *mode_key,
+                                multiline_rule *out)
 {
     bool explicit_pattern = yaml_map_get(n, "start") || yaml_map_get(n, "continuation");
+    // Replace both globs together. An inherited start would shadow a rule's continuation.
+    if (explicit_pattern) {
+        out->start = nullptr;
+        out->cont  = nullptr;
+    }
 
-    yaml_node *mode = yaml_map_get(n, "mode");
+    yaml_node *mode = yaml_map_get(n, mode_key);
     if (mode) {
         const char *s;
         if (!yaml_as_string(mode, &s) || !multiline_mode_from_name(s, &out->mode)) {
-            berr(b, mode->line,
-                 "%s.mode must be none, indented, java, python, go, timestamp, pattern, node, postgres or auto",
-                 path);
+            if (strcmp(mode_key, "default") == 0)
+                berr(b, mode->line, "%s.default is not a mode", path);
+            else
+                berr(b, mode->line,
+                     "%s.mode must be none, indented, java, python, go, timestamp, pattern, node, postgres or auto",
+                     path);
             return false;
         }
     }
@@ -1251,6 +1260,11 @@ static bool bind_multiline_rule(binder *b, yaml_node *n, const char *path, multi
         berr(b, n->line, "%s sets start/continuation, which only apply to mode \"pattern\"",
              path);
         return false;
+    }
+    if (out->mode == ML_PATTERN) {
+        // Compare the effective glob on reload without retaining old config strings.
+        const char *glob = out->start ? out->start : out->cont;
+        out->pattern_hash = fnv1a64(glob, strlen(glob)) ^ (out->start ? 0 : UINT64_MAX);
     }
     return true;
 }
@@ -1352,37 +1366,8 @@ static bool bind_parse(binder *b, yaml_node *root)
     if (!want_kind(b, m, YAML_MAP, "parse.multiline"))
         return false;
 
-    yaml_node *dflt = yaml_map_get(m, "default");
-    if (dflt) {
-        const char *s;
-        if (!yaml_as_string(dflt, &s) || !multiline_mode_from_name(s, &b->c->multiline.dflt.mode)) {
-            berr(b, dflt->line, "parse.multiline.default is not a mode");
-            return false;
-        }
-    }
-    if (!bind_duration(b, m, "flush_timeout", "parse.multiline.flush_timeout", 10, 600000,
-                       &b->c->multiline.dflt.flush_timeout_ms) ||
-        !bind_u32(b, m, "max_lines", "parse.multiline.max_lines", 2, 100000,
-                  &b->c->multiline.dflt.max_lines) ||
-        !bind_size(b, m, "max_bytes", "parse.multiline.max_bytes", 1024, 64u << 20,
-                   &b->c->multiline.dflt.max_bytes) ||
-        !bind_string(b, m, "start", "parse.multiline.start", &b->c->multiline.dflt.start) ||
-        !bind_string(b, m, "continuation", "parse.multiline.continuation",
-                     &b->c->multiline.dflt.cont))
+    if (!bind_multiline_rule(b, m, "parse.multiline", "default", &b->c->multiline.dflt))
         return false;
-
-    if (b->c->multiline.dflt.mode == ML_PATTERN && !b->c->multiline.dflt.start &&
-        !b->c->multiline.dflt.cont) {
-        berr(b, m->line,
-             "parse.multiline uses mode \"pattern\" but sets neither start nor continuation");
-        return false;
-    }
-    if (b->c->multiline.dflt.mode != ML_PATTERN &&
-        (b->c->multiline.dflt.start || b->c->multiline.dflt.cont)) {
-        berr(b, m->line,
-             "parse.multiline sets start/continuation, which only apply to mode \"pattern\"");
-        return false;
-    }
 
     yaml_node *rules = yaml_map_get(m, "rules");
     if (!rules)
@@ -1411,7 +1396,7 @@ static bool bind_parse(binder *b, yaml_node *root)
         snprintf(sub, sizeof(sub), "%s.match", path);
         if (!bind_match(b, item, "match", sub, &ov[i].match) ||
             !require_path_only(b, &ov[i].match, yaml_map_get(item, "match"), sub) ||
-            !bind_multiline_rule(b, item, path, &ov[i].rule))
+            !bind_multiline_rule(b, item, path, "mode", &ov[i].rule))
             return false;
     }
 
@@ -3113,7 +3098,7 @@ static bool bind_lc_collect(binder *b, yaml_node *n, config_logconfig *d)
     return true;
 }
 
-static bool bind_lc_multiline(binder *b, yaml_node *n, config_logconfig *d)
+static bool bind_lc_multiline(binder *b, yaml_node *n, config_logconfig *d, const config *base)
 {
     if (!want_kind(b, n, YAML_SEQ, "multiline"))
         return false;
@@ -3125,6 +3110,8 @@ static bool bind_lc_multiline(binder *b, yaml_node *n, config_logconfig *d)
     if (n->u.seq.count == 0)
         return true;
 
+    // A LogConfig selects the mode and its own globs. Keep the agent's limits.
+    const multiline_rule limits = base ? base->multiline.dflt : multiline_rule_defaults();
     multiline_override *ov = arena_calloc(&b->c->arena, n->u.seq.count * sizeof(*ov));
     if (!ov) {
         berr(b, n->line, "out of memory");
@@ -3147,8 +3134,10 @@ static bool bind_lc_multiline(binder *b, yaml_node *n, config_logconfig *d)
             berr(b, item->line, "%s has no mode", path);
             return false;
         }
-        ov[i].rule = multiline_rule_defaults();
-        if (!bind_multiline_rule(b, item, path, &ov[i].rule))
+        ov[i].rule.flush_timeout_ms = limits.flush_timeout_ms;
+        ov[i].rule.max_lines        = limits.max_lines;
+        ov[i].rule.max_bytes        = limits.max_bytes;
+        if (!bind_multiline_rule(b, item, path, "mode", &ov[i].rule))
             return false;
         const char *origin = nullptr;
         snprintf(sub, sizeof(sub), "%s.origin", path);
@@ -3505,7 +3494,7 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
     if (ok && (n = yaml_map_get(root, "collect")) != nullptr)
         ok = bind_lc_collect(&b, n, d);
     if (ok && (n = yaml_map_get(root, "multiline")) != nullptr)
-        ok = bind_lc_multiline(&b, n, d);
+        ok = bind_lc_multiline(&b, n, d, base);
     if (ok && (n = yaml_map_get(root, "text")) != nullptr)
         ok = bind_lc_text(&b, n, d);
     if (ok && (n = yaml_map_get(root, "edit")) != nullptr)
@@ -3612,11 +3601,7 @@ uint32_t config_logconfig_left_out(const config_logconfig *d, const char **origi
 
 text_mode config_text_for(const config *c, const pod_identity *id)
 {
-    for (uint32_t i = 0; i < c->text.rule_count; i++) {
-        if (match_rule_matches_path(&c->text.rules[i].match, id))
-            return c->text.rules[i].mode;
-    }
-    return c->text.dflt;
+    return config_text_for_meta(c, id, nullptr);
 }
 
 text_mode config_text_for_meta(const config *c, const pod_identity *id, const pod_meta *meta)
@@ -3662,31 +3647,26 @@ bool config_text_undecided(const config *c, const pod_identity *id, const pod_me
     return false;
 }
 
-const multiline_rule *config_multiline_for(const config *c, const pod_identity *id)
-{
-    for (uint32_t i = 0; i < c->multiline.rule_count; i++) {
-        if (match_rule_matches_path(&c->multiline.rules[i].match, id))
-            return &c->multiline.rules[i].rule;
-    }
-    return &c->multiline.dflt;
-}
-
 const multiline_rule *config_multiline_rule_for(const config *c, const pod_identity *id)
 {
+    // Even an auto rule can set per-container limits.
     for (uint32_t i = 0; i < c->multiline.rule_count; i++) {
-        if (match_rule_matches_path(&c->multiline.rules[i].match, id)) {
-            if (c->multiline.rules[i].rule.mode == ML_AUTO)
-                return nullptr;
+        if (match_rule_check(&c->multiline.rules[i].match, id, nullptr) == MATCH_YES)
             return &c->multiline.rules[i].rule;
-        }
     }
     return nullptr;
+}
+
+const multiline_rule *config_multiline_for(const config *c, const pod_identity *id)
+{
+    const multiline_rule *r = config_multiline_rule_for(c, id);
+    return r ? r : &c->multiline.dflt;
 }
 
 const redact_rule *config_redact_for(const config *c, const pod_identity *id)
 {
     for (uint32_t i = 0; i < c->redact.rule_count; i++) {
-        if (match_rule_matches_path(&c->redact.rules[i].match, id))
+        if (match_rule_check(&c->redact.rules[i].match, id, nullptr) == MATCH_YES)
             return &c->redact.rules[i].rule;
     }
     return &c->redact.dflt;

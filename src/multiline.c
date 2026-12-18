@@ -31,26 +31,41 @@ static bool digits(const char *s, size_t len, size_t off, size_t n)
     return true;
 }
 
+static int two(const char *s)
+{
+    return (s[0] - '0') * 10 + (s[1] - '0');
+}
+
 static bool looks_like_timestamp(const char *s, size_t len)
 {
     size_t off = 0;
     if (len > 0 && (s[0] == '[' || s[0] == '<'))
         off = 1;
 
-    if (digits(s, len, off, 4) && off + 10 <= len && (s[off + 4] == '-' || s[off + 4] == '/') &&
-        digits(s, len, off + 5, 2) && (s[off + 7] == '-' || s[off + 7] == '/') &&
-        digits(s, len, off + 8, 2))
-        return true;
+    if (off + 10 <= len && (s[off + 4] == '-' || s[off + 4] == '/') &&
+        s[off + 7] == s[off + 4] && digits(s, len, off, 4) && digits(s, len, off + 5, 2) &&
+        digits(s, len, off + 8, 2) && (off + 10 == len || !is_digit(s[off + 10]))) {
+        int month = two(s + off + 5), day = two(s + off + 8);
+        if (month < 1 || month > 12 || day < 1 || day > 31)
+            return false;
+        return day <= 28 || day <= days_in_month(two(s + off) * 100 + two(s + off + 2), month);
+    }
 
     if (digits(s, len, off, 2) && off + 8 <= len && s[off + 2] == ':' &&
         digits(s, len, off + 3, 2) && s[off + 5] == ':' && digits(s, len, off + 6, 2))
-        return true;
+        return two(s + off) <= 23 && two(s + off + 3) <= 59 && two(s + off + 6) <= 60 &&
+               (off + 8 == len || !is_digit(s[off + 8]));
 
     if (off + 6 <= len && s[off + 3] == ' ' && text_month(s + off)) {
         size_t d = off + 4;
         while (d < len && s[d] == ' ')
             d++;
-        return digits(s, len, d, 1);
+        if (d == len || !is_digit(s[d]))
+            return false;
+        int day = s[d++] - '0';
+        if (d < len && is_digit(s[d]))
+            day = day * 10 + s[d++] - '0';
+        return day > 0 && day <= 31 && (d == len || !is_digit(s[d]));
     }
     return false;
 }
@@ -74,41 +89,89 @@ static bool python_chain_line(const char *s, size_t n)
            starts_with(s, n, "The above exception was the direct cause");
 }
 
-static bool python_exception_line(const char *s, size_t n)
+bool multiline_python_header(const char *line, size_t len)
 {
-    if (n == 0 || s[0] < 'A' || s[0] > 'Z')
-        return false;
-    bool   lower = false;
-    size_t i = 0, stop = n < 64 ? n : 64;
-    while (i < stop && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') ||
-                        (s[i] >= '0' && s[i] <= '9') || s[i] == '_' || s[i] == '.')) {
-        lower |= s[i] >= 'a' && s[i] <= 'z';
-        i++;
-    }
-    if (!lower)
-        return false;
-    if (i == n)
-        return true;
-    if (i == stop)
-        return false;
-    return s[i] == ':';
+    static const char TRACE[] = "Traceback (most recent call last):";
+    if (len && line[len - 1] == '\r')
+        len--;
+    return (len == sizeof(TRACE) - 1 && starts_with(line, len, TRACE)) ||
+           (starts_with(line, len, "  File \"") && memmem(line, len, "\", line ", 8));
 }
 
-static multiline_action classify_python(const char *first, size_t first_len, const char *line,
-                                        size_t len)
+static bool python_exception_line(const char *s, size_t n)
 {
-    bool in_traceback = starts_with(first, first_len, "Traceback (most recent call last)") ||
-                        starts_with(first, first_len, "  File \"");
-
-    if (is_indented(line, len))
-        return ML_CONTINUE;
-    if (in_traceback) {
-        if (len == 0 || python_chain_line(line, len) ||
-            starts_with(line, len, "Traceback (most recent call last)") ||
-            python_exception_line(line, len))
-            return ML_CONTINUE;
+    // Exceptions outside builtins are printed with their module name.
+    // Test the class name, so "requests.exceptions.HTTPError" qualifies
+    // while a logging level like "INFO:" does not.
+    bool   lower = false;
+    size_t name = 0;
+    for (size_t i = 0; i < n && s[i] != ':'; i++) {
+        char c = s[i];
+        if (c == '.') {
+            if (i == name)
+                return false;
+            name  = i + 1;
+            lower = false;
+        } else if (c >= 'a' && c <= 'z') {
+            lower = true;
+        } else if (!(c >= 'A' && c <= 'Z') && c != '_' && !(i > name && is_digit(c))) {
+            return false;
+        }
     }
-    return ML_START;
+    // A qualified exception class can be all capitals (e.g. driver.EOF).
+    return (lower || name != 0) && name < n && s[name] >= 'A' && s[name] <= 'Z';
+}
+
+static size_t last_line_start(const char *s, size_t n)
+{
+    while (n && s[n - 1] != '\n')
+        n--;
+    return n;
+}
+
+static bool python_source(const char *group, size_t n, const char *line, size_t len)
+{
+    if (!starts_with(line, len, "    "))
+        return false;
+    size_t at = last_line_start(group, n);
+    return starts_with(group + at, n - at, "  File \"");
+}
+
+// A class such as TypeError can end a traceback or start a console stack.
+// Only walk back through the indented source and caret lines above it.
+static bool follows_python_frame(const char *group, size_t n)
+{
+    while (n) {
+        size_t at = last_line_start(group, n);
+        if (starts_with(group + at, n - at, "  File \"") ||
+            starts_with(group + at, n - at, "Traceback (most recent call last)"))
+            return true;
+        if (!at || !is_indented(group + at, n - at))
+            break;
+        n = at - 1;
+    }
+    return false;
+}
+
+static bool python_continues(const char *group, size_t n, bool new_traceback)
+{
+    while (n && (group[n - 1] == '\r' || group[n - 1] == '\n' ||
+                 group[n - 1] == ' ' || group[n - 1] == '\t'))
+        n--;
+    size_t at = last_line_start(group, n);
+    // A chain marker can introduce another traceback. An exception line
+    // otherwise ends the trace, even if the next message looks like a class.
+    return new_traceback ? python_chain_line(group + at, n - at)
+                         : !python_exception_line(group + at, n - at);
+}
+
+bool multiline_python_exception(const char *group, size_t n)
+{
+    if (!n || (group[0] != 'T' && group[0] != ' '))
+        return false;
+    const char *nl = mem_find(group, '\n', n);
+    return nl && multiline_python_header(group, (size_t)(nl - group)) &&
+           !python_continues(group, n, false);
 }
 
 static bool go_dump_header(const char *s, size_t len)
@@ -123,7 +186,9 @@ static bool go_dump_header(const char *s, size_t len)
     case '[':
         return starts_with(s, len, "[signal ");
     case 'S':
-        return starts_with(s, len, "SIGQUIT:");
+        return starts_with(s, len, "SIGQUIT:") || starts_with(s, len, "SIGSEGV:") ||
+               starts_with(s, len, "SIGABRT:") || starts_with(s, len, "SIGBUS:") ||
+               starts_with(s, len, "SIGILL:") || starts_with(s, len, "SIGFPE:");
     default:
         return false;
     }
@@ -139,6 +204,16 @@ static bool go_frame_func(const char *s, size_t n)
     return mem_find(s, '(', n) != nullptr;
 }
 
+bool multiline_go_registers(const char *group, size_t group_len, const char *line, size_t len)
+{
+    // The Go runtime prints these pairs directly below a signal header.
+    if (!group_len || !starts_with(line, len, "PC=0x") || !memmem(line, len, " m=", 3) ||
+        !memmem(line, len, " sigcode=", 9))
+        return false;
+    size_t at = last_line_start(group, group_len);
+    return at < group_len && group[at] == 'S' && go_dump_header(group + at, group_len - at);
+}
+
 static multiline_action classify_go(const char *first, size_t first_len, const char *line,
                                     size_t len)
 {
@@ -150,7 +225,8 @@ static multiline_action classify_go(const char *first, size_t first_len, const c
         starts_with(line, len, "[signal "))
         return ML_CONTINUE;
 
-    if (go_dump_header(first, first_len) && !go_dump_header(line, len))
+    if (go_dump_header(first, first_len) && !go_dump_header(line, len) &&
+        !looks_like_timestamp(line, len))
         return ML_CONTINUE;
     if (go_frame_func(line, len) && memmem(first, first_len, "panic", 5) != nullptr)
         return ML_CONTINUE;
@@ -184,7 +260,7 @@ static bool brace_close(const char *s, size_t n)
     return n == 1 && s[0] == '}';
 }
 
-static bool line_is_json_object(const char *s, size_t n)
+static bool braced_line(const char *s, size_t n, multiline_action *action)
 {
     size_t a = 0;
     while (a < n && (s[a] == ' ' || s[a] == '\t'))
@@ -194,7 +270,17 @@ static bool line_is_json_object(const char *s, size_t n)
     size_t b = n;
     while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r'))
         b--;
-    return s[b - 1] == '}';
+    if (s[b - 1] != '}')
+        return false;
+    if (action) {
+        // A map like {key: value} starts a record but can have stack frames.
+        // Only a quoted key or an empty object looks like standalone JSON.
+        a++;
+        while (a < b - 1 && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r'))
+            a++;
+        *action = a == b - 1 || s[a] == '"' ? ML_SINGLE : ML_START;
+    }
+    return true;
 }
 
 static size_t without_cr(const char *s, size_t n)
@@ -202,17 +288,37 @@ static size_t without_cr(const char *s, size_t n)
     return n && s[n - 1] == '\r' ? n - 1 : n;
 }
 
+bool multiline_python_continuation(const char *group, size_t n, const char *line, size_t len)
+{
+    len = without_cr(line, len);
+    if (braced_line(line, len, nullptr))
+        return python_source(group, n, line, len);
+    if (!len || python_chain_line(line, len))
+        return true;
+    if (is_indented(line, len) && !starts_with(line, len, "  File \""))
+        return true;
+    bool traceback = starts_with(line, len, "Traceback (most recent call last)");
+    return (traceback || is_indented(line, len) || python_exception_line(line, len)) &&
+           python_continues(group, n, traceback);
+}
+
 multiline_action multiline_classify(const multiline_rule *r, const char *first, size_t first_len,
                                     const char *line, size_t len)
 {
-    if (!r || r->mode == ML_NONE || !first)
+    if (!r || r->mode == ML_NONE)
         return ML_START;
 
-    len       = without_cr(line, len);
+    len = without_cr(line, len);
+    multiline_action object;
+    if (r->mode != ML_PATTERN && braced_line(line, len, &object)) {
+        // A traceback can display a dictionary literal as source code.
+        if (r->mode == ML_PYTHON && first && python_source(first, first_len, line, len))
+            return ML_CONTINUE;
+        return object;
+    }
+    if (!first)
+        return ML_START;
     first_len = without_cr(first, first_len);
-
-    if (r->mode != ML_PATTERN && line_is_json_object(line, len))
-        return ML_START;
 
     switch (r->mode) {
     case ML_INDENTED:
@@ -220,7 +326,10 @@ multiline_action multiline_classify(const multiline_rule *r, const char *first, 
     case ML_JAVA:
         return classify_java(first, first_len, line, len);
     case ML_PYTHON:
-        return classify_python(first, first_len, line, len);
+        if (starts_with(first, first_len, "Traceback (most recent call last)") ||
+            starts_with(first, first_len, "  File \""))
+            return multiline_python_continuation(first, first_len, line, len) ? ML_CONTINUE : ML_START;
+        return is_indented(line, len) && !starts_with(line, len, "  File \"") ? ML_CONTINUE : ML_START;
     case ML_GO:
         return classify_go(first, first_len, line, len);
     case ML_TIMESTAMP:
@@ -239,14 +348,10 @@ multiline_action multiline_classify(const multiline_rule *r, const char *first, 
             return ML_CONTINUE;
         return ML_START;
 
-    case ML_POSTGRES: {
-        if (is_indented(line, len))
-            return ML_CONTINUE;
-        bool part;
-        if (text_postgres_head(line, len, &part) && part)
+    case ML_POSTGRES:
+        if (is_indented(line, len) || text_postgres_continuation(first, first_len, line, len))
             return ML_CONTINUE;
         return ML_START;
-    }
 
     case ML_AUTO:
         return ML_START;
@@ -256,6 +361,90 @@ multiline_action multiline_classify(const multiline_rule *r, const char *first, 
         break;
     }
     return ML_START;
+}
+
+// A timestamped failure can introduce a stack with a bare exception class.
+// Preserve that context while allowing a console stack after a startup notice.
+static bool introduces_error(const char *s, size_t n, bool python)
+{
+    if (!looks_like_timestamp(s, n))
+        return false;
+    n = without_cr(s, n);
+    if (n && s[n - 1] == ':')
+        return true;
+    for (size_t i = 0; i < n && i < 96;) {
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '['))
+            i++;
+        size_t start = i;
+        while (i < n && s[i] != ' ' && s[i] != '\t' && s[i] != ']')
+            i++;
+        // A PID or request count can look like a numeric syslog level.
+        // Go's standard logger accepts a colon after a level name.
+        size_t end = i;
+        if (end > start && s[end - 1] == ':')
+            end--;
+        log_severity level;
+        if (end > start && !is_digit(s[start]) && log_severity_parse(s + start, end - start, &level))
+            return level >= LOG_SEV_ERROR;
+        i++;
+    }
+    // Keep a timestamp with no explicit level alongside its Python traceback.
+    return python;
+}
+
+multiline_action multiline_classify_auto(multiline_mode mode, const char *first, size_t first_len,
+                                         size_t group_len, const char *line, size_t len)
+{
+    // The usual dated line needs no other format probes. PostgreSQL also
+    // timestamps its continuation lines, with a space after the date.
+    if (mode == ML_TIMESTAMP && len && is_digit(line[0]) && looks_like_timestamp(line, len)) {
+        if (first && len > 10 && line[10] == ' ' &&
+            text_postgres_continuation(first, first_len, line, len))
+            return ML_CONTINUE;
+        return ML_START;
+    }
+
+    // A klog block quotes each line with a tab, including JSON values.
+    if (first && is_indented(line, len)) {
+        size_t n = without_cr(first, first_len);
+        if (n >= 2 && first[n - 1] == '<' && first[n - 2] == '=' && text_klog_header(first, n)) {
+            if (line[0] == '\t')
+                return ML_CONTINUE;
+            size_t end = without_cr(line, len);
+            if (end >= 2 && line[end - 2] == '=' && line[end - 1] == '<')
+                return ML_CONTINUE;
+            if (starts_with(line, len, " >") && (end == 2 || line[2] == ' '))
+                return ML_END;
+        }
+    }
+
+    if (len && line[0] == '[' && text_envoy_access(line, len))
+        return ML_SINGLE;
+    const multiline_rule rule = { .mode = mode };
+    multiline_action act = multiline_classify(&rule, first, first_len, line, len);
+    if (mode == ML_TIMESTAMP && first && act == ML_SINGLE &&
+        python_source(first, group_len, line, len))
+        return ML_CONTINUE;
+    if (first && (mode == ML_TIMESTAMP || mode == ML_GO) && len &&
+        (line[0] == 'T' || line[0] == ' ') && multiline_python_header(line, len) &&
+        !introduces_error(first, first_len, true))
+        return ML_START;
+    if ((mode != ML_TIMESTAMP && mode != ML_GO) || (first && act != ML_CONTINUE) ||
+        is_indented(line, len))
+        return act;
+
+    // Both modes otherwise absorb undated messages. Check for independent
+    // records on a mixed stream without changing its saved mode.
+    if (text_nginx_access(line, len) || text_haproxy_access(line, len))
+        return ML_SINGLE;
+    if (first && (text_klog_header(line, len) || text_klog_header(first, first_len)))
+        return ML_START;
+    if (first && line_error_led(first, first_len))
+        return brace_close(line, without_cr(line, len)) ? ML_END : ML_START;
+    if (first && line_error_led(line, len) && !follows_python_frame(first, group_len) &&
+        !(first_len == group_len && introduces_error(first, first_len, false)))
+        return ML_START;
+    return act;
 }
 
 static const struct {
@@ -317,13 +506,7 @@ bool multiline_go_dump_within(const char *msg, size_t len)
 
 bool multiline_klog_evidence(const char *line, size_t len)
 {
-    if (len < 6 ||
-        (line[0] != 'I' && line[0] != 'W' && line[0] != 'E' && line[0] != 'F'))
-        return false;
-    for (size_t i = 1; i < 5; i++)
-        if (line[i] < '0' || line[i] > '9')
-            return false;
-    return line[5] == ' ';
+    return text_klog_header(line, len);
 }
 
 bool multiline_postgres_evidence(const char *line, size_t len)

@@ -172,8 +172,10 @@ parse:
 
 Rules are checked in order, and the first match wins. `default` covers the rest. A rule picks
 the parser for a whole file before any line is read. It can test the path and the pod's labels
-and annotations (from the pod cache), but not stream, severity or fields. A rule whose label is
-not known yet does not apply, and the default does, so no line waits for enrichment.
+and annotations (from the pod cache), but not stream, severity or fields. With a pod cache,
+the file waits if a missing label could affect the choice. Without a pod cache, the agent
+skips label-dependent text rules and uses the next matching rule or the default. An explicit
+LogConfig parser other than `auto` takes precedence over these rules.
 
 | mode | for | lifts |
 |---|---|---|
@@ -2072,8 +2074,9 @@ The record then carries the text twice: as the body and as thirty attributes.
 fields hold the whole line. A line no parser recognised keeps its text, which is all it has. So
 does a line whose fields hold less than it: a value cut at `max_field_bytes`, members past
 `max_fields`, a key that is repeated, empty or over 128 bytes, a second `msg` or `time`.
-The body also stays when OTLP cuts an attribute at 1,024 bytes, when logfmt leaves text
-outside the pairs, or when an Envoy access log contains a value the parser skips.
+The body also stays for joined records, when OTLP cuts an attribute at 1,024 bytes, when
+logfmt leaves text outside the pairs, or when an Envoy access log contains a value the parser
+skips. Fields from a header can leave out the stack frames that follow it.
 
 #### Compression
 
@@ -3244,10 +3247,10 @@ Three behaviours in detail:
   [A container nothing can deliver is not read](#a-container-nothing-can-deliver-is-not-read)).
   An explicit `collect: true` in a more specific resource re-includes what a broader exclusion
   turned off, which the ConfigMap's include/exclude sets cannot express.
-- **Multiline and parser rules with a selector may wait.** A join rule is needed before the first
-  line, and a selector depends on pod labels. So a file with an undecided rule waits, losing
-  nothing, for its pod's metadata. Control-plane mode pushes metadata ahead, so the wait is short.
-  Routing never waits; parsing must, or it would join wrongly for good.
+- **Multiline and parser rules with a selector may wait.** A selector needs pod labels to decide
+  how to parse the file. If a new rule applies to an open file and the labels are missing, the
+  agent pauses reading and keeps any partial lines and open group until the rule can be decided.
+  Control-plane mode pushes metadata ahead, so the wait is usually short. Routing never waits.
   `logagent_logconfig_unresolved_total` counts the rare case where metadata was still missing and
   the configured fallback decided. It should stay at zero.
 - **Label changes apply within a bounded delay.** Records route by new labels at once. Files waiting
@@ -3274,6 +3277,10 @@ stack, a klog header, a PostgreSQL or pgpool line, or a Go runtime dump's `panic
 rule anywhere (a team's resource, the ConfigMap's `rules:`) beats `auto`. The ConfigMap's default
 does not, because a cluster-wide `auto` exists to replace it. A file nothing recognises ships plain
 messages, as with no configuration.
+
+LogConfig multiline rules inherit the agent's `flush_timeout`, `max_lines` and `max_bytes`.
+When a LogConfig selects `auto`, a matching ConfigMap rule can set limits for just that
+container, even if it also selects `auto`.
 
 The control plane's side is configured under `control_plane.logconfigs`:
 
@@ -3394,20 +3401,36 @@ Loki, unreadable in both backends.
 | `none` | nothing (default) |
 | `indented` | lines starting with whitespace |
 | `java` | `\tat …`, `Caused by:`, `Suppressed:`, `… 3 more` |
-| `python` | `Traceback (most recent call last):` through the exception line |
+| `python` | `Traceback (most recent call last):` through the exception line. A Python exception chain stays together. Independent tracebacks start new records |
 | `go` | `panic:` and the goroutine dump under it |
 | `timestamp` | a new record wherever a line starts with a date or a time |
 | `pattern` | your own globs, via `start` and/or `continuation` |
 | `node` | a V8 stack frame (`    at f (file:1:2)`) continues the record before it. Under an Error-led head, the object literal Node appends for an error's own properties (`  code: 'ENOENT',` ... `}`) joins too; under a pino-pretty clock head (`[20:18:42.698] INFO`), the indented field lines do. A console-printed stack or record stays one event |
-| `postgres` | PostgreSQL's and Pgpool-II's DETAIL, HINT, STATEMENT, CONTEXT, QUERY and LOCATION lines, and tab-led lines (a statement spanning lines), continue the message before them. An error and everything the server wrote about it stay one record |
-| `auto` | nothing until the file shows a timestamp-led line, then like `timestamp`: traces, banners and wrapped output join the timestamped line before them. A stream locks to `node` on an Error-led line, a V8 frame or a pino-pretty clock head; to `indented` on a klog header (`E0824 ...`), for the tab-led continuation detail klog writers append; to `postgres` on a PostgreSQL or pgpool line, ahead of the timestamp lock it would also take; to `go` on a Go runtime dump (`panic:`, `fatal error:`, `SIGQUIT:`), so the goroutine dump is one record. A file with none of these never joins, the safe choice. Decided per file and stream, and kept across restarts in `<checkpoint.path>.voices`, so a file read again from its position is grouped as before, not by the line it resumes on |
+| `postgres` | PostgreSQL's and Pgpool-II's DETAIL, HINT, STATEMENT, CONTEXT, QUERY and LOCATION lines continue a PostgreSQL message. Different process IDs in comparable prefixes start separate records. Indented statement lines also join |
+| `auto` | Chooses a mode for each file and stream. A dated line selects `timestamp`, a PostgreSQL or pgpool header takes precedence and selects `postgres`. An Error-led line, a V8 frame or a pino-pretty clock selects `node`. A klog header selects `indented` and a runtime dump such as `panic:`, `fatal error:` or `SIGQUIT:` selects `go`. The selection survives restarts in `<checkpoint.path>.voices`. Python tracebacks join for the duration of the trace alone. Other lines stay separate until the agent recognises a format |
 
 With `auto`, a stream that starts with timestamped messages can also carry standalone logfmt
 records. For example, Istio writes timestamped startup messages before its first
 `start_time=… method=GET path="/ok" response_code=200` access log. An unindented line starting
 with a letter or underscore and made up of at least two space-separated pairs closes any open
-group and ships immediately. Later timestamped messages still collect their trace lines.
+timestamp group and ships immediately, with either LF or CRLF line endings. Go runtime
+registers directly under a signal header stay in the dump. Later timestamped messages still
+collect their trace lines.
 Use explicit `timestamp` mode if unindented pairs are part of the preceding record.
+
+On a timestamped stream, `auto` also recognises NGINX, HAProxy and bracketed Envoy access
+logs, klog headers, PostgreSQL details and Node error stacks. A klog header includes a date,
+clock and caller. If the process ID is absent, the caller must include a filename and line
+number. An application error code such as `E1001` alone cannot select klog.
+
+A bare exception can continue a timestamped error or a line introducing the stack with a
+colon. A standalone Python traceback ending in an exception gets level `ERROR` if no
+other level was parsed. A second independent traceback starts a new record.
+
+Single-line JSON objects normally ship on their own, even when indented. A tabbed value
+inside a klog block in `auto` mode and a dictionary shown as source code in a Python
+traceback stay with their record. In `pattern` mode your globs decide the boundaries.
+Setting either glob in a rule replaces the inherited pair. If both are set, `start` wins.
 
 There is no regex engine, on purpose: a lot of code with pathological backtracking, run once per
 line on every node. A glob that would cost more than a few line reads to backtrack (`*aaa…ab`
@@ -3423,30 +3446,29 @@ parse:
 ```
 
 A group closes at the next line that starts one, or by `flush_timeout` when the container falls
-silent. A full sink is not silence: a group whose next line is read and waits for room waits with
-it. So does one whose next lines are written but unread (a stalled loop, a file behind).
+silent. CRI partial fragments from the same stream refresh the timer. Changing the mode or
+effective pattern on reload closes the current group. A timeout change alone applies to
+the open group, measured from its last activity. When a full sink holds
+up the next line, the group waits with it. It also waits for lines written but still unread.
 `max_lines` and `max_bytes` close a runaway group, as does `input.max_record_bytes` when smaller.
 The line that would overflow one record opens the next group, so a long trace arrives as several
 records with every line in one.
 
-A group also closes at once when:
-
-- its file rotates away and the drain reaches end of file: the next line is in the successor file;
-- a crashed container's next instance has its own file: the trace it died in ships whole, at once,
-  then the new instance's lines;
-- that crashed container's last output had no newline (a prompt, a progress bar, an `echo -n`): the
-  runtime's partial line, which nothing will complete, ships as it is, before the new instance's
-  lines, without `log.truncated`.
+When a file rotates, a complete group ships as soon as the drain reaches the end of the file.
+If the last CRI fragment or physical line is incomplete, the agent allows a late write to
+finish it during `input.rotated_linger`. When a crashed container has a new instance, the
+agent delivers the previous instance's last group before the new instance's lines. A final
+partial line such as the output of `echo -n` ships as it is, without `log.truncated`.
 
 Groups never span `stdout` and `stderr`.
 
 `logagent_multiline_cut_total` counts groups of more than one line closed by the timeout or a cap
 instead of their next entry. A one-line group closed that way is complete and moves no counter.
 
-Lines in an open group survive a crash: its bytes lie past every acknowledged record's end offset,
-so the checkpoint cannot pass them. A stop leaves them too, on a file still being written. The next
-start reads the group whole, with the lines added meanwhile, instead of sending a trace's head alone
-and its frames as separate records.
+On a file still being written, a stop leaves the open group for the next start to read in
+full. If partial lines on one stream overlap a group on the other, the checkpoint stays at
+the earliest record still needed to reconstruct them. After a crash this can replay an
+already delivered record in full. It keeps a stack trace and its frames together.
 
 ## Feeding itself
 

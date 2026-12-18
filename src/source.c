@@ -599,6 +599,7 @@ void source_seek(source *src, uint64_t offset)
 {
     src->read_offset = offset;
     src->guard_len   = 0;
+    src->cut_pending = false;
     src->safe_offset = offset;
     src->eof         = false;
     src->maybe_more  = true;
@@ -614,6 +615,7 @@ void source_seek(source *src, uint64_t offset)
         src->ml_auto[pi]           = 0;
         src->ml_auto_at[pi]        = 0;
     }
+    src->crossed     = false;
     src->settle_owed = 0;
 
     buf_reset(&src->joined);

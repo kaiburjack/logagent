@@ -380,6 +380,85 @@ static void test_multiline(void)
     config_free(c);
 }
 
+static void test_multiline_pattern_override(void)
+{
+    config *c = load("parse:\n"
+                     "  multiline:\n"
+                     "    default: pattern\n"
+                     "    start: \"BEGIN *\"\n"
+                     "    max_lines: 20\n"
+                     "    rules:\n"
+                     "      - match: { container: app }\n"
+                     "        continuation: \"> *\"\n"
+                     "      - match: { container: worker }\n"
+                     "        max_lines: 5\n"
+                     "      - match: { container: both }\n"
+                     "        start: \"HEAD *\"\n"
+                     "        continuation: \"> *\"\n");
+    CHECK(c != nullptr);
+    if (!c)
+        return;
+
+    pod_identity id = { .container = (char *)"app" };
+    const multiline_rule *r = config_multiline_for(c, &id);
+    CHECK(r->mode == ML_PATTERN && !r->start);
+    CHECK(r->pattern_hash != c->multiline.dflt.pattern_hash);
+    CHECK_U64(r->max_lines, 20);
+    CHECK(multiline_classify(r, "one", 3, "> detail", 8) == ML_CONTINUE);
+    CHECK(multiline_classify(r, "one", 3, "two", 3) == ML_START);
+
+    id.container = (char *)"worker";
+    r = config_multiline_for(c, &id);
+    CHECK_U64(r->max_lines, 5);
+    CHECK_STR(r->start, "BEGIN *");
+    CHECK_U64(r->pattern_hash, c->multiline.dflt.pattern_hash);
+    id.container = (char *)"both";
+    r = config_multiline_for(c, &id);
+    CHECK(r->pattern_hash != c->multiline.dflt.pattern_hash);
+    CHECK(multiline_classify(r, "one", 3, "two", 3) == ML_CONTINUE);
+    CHECK(multiline_classify(r, "one", 3, "HEAD two", 8) == ML_START);
+    config_free(c);
+}
+
+static void test_path_rules_honor_where(void)
+{
+    config *c = load("parse:\n"
+                     "  multiline:\n"
+                     "    default: auto\n"
+                     "    rules:\n"
+                     "      - match: { namespace: prod, where: \"container = istio-proxy\" }\n"
+                     "        mode: none\n"
+                     "  text:\n"
+                     "    rules:\n"
+                     "      - { match: { where: \"container = istio-proxy\" }, mode: istio }\n"
+                     "redact:\n"
+                     "  keys: [password]\n"
+                     "  rules:\n"
+                     "    - match: { where: \"container = istio-proxy\" }\n"
+                     "      keys: []\n");
+    CHECK(c != nullptr);
+    if (!c)
+        return;
+
+    pod_identity id = { .namespace_ = (char *)"prod", .container = (char *)"app" };
+    CHECK(config_multiline_for(c, &id)->mode == ML_AUTO);
+    CHECK(config_multiline_rule_for(c, &id) == nullptr);
+    CHECK(config_text_for(c, &id) == TEXT_NONE);
+    CHECK(redact_rule_active(config_redact_for(c, &id)));
+
+    id.container = (char *)"istio-proxy";
+    const multiline_rule *r = config_multiline_for(c, &id);
+    CHECK(r->mode == ML_NONE);
+    CHECK(config_multiline_rule_for(c, &id) == r);
+    CHECK(config_text_for(c, &id) == TEXT_ISTIO);
+    CHECK(!redact_rule_active(config_redact_for(c, &id)));
+
+    id.namespace_ = (char *)"dev";
+    CHECK(config_multiline_for(c, &id)->mode == ML_AUTO);
+    CHECK(config_multiline_rule_for(c, &id) == nullptr);
+    config_free(c);
+}
+
 static void test_json_parse_section(void)
 {
     config *c = load("parse:\n"
@@ -2165,6 +2244,7 @@ static void test_text_rules_honor_labels(void)
                         .container = (char *)"app" };
 
     CHECK(config_text_for_meta(c, &id, nullptr) == TEXT_NONE);
+    CHECK(config_text_for(c, &id) == TEXT_NONE);
 
     CHECK(config_text_needs_meta(c));
     CHECK(config_text_undecided(c, &id, nullptr));
@@ -2658,6 +2738,8 @@ void suite_config(void)
     test_run("config/buffer-seeds-default-sink", test_buffer_seeds_default_sink);
     test_run("config/filters", test_filters);
     test_run("config/multiline", test_multiline);
+    test_run("config/multiline-pattern-override", test_multiline_pattern_override);
+    test_run("config/path-rules-honor-where", test_path_rules_honor_where);
     test_run("config/parse-json", test_json_parse_section);
     test_run("config/unknown-keys", test_unknown_keys);
     test_run("config/type-errors", test_type_errors);

@@ -8679,6 +8679,11 @@ static void scenario_reloads_give_back_what_they_take(void)
         write_lines(web, 4, LINE);
         ok = ok && it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"out\"}", 8ull * c,
                                   15000);
+        // JSON can ship immediately. The next reload needs all eight retirement
+        // slots, so wait for the intentionally unreachable TLS sink to close.
+        ok = ok && it_wait_metric(e.port,
+                                  "logagent_sink_dropped_total{sink=\"tls\",reason=\"removed\"}",
+                                  4ull * c, 8000);
         CHECK(ok);
 
         for (int r = 0; r < 3 && ok; r++) {
@@ -11458,6 +11463,125 @@ static char *multiline_env(env *e, const char *ml)
                "  - { match: {}, sinks: [out] }\n",
                ml, e->out);
     return log;
+}
+
+static void scenario_text_reload_without_pod_metadata(void)
+{
+    env e;
+    env_init(&e);
+    char *log = parse_env(&e, "parse:\n  text: { default: logfmt }\n");
+    env_start_config(&e);
+    it_append_cri(log, TS, "stdout", "F", "level=info msg=first");
+    CHECK(expect_lines(&e, 1, 5000));
+    free(parse_env(&e, "parse:\n"
+                       "  text:\n"
+                       "    default: logfmt\n"
+                       "    rules:\n"
+                       "      - { match: { label: 'format=nginx' }, mode: nginx }\n"));
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
+    it_append_cri(log, TS, "stdout", "F", "level=info msg=second");
+    if (expect_lines(&e, 2, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        CHECK(has_message(&l, "first"));
+        CHECK(has_message(&l, "second"));
+        it_free_lines(&l);
+    }
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_multiline_reload_idle_group(void)
+{
+    env e;
+    env_init(&e);
+    char *log = multiline_env(&e, "    default: indented\n    flush_timeout: 10m\n");
+    env_start_config(&e);
+    it_append_cri(log, TS, "stdout", "F", "event");
+    it_append_cri(log, TS, "stdout", "F", "  detail");
+    CHECK(it_wait_metric(e.port, "logagent_lines_read_total", 2, 5000));
+    CHECK_U64(it_count_lines(e.out), 0);
+
+    free(multiline_env(&e, "    default: indented\n    flush_timeout: 100ms\n"));
+    it_signal(&e.proc, SIGHUP);
+    if (expect_lines(&e, 1, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 1);
+        CHECK(has_message(&l, "event\n  detail"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_multiline_reload_changes_mode(void)
+{
+    env e;
+    env_init(&e);
+    char *log = multiline_env(&e, "    default: pattern\n"
+                                  "    start: 'NEXT*'\n"
+                                  "    flush_timeout: 10m\n");
+    env_start_config(&e);
+    it_append_cri(log, TS, "stdout", "F", "{\"message\":\"head\"}");
+    CHECK(it_wait_metric(e.port, "logagent_lines_read_total", 1, 5000));
+    CHECK_U64(it_count_lines(e.out), 0);
+
+    free(multiline_env(&e, "    default: timestamp\n    flush_timeout: 10m\n"));
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
+
+    // The pattern starts a new record at NEXT. Timestamp mode keeps JSON separate.
+    it_append_cri(log, TS, "stdout", "F", "NEXT request");
+    it_append_cri(log, TS, "stdout", "F", "{\"message\":\"tail\"}");
+    if (expect_lines(&e, 3, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 3);
+        CHECK(has_message(&l, "head"));
+        CHECK(has_message(&l, "NEXT request"));
+        CHECK(has_message(&l, "tail"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_multiline_reload_changes_glob(void)
+{
+    env e;
+    env_init(&e);
+    char *log = multiline_env(&e, "    default: pattern\n"
+                                  "    start: 'OLD*'\n"
+                                  "    flush_timeout: 10m\n");
+    env_start_config(&e);
+    it_append_cri(log, TS, "stdout", "F", "OLD event");
+    CHECK(it_wait_metric(e.port, "logagent_lines_read_total", 1, 5000));
+    CHECK_U64(it_count_lines(e.out), 0);
+
+    free(multiline_env(&e, "    default: pattern\n"
+                           "    start: 'NEW*'\n"
+                           "    flush_timeout: 10m\n"));
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 8000));
+    it_append_cri(log, TS, "stdout", "F", "OLD request");
+    it_append_cri(log, TS, "stdout", "F", "  detail");
+    it_append_cri(log, TS, "stdout", "F", "NEW event");
+    if (expect_lines(&e, 2, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        CHECK(has_message(&l, "OLD event"));
+        CHECK(has_message(&l, "OLD request\n  detail"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    free(log);
+    env_done(&e);
 }
 
 static void scenario_multiline_indented(void)
@@ -22567,6 +22691,59 @@ static void scenario_logconfig_collect_on_still_waits_for_its_rules(void)
     env_done(&e);
 }
 
+static void scenario_logconfig_multiline_waits_on_an_open_file(void)
+{
+    env e;
+    env_init(&e);
+    cp_env ce = { .pods = CP_POD_LIST("checkout") };
+    if (!cp_env_start_full(&e, &ce, nullptr, "1s",
+                           "{\"kind\":\"LogConfigList\","
+                           "\"metadata\":{\"resourceVersion\":\"50\"},\"items\":[]}")) {
+        env_done(&e);
+        return;
+    }
+
+    char *log = it_make_container_dir(e.root, "prod", "noisy-0", UID_B, "app", "0.log");
+    cp_agent_config(&e, ce.fan);
+    setenv("NODE_NAME", "test-node", 1);
+    env_start_config(&e);
+    write_lines(log, 1, "before the rule");
+    CHECK(expect_lines(&e, 1, 8000));
+
+#define JAVA_RULE                                                                            \
+    "{\"metadata\":{\"uid\":\"lc-ml\",\"namespace\":\"prod\",\"name\":\"noisy\","             \
+    "\"resourceVersion\":\"52\",\"generation\":1},"                                          \
+    "\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"noisy\"}},"                          \
+    "\"multiline\":[{\"container\":\"app\",\"mode\":\"java\"}]}}"
+    it_stub_set_logconfigs(&ce.api, "{\"kind\":\"LogConfigList\","
+                                    "\"metadata\":{\"resourceVersion\":\"52\"},"
+                                    "\"items\":[" JAVA_RULE "]}");
+    it_stub_set_logconfig_watch(&ce.api, "{\"type\":\"ADDED\",\"object\":" JAVA_RULE "}\n");
+#undef JAVA_RULE
+    CHECK(it_wait_metric(e.port, "logagent_logconfig_rules{section=\"multiline\"}", 1, 8000));
+    it_append_cri(log, TS, "stdout", "F", "java.lang.RuntimeException: boom");
+    it_append_cri(log, TS, "stdout", "F", "\tat com.example.A.run(A.java:12)");
+    CHECK(it_wait_metric(e.port, "logagent_files_deferred", 1, 5000));
+    it_wait_settled(e.out, 400, 2000);
+    CHECK_U64(it_count_lines(e.out), 1);
+
+    it_stub_set_pods(&ce.api, CP_TWO_PODS);
+    CHECK(it_wait_metric_below(e.port, "logagent_files_deferred", 1, 8000));
+    if (expect_lines(&e, 2, 8000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        CHECK(has_message(&l,
+                          "java.lang.RuntimeException: boom\n\tat com.example.A.run(A.java:12)"));
+        it_free_lines(&l);
+    }
+
+    env_stop(&e);
+    unsetenv("NODE_NAME");
+    free(log);
+    cp_env_stop(&ce);
+    env_done(&e);
+}
+
 static void scenario_logconfig_multiline_by_label(void)
 {
     env e;
@@ -23057,6 +23234,92 @@ static void scenario_go_panic_after_a_dated_line_is_fatal(void)
     CHECK(expect_lines(&e, 3, 8000));
     CHECK_U64(metric_now(e.port, "logagent_records_emitted_total{level=\"fatal\"}"), 1);
 
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_multiline_logfmt_header(void)
+{
+    env e;
+    env_init(&e);
+    char *log = parse_env(&e, "parse:\n"
+                              "  text: { default: logfmt }\n"
+                              "  multiline: { default: indented, flush_timeout: 100ms }\n");
+    it_append_cri(log, TS, "stdout", "F", "level=error msg=\"request failed\" id=abc");
+    it_append_cri(log, TS, "stdout", "F", "\ttrace=123");
+    it_append_cri(log, TS, "stdout", "F", "\tlevel=warn");
+    it_append_cri(log, TS, "stdout", "F", "level=info msg=recovered id=xyz\r");
+    env_start_config(&e);
+    if (expect_lines(&e, 2, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        CHECK(has_message(&l, "request failed\n\ttrace=123\n\tlevel=warn"));
+        CHECK(has_message(&l, "recovered"));
+        CHECK_U64(metric_now(e.port, "logagent_records_emitted_total{level=\"error\"}"), 1);
+        CHECK_U64(metric_now(e.port, "logagent_records_emitted_total{level=\"info\"}"), 1);
+        CHECK_U64(metric_now(e.port, "logagent_fields_lifted_total"), 2);
+        it_free_lines(&l);
+    }
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_multiline_python_severity(void)
+{
+    env e;
+    env_init(&e);
+    char *log = parse_env(&e, "parse:\n"
+                              "  text: { default: auto }\n"
+                              "  multiline: { default: auto, flush_timeout: 300ms }\n");
+    it_append_cri(log, TS, "stdout", "F", "Traceback (most recent call last):");
+    it_append_cri(log, TS, "stdout", "F", "  File \"app.py\", line 4, in request");
+    it_append_cri(log, TS, "stdout", "F", "    return 1 / n");
+    it_append_cri(log, TS, "stdout", "F", "ZeroDivisionError: division by zero");
+    it_append_cri(log, TS, "stdout", "F", "level=info msg=recovered");
+    env_start_config(&e);
+    if (expect_lines(&e, 2, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        CHECK(has_message(&l, "Traceback (most recent call last):\n"
+                              "  File \"app.py\", line 4, in request\n"
+                              "    return 1 / n\nZeroDivisionError: division by zero"));
+        CHECK(has_message(&l, "recovered"));
+        CHECK_U64(metric_now(e.port, "logagent_records_emitted_total{level=\"error\"}"), 1);
+        CHECK_U64(metric_now(e.port, "logagent_records_emitted_total{level=\"info\"}"), 1);
+        it_free_lines(&l);
+    }
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_multiline_go_signal_after_startup(void)
+{
+    env e;
+    env_init(&e);
+    char *log = parse_env(&e, "parse:\n"
+                              "  text: { default: auto }\n"
+                              "  multiline: { default: auto, flush_timeout: 300ms }\n");
+    it_append_cri(log, TS, "stderr", "F", "2026/08/25 10:00:00 starting");
+    it_append_cri(log, TS, "stderr", "F", "SIGQUIT: quit");
+    it_append_cri(log, TS, "stderr", "F", "PC=0x465b01 m=0 sigcode=0");
+    it_append_cri(log, TS, "stderr", "F", "");
+    it_append_cri(log, TS, "stderr", "F", "goroutine 1 [running]:");
+    it_append_cri(log, TS, "stderr", "F", "main.main()");
+    it_append_cri(log, TS, "stderr", "F", "\t/app/main.go:12 +0x1d");
+    it_append_cri(log, TS, "stderr", "F", "level=info msg=recovered");
+    env_start_config(&e);
+    if (expect_lines(&e, 2, 5000)) {
+        it_lines l = it_read_lines(e.out);
+        CHECK_U64(l.count, 2);
+        CHECK(has_message(&l, "starting\nSIGQUIT: quit\nPC=0x465b01 m=0 sigcode=0\n\n"
+                              "goroutine 1 [running]:\nmain.main()\n\t/app/main.go:12 +0x1d"));
+        CHECK(has_message(&l, "recovered"));
+        CHECK_U64(metric_now(e.port, "logagent_records_emitted_total{level=\"fatal\"}"), 1);
+        it_free_lines(&l);
+    }
     env_stop(&e);
     free(log);
     env_done(&e);
@@ -28232,6 +28495,38 @@ static void scenario_otlp_body_message(void)
     env_done(&e);
 }
 
+static void scenario_otlp_body_message_keeps_joined_frames(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 200));
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port,
+                "    batch_timeout: 100ms\n    compression: none\n    body: message\n"
+                "parse:\n"
+                "  text: { default: auto }\n"
+                "  multiline: { default: indented, flush_timeout: 100ms }\n");
+    it_append_cri(log, TS, "stdout", "F", "GET /ping 500 2.730 ms - 7");
+    it_append_cri(log, TS, "stdout", "F", "    at handler (a.js:7:4)");
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 1, 10000));
+    pb_field resource, scope_logs, rec, f;
+    if (ot_last_request(&stub, false) && ot_group(0, &resource, &scope_logs) &&
+        ot_record(&scope_logs, 0, &rec)) {
+        CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "path", &f) && pb_str_is(&f, "/ping"));
+        CHECK(ot_body(&rec, &f) && pb_str_is(&f, "GET /ping 500 2.730 ms - 7\n"
+                                                  "    at handler (a.js:7:4)"));
+    } else {
+        test_failf(__FILE__, __LINE__, "missing OTLP record");
+    }
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_otlp_body_message_keeps_a_line_a_rule_gave_a_field(void)
 {
     env e;
@@ -32438,6 +32733,10 @@ int main(int argc, char **argv)
     test_run("input filters skip containers", scenario_input_filters);
     test_run("multiline joins a java trace", scenario_multiline_java);
     test_run("multiline flush timeout", scenario_multiline_flush_timeout);
+    test_run("multiline reload idle group", scenario_multiline_reload_idle_group);
+    test_run("text reload without pod metadata", scenario_text_reload_without_pod_metadata);
+    test_run("multiline reload changes mode", scenario_multiline_reload_changes_mode);
+    test_run("multiline reload changes glob", scenario_multiline_reload_changes_glob);
     test_run("multiline stop keeps an open trace", scenario_multiline_stop_keeps_an_open_trace);
     test_run("multiline stop sends a trace read whole",
              scenario_multiline_stop_sends_a_trace_read_whole);
@@ -32532,6 +32831,7 @@ int main(int argc, char **argv)
     test_run("sinks share one stream window", scenario_sinks_share_one_stream_window);
     test_run("otlp sink promotes trace ids", scenario_otlp_trace_ids);
     test_run("otlp sink body message", scenario_otlp_body_message);
+    test_run("otlp sink body message keeps joined frames", scenario_otlp_body_message_keeps_joined_frames);
     test_run("otlp sink body message keeps a line a rule gave a field",
              scenario_otlp_body_message_keeps_a_line_a_rule_gave_a_field);
     test_run("cloud logging keeps unusable fields", scenario_gcp_keeps_unusable_fields);
@@ -32919,6 +33219,8 @@ int main(int argc, char **argv)
     test_run("logconfig collect on still waits for its rules",
              scenario_logconfig_collect_on_still_waits_for_its_rules);
     test_run("logconfig multiline by label", scenario_logconfig_multiline_by_label);
+    test_run("logconfig multiline waits on an open file",
+             scenario_logconfig_multiline_waits_on_an_open_file);
     test_run("logconfig text by match", scenario_logconfig_text_by_match);
     test_run("logconfig auto detects formats", scenario_logconfig_auto_detects_formats);
     test_run("auto locks streams apart", scenario_auto_locks_streams_apart);
@@ -32931,6 +33233,9 @@ int main(int argc, char **argv)
     test_run("go panic is one fatal record", scenario_go_panic_is_one_fatal_record);
     test_run("go panic after a dated line is fatal",
              scenario_go_panic_after_a_dated_line_is_fatal);
+    test_run("multiline logfmt header", scenario_multiline_logfmt_header);
+    test_run("multiline python severity", scenario_multiline_python_severity);
+    test_run("multiline go signal after startup", scenario_multiline_go_signal_after_startup);
     test_run("control plane client staleness counts from startup",
              scenario_cp_client_staleness_counts_from_startup);
     test_run("control plane document larger than the buffer",

@@ -4493,6 +4493,126 @@ static const multiline_rule *rule_of(void *ud, source *src)
     return ud;
 }
 
+static void test_an_open_group_waits_for_a_new_selector(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.filtered   = true;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    append_raw(v.log, TS " stdout F failed\n" TS " stdout P   at main.\n");
+    env_open(&v, false);
+    watcher_set_multiline(v.w, rule_of, &r);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+
+    g_verdict = FILTER_UNKNOWN;
+    watcher_scan(v.w);
+    mono_advance(r.flush_timeout_ms + 1);
+    pump(&v);
+    append_raw(v.log, TS " stdout F trace\n" TS " stdout F next\n");
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64(watcher_deferred_count(v.w), 1);
+    CHECK_U64((uint64_t)v.n, 0);
+
+    g_verdict = FILTER_ACCEPT;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64(watcher_deferred_count(v.w), 0);
+    CHECK_U64((uint64_t)v.n, 1);
+    CHECK_STR(v.msg[0], "failed\n  at main.trace");
+    env_done(&v);
+}
+
+static void test_a_new_selector_does_not_pin_a_drained_file(void)
+{
+    env v;
+    env_init(&v);
+    v.track          = true;
+    v.filtered       = true;
+    v.hold           = true;
+    v.max_open_files = 1;
+    v.linger_ms      = 1000;
+    g_verdict        = FILTER_ACCEPT;
+    g_unroutable     = false;
+    append_lines(v.log, "old", 1, 1);
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.nheld, 1);
+
+    g_verdict = FILTER_UNKNOWN;
+    CHECK(unlink(v.log) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64(watcher_deferred_count(v.w), 1);
+    mono_advance(v.linger_ms);
+    pump(&v);
+    CHECK_U64(watcher_source_count(v.w), 1);
+    ack_held(&v);
+    pump(&v);
+    CHECK_U64(watcher_source_count(v.w), 0);
+    CHECK_U64(watcher_deferred_count(v.w), 0);
+    CHECK_U64(gauge_now("logagent_files_deferred"), 0);
+
+    g_verdict = FILTER_ACCEPT;
+    v.hold    = false;
+    append_lines(v.log, "new", 1, 1);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK_STR(v.msg[1], "new-1");
+    env_done(&v);
+}
+
+static void late_write_while_waiting(bool replace)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.filtered   = true;
+    v.linger_ms  = 1000;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+    append_raw(v.log, TS " stdout F past\n");
+    env_open(&v, false);
+    pump(&v);
+    int fd = open(v.log, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    CHECK(unlink(v.log) == 0);
+    g_verdict = FILTER_UNKNOWN;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64(watcher_source_count(v.w), 1);
+    if (replace)
+        CHECK(ftruncate(fd, 0) == 0);
+    const char *late = TS " stdout F late\n";
+    CHECK(write(fd, late, strlen(late)) == (ssize_t)strlen(late));
+    close(fd);
+    mono_advance(v.linger_ms);
+    // Let the linger expire before inotify has reported the write.
+    (void)watcher_work(v.w);
+    pump(&v);
+    CHECK_U64(watcher_source_count(v.w), 1);
+    CHECK_U64((uint64_t)v.n, 1);
+
+    g_verdict = FILTER_ACCEPT;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK_STR(v.msg[1], "late");
+    env_done(&v);
+}
+
+static void test_a_new_selector_keeps_late_writes_on_a_retired_file(void)
+{
+    late_write_while_waiting(false);
+    late_write_while_waiting(true);
+}
+
 static void rotated_while_waiting(bool by_name)
 {
     env v;
@@ -4716,6 +4836,91 @@ static void test_a_rotation_waits_for_the_last_fragment(void)
     env_done(&v);
 }
 
+static void unfinished_frame(bool cut)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.linger_ms = 1000;
+    multiline_rule r   = multiline_rule_defaults();
+    r.mode             = ML_INDENTED;
+    r.flush_timeout_ms = 500;
+    append_raw(v.log, TS " stdout F before\n" TS " stdout F failed\n" TS " stdout P   at main.");
+    if (cut) {
+        char fill[8500];
+        memset(fill, 'x', sizeof(fill) - 1);
+        fill[sizeof(fill) - 1] = '\0';
+        append_raw(v.log, fill);
+    }
+    // The F that completes the frame has no physical newline.
+    append_raw(v.log, "\n" TS " stdout F tail");
+    env_open(&v, false);
+    watcher_set_multiline(v.w, rule_of, &r);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 1);
+    CHECK_STR(v.msg[0], "before");
+
+    char next[400];
+    next_instance(&v, next, sizeof(next));
+    append_lines(next, "next", 1, 2);
+    watcher_scan(v.w);
+    pump(&v);
+    mono_advance(600);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 1);
+
+    // The sink refuses the completed trace until after the file closes.
+    v.room = 1;
+    mono_advance(500);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 1);
+    v.room = 0;
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    if (cut)
+        CHECK(strncmp(v.msg[1], "failed\n  at main.x", strlen("failed\n  at main.x")) == 0);
+    else
+        CHECK_STR(v.msg[1], "failed\n  at main.tail");
+    CHECK(!has_message(&v, "tail"));
+    CHECK_STR(v.msg[2], "next-1");
+    env_done(&v);
+}
+
+static void test_a_final_frame_without_a_physical_newline(void)
+{
+    unfinished_frame(false);
+    unfinished_frame(true);
+}
+
+static void test_a_rotation_keeps_a_trace_for_a_late_writer(void)
+{
+    env v;
+    env_init(&v);
+    v.track     = true;
+    v.linger_ms = 1000;
+    multiline_rule r   = multiline_rule_defaults();
+    r.mode             = ML_INDENTED;
+    r.flush_timeout_ms = 500;
+    append_raw(v.log, TS " stdout F failed\n" TS " stdout P   at main.\n");
+    env_open(&v, false);
+    watcher_set_multiline(v.w, rule_of, &r);
+    pump(&v);
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+    mono_advance(600);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 0);
+    append_raw(rotated, TS " stdout F tail\n");
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 1);
+    CHECK_STR(v.msg[0], "failed\n  at main.tail");
+    env_done(&v);
+}
+
 static void test_a_dead_instances_last_partial_line_goes_first(void)
 {
     env v;
@@ -4783,6 +4988,227 @@ static void test_a_position_rests_outside_a_group_the_other_stream_crossed(void)
     pump(&v);
     CHECK_U64((uint64_t)count_message(&v, "  at one"), 0);
     CHECK(has_message(&v, "half-rest"));
+    env_done(&v);
+}
+
+static void test_a_restart_keeps_crossing_groups_whole(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    const char *before = TS " stdout F before\n";
+    append_raw(v.log, before);
+    append_raw(v.log, TS " stdout F " TS " ERROR boom\n"
+                      TS " stderr P half-\n"
+                      TS " stdout F   at one\n"
+                      TS " stdout P pending\n"
+                      TS " stderr F rest\n"
+                      TS " stderr P \n");
+    env_open(&v, false);
+    watcher_set_multiline(v.w, rule_of, &r);
+    pump(&v);
+    CHECK(has_message(&v, TS " ERROR boom\n  at one"));
+    CHECK(has_message(&v, "half-rest"));
+    CHECK_U64(v.last_src->safe_offset, strlen(before));
+
+    env_restart(&v, false);
+    watcher_set_multiline(v.w, rule_of, &r);
+    append_raw(v.log, TS " stdout F  line ends\n" TS " stdout F method=GET path=/ok\n");
+    pump(&v);
+    CHECK(!has_message(&v, "  at one"));
+    CHECK_U64((uint64_t)count_message(&v, "before"), 1);
+    CHECK(has_message(&v, "pending line ends"));
+    CHECK_U64(v.last_src->safe_offset, v.last_src->read_offset);
+    env_done(&v);
+}
+
+static void blocked_last_fragment(bool restart)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    append_raw(v.log, TS " stdout F " TS " ERROR boom\n"
+                      TS " stderr P progress\n"
+                      TS " stdout F   at one\n"
+                      TS " stdout F method=GET path=/ok\n"
+                      TS " stdout P tail\n");
+    env_open(&v, false);
+    watcher_set_multiline(v.w, rule_of, &r);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK_STR(v.msg[0], TS " ERROR boom\n  at one");
+
+    // At EOF the earlier stderr fragment fits. Its end is inside the trace.
+    v.room = 3;
+    char next[400];
+    next_instance(&v, next, sizeof(next));
+    append_lines(next, "next", 1, 1);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK_STR(v.msg[2], "progress");
+    CHECK_U64(v.last_src->safe_offset, 0);
+    if (restart) {
+        env_restart(&v, false);
+        watcher_set_multiline(v.w, rule_of, &r);
+    } else {
+        mono_advance(r.flush_timeout_ms + 1);
+    }
+    v.room = 0;
+    pump(&v);
+    CHECK(!has_message(&v, "  at one"));
+    CHECK_U64((uint64_t)count_message(&v, "tail"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "next-1"), 1);
+    env_done(&v);
+}
+
+static void test_a_blocked_last_fragment_keeps_the_trace_whole(void)
+{
+    blocked_last_fragment(true);
+    blocked_last_fragment(false);
+}
+
+static void test_a_later_fragment_does_not_extend_an_overlap(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    const char *overlap = TS " stdout F boom\n"
+                          TS " stderr P half-\n"
+                          TS " stdout F   frame\n"
+                          TS " stderr F rest\n";
+    append_raw(v.log, overlap);
+    append_raw(v.log, TS " stdout P next-\n" TS " stdout F line\n");
+    env_open(&v, false);
+    watcher_set_multiline(v.w, rule_of, &r);
+    pump(&v);
+    CHECK(has_message(&v, "boom\n  frame"));
+    CHECK(has_message(&v, "half-rest"));
+    CHECK_U64(v.last_src->safe_offset, strlen(overlap));
+    env_done(&v);
+}
+
+static void test_a_late_ack_for_a_trace_before_truncation(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    v.hold  = true;
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    append_raw(v.log, TS " stderr F " TS " ERROR boom\n" TS " stderr F     at example.Foo\n");
+    env_open(&v, false);
+    watcher_set_multiline(v.w, rule_of, &r);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    CHECK_U64((uint64_t)v.n, 0);
+    CHECK(truncate(v.log, 0) == 0);
+    uint64_t fresh = append_lines(v.log, "new", 1, 1);
+    pump(&v);
+    CHECK_U64((uint64_t)v.nheld, 2);
+    CHECK_STR(v.msg[0], TS " ERROR boom\n    at example.Foo");
+    CHECK_STR(v.msg[1], "new-1");
+    if (v.nheld == 2) {
+        source_ack(v.held[0].src, v.held[0].seq);
+        CHECK_U64(v.last_src->safe_offset, 0);
+        source_ack(v.held[1].src, v.held[1].seq);
+        CHECK_U64(v.last_src->safe_offset, fresh);
+        v.nheld = 0;
+    }
+
+    env_restart(&v, false);
+    watcher_set_multiline(v.w, rule_of, &r);
+    v.hold = false;
+    append_lines(v.log, "new", 2, 4);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "new-1"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "new-2"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "new-4"), 1);
+    env_done(&v);
+}
+
+static void blocked_truncation(bool periodic)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    append_lines(v.log, "old", 1, 3);
+    append_raw(v.log, TS " stderr F " TS " ERROR boom\n" TS " stderr F     at example.Foo\n");
+    env_open(&v, false);
+    watcher_set_multiline(v.w, rule_of, &r);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    watcher_checkpoint(v.w);
+
+    v.room = v.n;
+    CHECK(truncate(v.log, 0) == 0);
+    append_lines(v.log, "new", 1, 1);
+    pump(&v);
+    CHECK(watcher_blocked(v.w));
+    CHECK(v.last_src && v.last_src->cut_pending);
+    if (periodic)
+        watcher_checkpoint(v.w);
+    env_crash(&v, true);
+    struct stat st;
+    CHECK(stat(v.log, &st) == 0);
+    uint64_t offset = UINT64_MAX;
+    CHECK(checkpoint_lookup(v.cp, st.st_dev, st.st_ino, 0, v.log, &offset));
+    CHECK_U64(offset, 0);
+    v.room = 0;
+    watcher_set_multiline(v.w, rule_of, &r);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, "new-1"), 1);
+    env_done(&v);
+}
+
+static void test_a_blocked_truncation_restarts_from_zero(void)
+{
+    blocked_truncation(false);
+    blocked_truncation(true);
+}
+
+static void test_a_rotation_after_truncation_keeps_the_new_guard(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    append_raw(v.log, TS " stdout F initial\n" TS " stdout F " TS " ERROR old\n"
+                      TS " stdout F   frame before\n");
+    env_open(&v, false);
+    watcher_set_multiline(v.w, rule_of, &r);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    CHECK(truncate(v.log, 0) == 0);
+    append_raw(v.log, TS " stdout F " TS " ERROR replacement\n" TS " stdout F   frame after\n"
+                      TS " stdout F method=GET path=/after\n");
+    pump(&v);
+    CHECK(has_message(&v, TS " ERROR old\n  frame before"));
+    CHECK(has_message(&v, TS " ERROR replacement\n  frame after"));
+
+    // The first checkpoint after the cut now knows this file by its rotated name.
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    watcher_scan(v.w);
+    pump(&v);
+    watcher_checkpoint(v.w);
+    append_lines(rotated, "late", 1, 1);
+    env_crash(&v, false);
+    watcher_set_multiline(v.w, rule_of, &r);
+    pump(&v);
+    CHECK_U64((uint64_t)count_message(&v, TS " ERROR replacement\n  frame after"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "method=GET path=/after"), 1);
+    CHECK_U64((uint64_t)count_message(&v, "late-1"), 1);
     env_done(&v);
 }
 
@@ -6427,6 +6853,12 @@ void suite_watcher(void)
     test_run("watcher/both-limits-are-said", test_both_limits_are_said);
     test_run("watcher/a-filter-stop-mid-line-keeps-the-line-whole",
              test_a_filter_stop_mid_line_keeps_the_line_whole);
+    test_run("watcher/an-open-group-waits-for-a-new-selector",
+             test_an_open_group_waits_for_a_new_selector);
+    test_run("watcher/a-new-selector-does-not-pin-a-drained-file",
+             test_a_new_selector_does_not_pin_a_drained_file);
+    test_run("watcher/a-new-selector-keeps-late-writes-on-a-retired-file",
+             test_a_new_selector_keeps_late_writes_on_a_retired_file);
     test_run("watcher/a-filter-stop-inside-a-split-record-keeps-it-whole",
              test_a_filter_stop_inside_a_split_record_keeps_it_whole);
     test_run("watcher/closed-rotated-position-waits-for-the-ack",
@@ -6488,11 +6920,27 @@ void suite_watcher(void)
              test_a_dead_instances_open_group_is_closed_at_its_end);
     test_run("watcher/a-rotation-waits-for-the-last-fragment",
              test_a_rotation_waits_for_the_last_fragment);
+    test_run("watcher/a-final-frame-without-a-physical-newline",
+             test_a_final_frame_without_a_physical_newline);
+    test_run("watcher/a-rotation-keeps-a-trace-for-a-late-writer",
+             test_a_rotation_keeps_a_trace_for_a_late_writer);
     test_run("watcher/a-dead-instances-last-partial-line-goes-first",
              test_a_dead_instances_last_partial_line_goes_first);
     test_run("watcher/a-rotated-files-voice-is-kept", test_a_rotated_files_voice_is_kept);
     test_run("watcher/a-position-rests-outside-a-group-the-other-stream-crossed",
              test_a_position_rests_outside_a_group_the_other_stream_crossed);
+    test_run("watcher/a-restart-keeps-crossing-groups-whole",
+             test_a_restart_keeps_crossing_groups_whole);
+    test_run("watcher/a-blocked-last-fragment-keeps-the-trace-whole",
+             test_a_blocked_last_fragment_keeps_the_trace_whole);
+    test_run("watcher/a-later-fragment-does-not-extend-an-overlap",
+             test_a_later_fragment_does_not_extend_an_overlap);
+    test_run("watcher/a-late-ack-for-a-trace-before-truncation",
+             test_a_late_ack_for_a_trace_before_truncation);
+    test_run("watcher/a-blocked-truncation-restarts-from-zero",
+             test_a_blocked_truncation_restarts_from_zero);
+    test_run("watcher/a-rotation-after-truncation-keeps-the-new-guard",
+             test_a_rotation_after_truncation_keeps_the_new_guard);
     test_run("watcher/a-late-line-is-asked-for-too", test_a_late_line_is_asked_for_too);
     test_run("watcher/the-sinks-are-told-in-the-pass-that-spends-the-file",
              test_the_sinks_are_told_in_the_pass_that_spends_the_file);

@@ -2257,6 +2257,49 @@ static void test_voices_come_back(void)
     scratch_done(path);
 }
 
+static void test_unknown_voices_only_reset_the_affected_stream(void)
+{
+    char path[512], voices[540];
+    scratch_path(path, sizeof(path));
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    update_at(cp, PATH_A, 64, 100, 100);
+    update_at(cp, PATH_B, 64, 101, 100);
+    CHECK_U64(checkpoint_flush(cp), 0);
+    checkpoint_close(cp);
+
+    snprintf(voices, sizeof(voices), "%s.voices", path);
+    FILE *f = fopen(voices, "we");
+    CHECK(f != nullptr);
+    if (f) {
+        fputs("logagent-voices 1\n"
+              "64 100 0 6 10 5 20\n"
+              "64 101 0 1 30 256 40\n", f);
+        fclose(f);
+    }
+
+    cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (cp) {
+        uint8_t  lock[2] = { 0 };
+        uint64_t at[2]   = { 0 };
+        CHECK(checkpoint_voices(cp, 64, 100, 0, lock, at));
+        CHECK_U64(lock[0], 0);
+        CHECK_U64(at[0], 0);
+        CHECK_U64(lock[1], 5);
+        CHECK_U64(at[1], 20);
+        CHECK(checkpoint_voices(cp, 64, 101, 0, lock, at));
+        CHECK_U64(lock[0], 1);
+        CHECK_U64(at[0], 30);
+        CHECK_U64(lock[1], 0);
+        CHECK_U64(at[1], 0);
+        checkpoint_close(cp);
+    }
+    scratch_done(path);
+}
+
 static void test_empty_file_is_written(void)
 {
     char path[512];
@@ -3385,6 +3428,8 @@ void suite_checkpoint(void)
     test_run("checkpoint/writes-are-counted-and-timed-and-a-failing-one-ages",
              test_writes_are_counted_and_timed_and_a_failing_one_ages);
     test_run("checkpoint/voices-come-back", test_voices_come_back);
+    test_run("checkpoint/unknown-voices-only-reset-the-affected-stream",
+             test_unknown_voices_only_reset_the_affected_stream);
     test_run("checkpoint/a-failed-voices-write-is-written-at-the-next-flush",
              test_a_failed_voices_write_is_written_at_the_next_flush);
     test_run("checkpoint/a-file-short-of-its-guard-is-not-vouched-for",

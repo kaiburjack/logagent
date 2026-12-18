@@ -37,6 +37,11 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
                       parsed_line *out, text_mode hint);
 
 bool text_postgres_head(const char *line, size_t len, bool *part);
+bool text_postgres_continuation(const char *first, size_t first_len, const char *line, size_t len);
+bool text_nginx_access(const char *line, size_t len);
+bool text_haproxy_access(const char *line, size_t len);
+bool text_envoy_access(const char *line, size_t len);
+bool text_klog_header(const char *line, size_t len);
 
 typedef struct {
     const char *s;
@@ -67,6 +72,7 @@ static inline bool text_logfmt_record(const char *line, size_t len, logfmt_scan 
            text_scan_logfmt(line, len, scan);
 }
 
+// One physical line. Pass nullptr when the tailer hasn't already scanned it.
 bool text_parse_logfmt_scan(arena *scratch, const json_parse_config *cfg, const char *line,
                             size_t len, parsed_line *out, const logfmt_scan *scan);
 

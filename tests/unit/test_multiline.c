@@ -10,6 +10,7 @@ static void classify_all(const multiline_rule *r, const char *const *lines, size
 {
     const char *first     = nullptr;
     size_t      first_len = 0;
+    buf         group = { 0 };
 
     for (size_t i = 0; i < count; i++) {
         size_t           len = strlen(lines[i]);
@@ -19,17 +20,29 @@ static void classify_all(const multiline_rule *r, const char *const *lines, size
             out[i]    = '[';
             first     = lines[i];
             first_len = len;
+            if (r->mode == ML_PYTHON) {
+                buf_reset(&group);
+                CHECK(buf_append(&group, first, len) == 0);
+            }
             break;
         case ML_CONTINUE:
             out[i] = '+';
+            if (r->mode == ML_PYTHON) {
+                CHECK(buf_putc(&group, '\n') == 0);
+                CHECK(buf_append(&group, lines[i], len) == 0);
+                first     = group.p;
+                first_len = group.len;
+            }
             break;
         case ML_END:
-            out[i]    = ']';
+        case ML_SINGLE:
+            out[i]    = a == ML_END ? ']' : '=';
             first     = nullptr;
             first_len = 0;
             break;
         }
     }
+    buf_free(&group);
     out[count] = '\0';
 }
 
@@ -210,6 +223,51 @@ static void test_python_chained_traceback(void)
     CHECK_SHAPE(&r, LINES, "[+++++++++++[");
 }
 
+static void test_python_independent_tracebacks(void)
+{
+    static const char *const LINES[] = {
+        "Traceback (most recent call last):",
+        "  File \"client.py\", line 3",
+        "requests.exceptions.HTTPError: 503",
+        "Traceback (most recent call last):",
+        "  File \"other.py\", line 7",
+        "app.errors.DatabaseError: connection refused",
+        "Traceback (most recent call last):",
+        "  File \"driver.py\", line 3",
+        "MyModule.OOPS: failed",
+        "INFO:root:resumed",
+    };
+    multiline_rule r = { .mode = ML_PYTHON };
+    CHECK_SHAPE(&r, LINES, "[++[++[++[");
+
+    static const char *const AFTER[] = {
+        "Traceback (most recent call last):\r",
+        "  File \"app.py\", line 1\r",
+        "  File \"client.py\", line 3\r",
+        "requests.exceptions.HTTPError: 503\r",
+        "\r",
+        "  File \"other.py\", line 7\r",
+        "SyntaxError: invalid syntax\r",
+        "Ready\r",
+        "Info: started\r",
+    };
+    CHECK_SHAPE(&r, AFTER, "[++++[+[[");
+
+    static const char *const CODE[] = {
+        "Traceback (most recent call last):",
+        "  File \"app.py\", line 1",
+        "    {\"foo\": \"bar\"}",
+        "TypeError: invalid operand",
+        "The above exception was the direct cause of the following exception:",
+        "  \t\r",
+        "Traceback (most recent call last):",
+        "  File \"other.py\", line 7",
+        "RuntimeError: failed",
+        "    {\"msg\":\"independent\"}",
+    };
+    CHECK_SHAPE(&r, CODE, "[++++++++=");
+}
+
 static void test_python_levels_are_not_exceptions(void)
 {
     static const char *const LINES[] = {
@@ -228,6 +286,7 @@ static void test_python_levels_are_not_exceptions(void)
 static void test_python_syntax_error_block(void)
 {
     static const char *const LINES[] = {
+        "unrelated startup message",
         "  File \"/app/t.py\", line 1",
         "    def f(:",
         "          ^",
@@ -235,7 +294,7 @@ static void test_python_syntax_error_block(void)
         "next line",
     };
     multiline_rule r = { .mode = ML_PYTHON };
-    CHECK_SHAPE(&r, LINES, "[+++[");
+    CHECK_SHAPE(&r, LINES, "[[+++[");
 }
 
 static void test_go_recovered_panic(void)
@@ -295,6 +354,8 @@ static void test_go_evidence(void)
     const char *fe = "fatal error: concurrent map writes";
     CHECK(multiline_go_evidence(fe, strlen(fe)));
     CHECK(multiline_go_evidence("SIGQUIT: quit", 13));
+    CHECK(multiline_go_evidence("SIGSEGV: segmentation violation", 31));
+    CHECK(!multiline_go_evidence("SIGNAL: ready", 13));
     const char *sig = "[signal SIGSEGV: segmentation violation code=0x1 addr=0x0]";
     CHECK(multiline_go_evidence(sig, strlen(sig)));
     CHECK(multiline_go_evidence("runtime: out of memory", 22));
@@ -332,18 +393,21 @@ static void test_postgres_mode(void)
     multiline_rule r = { .mode = ML_POSTGRES };
     const char *err = "2026-09-07 11:03:55.845 UTC [81] ERROR:  duplicate key value";
     const char *det = "2026-09-07 11:03:55.845 UTC [81] DETAIL:  Key (id)=(1) already exists.";
+    const char *other = "2026-09-07 11:03:55.845 UTC [92] DETAIL:  another backend";
     const char *stm = "2026-09-07 11:03:55.845 UTC [81] STATEMENT:  insert into users values (1)";
     const char *log = "2026-09-07 11:03:55.846 UTC [81] LOG:  duration: 0.176 ms  statement: select 1";
     const char *tab = "\t from users";
     const char *pgp = "2026-09-07 11:05:10.946: main pid 166: DETAIL:  memcache blocks :64";
     const char *pro = "PostgreSQL init process complete; ready for start up.";
     CHECK(multiline_classify(&r, err, strlen(err), det, strlen(det)) == ML_CONTINUE);
+    CHECK(multiline_classify(&r, err, strlen(err), other, strlen(other)) == ML_START);
     CHECK(multiline_classify(&r, err, strlen(err), stm, strlen(stm)) == ML_CONTINUE);
     CHECK(multiline_classify(&r, err, strlen(err), log, strlen(log)) == ML_START);
     CHECK(multiline_classify(&r, log, strlen(log), tab, strlen(tab)) == ML_CONTINUE);
     CHECK(multiline_classify(&r, log, strlen(log), pgp, strlen(pgp)) == ML_CONTINUE);
     CHECK(multiline_classify(&r, log, strlen(log), pro, strlen(pro)) == ML_START);
     CHECK(multiline_classify(&r, pro, strlen(pro), err, strlen(err)) == ML_START);
+    CHECK(multiline_classify(&r, pro, strlen(pro), det, strlen(det)) == ML_START);
 
     CHECK(multiline_postgres_evidence(err, strlen(err)));
     CHECK(multiline_postgres_evidence(det, strlen(det)));
@@ -373,6 +437,15 @@ static void test_timestamp_mode(void)
     };
     multiline_rule r = { .mode = ML_TIMESTAMP };
     CHECK_SHAPE(&r, LINES, "[++[[[[+");
+
+    static const char *const DATES[] = {
+        "2024-02-29 valid leap day", "2026-02-29 invalid leap day", "2026-01/03 mixed",
+        "2026-12-123456 order", "2026-04-31 invalid date", "2026-00-01 no month",
+        "May 2027 schedule", "Dec 32 no such day", "03:61:22 not a clock",
+        "23:59:60 leap second", "24:00:01 invalid hour", "03:04:05678 identifier",
+        "[2026/12/18 00:00:00] valid", "Jul  3 12:34:56 system log",
+    };
+    CHECK_SHAPE(&r, DATES, "[++++++++[++[[");
 }
 
 static void test_pattern_start(void)
@@ -486,6 +559,7 @@ static void test_node_mode(void)
     CHECK(multiline_klog_evidence(klog, strlen(klog)));
     CHECK(!multiline_klog_evidence("Imports were fine today", 23));
     CHECK(!multiline_klog_evidence("I08 4 short", 11));
+    CHECK(!multiline_klog_evidence("E1001 payment failed", 20));
     CHECK(!multiline_node_evidence("at the end of the day", 21));
 }
 
@@ -496,10 +570,17 @@ static void test_json_line_is_never_a_continuation(void)
     size_t         hlen = strlen(head);
 
     const char *acc = "{\"method\":\"GET\",\"path\":\"/ok\",\"status\":200}";
-    CHECK(multiline_classify(&ts, head, hlen, acc, strlen(acc)) == ML_START);
+    CHECK(multiline_classify(&ts, head, hlen, acc, strlen(acc)) == ML_SINGLE);
+    CHECK(multiline_classify(&ts, nullptr, 0, acc, strlen(acc)) == ML_SINGLE);
 
     const char *pad = "  {\"a\":1}  ";
-    CHECK(multiline_classify(&ts, head, hlen, pad, strlen(pad)) == ML_START);
+    CHECK(multiline_classify(&ts, head, hlen, pad, strlen(pad)) == ML_SINGLE);
+    const char *empty = " { \t }\r";
+    CHECK(multiline_classify(&ts, head, hlen, empty, strlen(empty)) == ML_SINGLE);
+    const char *map = "  {key: value}";
+    CHECK(multiline_classify(&ts, head, hlen, map, strlen(map)) == ML_START);
+    const char *detail = "  at location:1";
+    CHECK(multiline_classify(&ts, map, strlen(map), detail, strlen(detail)) == ML_CONTINUE);
 
     const char *open = "{";
     CHECK(multiline_classify(&ts, head, hlen, open, 1) == ML_CONTINUE);
@@ -521,6 +602,7 @@ void suite_multiline(void)
     test_run("multiline/indented", test_indented);
     test_run("multiline/java", test_java_stack_trace);
     test_run("multiline/python-chained", test_python_chained_traceback);
+    test_run("multiline/python-independent", test_python_independent_tracebacks);
     test_run("multiline/python-syntax-error", test_python_syntax_error_block);
     test_run("multiline/python-levels-not-exceptions", test_python_levels_are_not_exceptions);
     test_run("multiline/go-recovered-panic", test_go_recovered_panic);

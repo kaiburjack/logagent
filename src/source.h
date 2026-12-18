@@ -22,6 +22,9 @@ static constexpr int SOURCE_LABEL_COUNT = 4;
 
 static constexpr unsigned SOURCE_GUARD = 32;
 
+// On-disk ml_auto codes: 0 undecided, 1 timestamp, 2 Node, 3 indented, 4 Go, 5 Postgres.
+static constexpr unsigned SOURCE_ML_AUTO_MAX = 5;
+
 extern const char *const SOURCE_LABEL_KEYS[SOURCE_LABEL_COUNT];
 
 typedef uint64_t inflight_slot;
@@ -129,6 +132,7 @@ struct source {
     uint8_t  guard[SOURCE_GUARD];
     uint8_t  guard_len;
     uint32_t cuts;
+    bool     cut_pending;
     bool     read_failed;
     bool     maybe_more;
     bool     retired;
@@ -137,6 +141,7 @@ struct source {
     uint64_t idle_since_ms;
     bool     seen;
     bool     excluded;
+    bool     awaiting_rules;
     bool     forget_position;
     bool     revive;
     uint64_t revive_at;
@@ -153,6 +158,8 @@ struct source {
     uint64_t   partial_end[2];
     bool       partial_active[2];
     bool       partial_truncated[2];
+    bool       crossed;
+    uint64_t   crossed_start;
     uint64_t   settle_owed;
 
     buf        joined;
@@ -160,12 +167,16 @@ struct source {
     uint64_t   join_start_offset;
     uint64_t   join_ts_ns;
     uint64_t   join_end_offset;
+    uint64_t   join_last_ms;
     uint64_t   join_deadline_ms;
+    uint64_t   join_pattern_hash;
     log_stream join_stream;
     uint32_t   join_lines;
     bool       join_active;
     bool       join_truncated;
     bool       join_reassembled;
+    bool       join_python;
+    uint8_t    join_mode;
 
     uint8_t text_memo[2];
     uint8_t ml_auto[2];

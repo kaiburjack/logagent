@@ -109,6 +109,7 @@ void tailer_resume(source *src, bool recorded);
 size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked);
 
 bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms);
+void tailer_refresh_group(tailer *t, source *src);
 
 bool tailer_flush_eof(tailer *t, source *src);
 

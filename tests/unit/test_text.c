@@ -162,6 +162,40 @@ static void test_logfmt_repeated_key(void)
     CHECK(field_is(&pl, "aZc", "3"));
 }
 
+static void test_logfmt_crlf(void)
+{
+    const char *const logs[] = {
+        "method=GET response_code=200 route_name=\"-\"\r",
+        "method=GET route_name=\"-\" response_code=200\r",
+    };
+    for (size_t i = 0; i < _Countof(logs); i++) {
+        const char *s   = logs[i];
+        size_t      len = strlen(s);
+        logfmt_scan scan;
+        bool ok = text_logfmt_record(s, len, &scan);
+        CHECK(ok);
+        if (!ok)
+            continue;
+        json_parse_config cfg = limits();
+        parsed_line       pl  = { 0 };
+        CHECK(text_parse_logfmt_scan(scratch_arena(), &cfg, s, len, &pl, &scan));
+        CHECK_MEM(pl.msg, pl.msg_len, s);
+        CHECK(field_is(&pl, "route_name", "-"));
+        CHECK(field_is(&pl, "response_code", "200"));
+        pl = (parsed_line){ 0 };
+        CHECK(text_parse_logfmt_scan(scratch_arena(), &cfg, s, len, &pl, nullptr));
+        CHECK_MEM(pl.msg, pl.msg_len, s);
+        CHECK(field_is(&pl, "route_name", "-"));
+        CHECK(field_is(&pl, "response_code", "200"));
+        pl = run(TEXT_ISTIO, s);
+        CHECK(pl.matched && field_is(&pl, "response_code", "200"));
+        CHECK_MEM(pl.msg, pl.msg_len, s);
+        pl = run(TEXT_LOGFMT, s);
+        CHECK(pl.matched && field_is(&pl, "response_code", "200"));
+        CHECK_MEM(pl.msg, pl.msg_len, s);
+    }
+}
+
 static void test_logfmt_a_key_is_a_name(void)
 {
     parsed_line pl = run(TEXT_LOGFMT,
@@ -186,6 +220,44 @@ static void test_logfmt_a_key_is_a_name(void)
     CHECK(field_is(&pl, "component", "store"));
     CHECK(field(&pl, "-", &len) == nullptr);
     CHECK(field(&pl, "._", &len) == nullptr);
+}
+
+static void test_logfmt_joined_detail(void)
+{
+    const char *line = "level=error msg=\"failed\" id=abc\n\tpermission denied\n\tlevel=warn";
+    parsed_line pl = run(TEXT_LOGFMT, line);
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR && pl.lift_incomplete);
+    CHECK_MEM(pl.msg, pl.msg_len, "failed\n\tpermission denied\n\tlevel=warn");
+    CHECK(field_is(&pl, "id", "abc"));
+    CHECK_U64(pl.field_count, 1);
+
+    pl = run(TEXT_ISTIO, line);
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR && field_is(&pl, "id", "abc"));
+    CHECK_MEM(pl.msg, pl.msg_len, "failed\n\tpermission denied\n\tlevel=warn");
+
+    line = "method=GET response_code=503\r\n\ttrace=123";
+    pl = run(TEXT_LOGFMT, line);
+    CHECK(field_is(&pl, "response_code", "503"));
+    CHECK_U64(pl.field_count, 2);
+    CHECK_MEM(pl.msg, pl.msg_len, line);
+    CHECK(pl.lift_incomplete);
+
+    pl = run(TEXT_LOGFMT, "level=error msg=oops\n\tpermission denied");
+    CHECK_MEM(pl.msg, pl.msg_len, "oops\n\tpermission denied");
+}
+
+static void test_logfmt_long_key(void)
+{
+    char name[66], line[128];
+    memset(name, 'z', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    snprintf(line, sizeof(line), "method=GET path=\"/ok\" %s=q", name);
+    logfmt_scan scan;
+    CHECK(text_logfmt_record(line, strlen(line), &scan));
+    parsed_line pl = run(TEXT_ISTIO, line);
+    CHECK(pl.matched && field_is(&pl, name, "q") && field_is(&pl, "path", "/ok"));
+    CHECK_MEM(pl.msg, pl.msg_len, line);
+    CHECK_U64(pl.field_count, 3);
 }
 
 static void test_logfmt_grafana(void)
@@ -310,6 +382,25 @@ static void test_istio_operational_without_scope(void)
     CHECK(strncmp(pl.msg, "FLAG:", 5) == 0);
 }
 
+static void test_istio_joined_detail(void)
+{
+    parsed_line pl = run(TEXT_ISTIO, "2026-12-18T14:31:06.932783000Z\terror\trequest failed\n"
+                                     "java.lang.Exception: test\n\tat Foo.java:5");
+    CHECK(pl.matched && pl.has_ts && pl.severity == LOG_SEV_ERROR);
+    CHECK_MEM(pl.msg, pl.msg_len, "request failed\njava.lang.Exception: test\n\tat Foo.java:5");
+    CHECK_U64(pl.field_count, 0);
+
+    pl = run(TEXT_ISTIO, "2026-12-18T14:31:06.932783000Z\terror\tads\trequest failed\tid=2\r\n"
+                         "\tat Foo.java:5\r\n\tid=3");
+    CHECK(pl.matched && pl.has_ts && pl.severity == LOG_SEV_ERROR);
+    CHECK_MEM(pl.msg, pl.msg_len, "request failed\r\n\tat Foo.java:5\r\n\tid=3");
+    CHECK(field_is(&pl, "scope", "ads") && field_is(&pl, "id", "2"));
+    CHECK_U64(pl.field_count, 2);
+
+    pl = run(TEXT_ISTIO, "2026-12-18T14:31:06.932783000Z\terror\n\tat Foo.java:5");
+    CHECK(!pl.matched);
+}
+
 static void test_istio_go_standard_line(void)
 {
     parsed_line pl = run(TEXT_ISTIO,
@@ -406,6 +497,19 @@ static void test_go_std_console(void)
     CHECK(pl.matched);
     CHECK(pl.severity == LOG_SEV_WARN);
     CHECK(!run(TEXT_GO, "plain prose with one stray=pair inside").matched);
+}
+
+static void test_go_std_joined_detail(void)
+{
+    parsed_line pl = run(TEXT_GO, "2026/12/18 14:31:06 serving\n\tresponse_code=500 err=EOF");
+    CHECK(pl.matched && pl.severity == LOG_SEV_UNKNOWN);
+    CHECK_U64(pl.field_count, 0);
+    CHECK_MEM(pl.msg, pl.msg_len, "serving\n\tresponse_code=500 err=EOF");
+
+    pl = run(TEXT_ISTIO, "2026/12/18 14:31:06 INFO delivering path=/root\r\n\tserver.go:27");
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+    CHECK(field_is(&pl, "path", "/root"));
+    CHECK_MEM(pl.msg, pl.msg_len, "delivering path=/root\r\n\tserver.go:27");
 }
 
 static void test_go_std_auto_detected(void)
@@ -691,6 +795,33 @@ static void test_envoy_vanilla_field_order(void)
     parsed_line ist = run(TEXT_ENVOY, ACCESS_500);
     CHECK(ist.matched);
     CHECK(field_is(&ist, "response_code", "500"));
+}
+
+static void test_envoy_joined_detail(void)
+{
+    const char *line = "[2026-12-18T14:31:06.123Z] \"GET /ok HTTP/1.1\" 200 - 0 61 3 - "
+                       "\"-\" \"curl\" \"-\" \"example.org\" \"upstream\"\n    at f (server.js:12:8)";
+    parsed_line pl = run(TEXT_ENVOY, line);
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO && pl.lift_incomplete);
+    CHECK(field_is(&pl, "bytes_sent", "61") && field_is(&pl, "duration", "3"));
+    CHECK(field_is(&pl, "user_agent", "curl") && field_is(&pl, "authority", "example.org"));
+    CHECK(field_is(&pl, "upstream_host", "upstream"));
+    CHECK(field(&pl, "upstream_cluster", &(size_t){0}) == nullptr);
+    CHECK_MEM(pl.msg, pl.msg_len, line);
+
+    line = "[2026-12-18T14:31:06.123Z] \"GET /ok HTTP/1.1\" 503\r\n\tunavailable";
+    pl = run(TEXT_ISTIO, line);
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR && pl.lift_incomplete);
+    CHECK(field_is(&pl, "response_code", "503"));
+    CHECK_MEM(pl.msg, pl.msg_len, line);
+
+    pl = run(TEXT_ENVOY, "[2026-12-18T14:31:06.123Z][19][warning][config] failed\n\ttrace");
+    CHECK(field_is(&pl, "component", "config") && pl.severity == LOG_SEV_WARN);
+    CHECK_MEM(pl.msg, pl.msg_len, "failed\n\ttrace");
+
+    pl = run(TEXT_ENVOY, "[ERROR]\n\ttrace");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+    CHECK_MEM(pl.msg, pl.msg_len, "\n\ttrace");
 }
 
 static void test_istio_mode_handles_both(void)
@@ -1140,6 +1271,20 @@ static void test_nginx_error_log(void)
                "/docker-entrypoint.sh: Configuration complete; ready for start up").matched);
 }
 
+static void test_nginx_error_joined_detail(void)
+{
+    parsed_line pl = run(TEXT_NGINX,
+                         "2026/12/18 14:31:06 [warn] 1#1: lookup failed\n\tmore, client: other");
+    CHECK(pl.matched && pl.severity == LOG_SEV_WARN);
+    CHECK_U64(pl.field_count, 0);
+    CHECK_MEM(pl.msg, pl.msg_len, "lookup failed\n\tmore, client: other");
+
+    pl = run(TEXT_NGINX, "2026/12/18 14:31:06 [error] 1#1: failed, client: 10.0.0.1\r\n"
+                         "\ttrace, client: other");
+    CHECK(field_is(&pl, "client", "10.0.0.1"));
+    CHECK_MEM(pl.msg, pl.msg_len, "failed, client: 10.0.0.1\r\n\ttrace, client: other");
+}
+
 static void test_nginx_auto_detected(void)
 {
     arena *a = scratch_arena();
@@ -1249,6 +1394,128 @@ static void test_klog_console(void)
     CHECK(!run(TEXT_KLOG, "Info: something else entirely happened here today").matched);
     CHECK(!run(TEXT_KLOG, "I9924 21:49:52.049002       1 util.go:96] \"m\"").matched);
     CHECK(!run(TEXT_KLOG, "I0203 21:49:52       1 util.go:96] plain").matched);
+}
+
+static void test_klog_single_line_crlf(void)
+{
+    parsed_line pl = run(TEXT_KLOG, "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\r");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+    CHECK(pl.lift_incomplete && pl.field_count == 0);
+    CHECK_MEM(pl.msg, pl.msg_len, "\"failed\" err=<\r");
+
+    pl = run(TEXT_KLOG, "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=denied\r");
+    CHECK_MEM(pl.msg, pl.msg_len, "failed");
+    CHECK(field_is(&pl, "err", "denied"));
+    CHECK(!pl.lift_incomplete && pl.field_count == 1);
+
+    pl = run(TEXT_KLOG, "I0824 10:00:01.000000       1 x.go:1] core \"msg\"=\"done\" \"count\"=7\r");
+    CHECK_MEM(pl.msg, pl.msg_len, "done");
+    CHECK(field_is(&pl, "count", "7"));
+
+    pl = run(TEXT_KLOG, "I0824 10:00:01.000000       1 x.go:1] plain text\r");
+    CHECK_MEM(pl.msg, pl.msg_len, "plain text\r");
+    pl = run(TEXT_KLOG, "I0824 10:00:01.000000       1 x.go:1] \"unfinished\r");
+    CHECK_MEM(pl.msg, pl.msg_len, "\"unfinished\r");
+}
+
+static void test_klog_joined_detail(void)
+{
+    const char *s = "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\n\tpermission denied\n >";
+    CHECK(text_klog_header(s, strlen(s)));
+    CHECK(!text_klog_header("E0824 invalid", 13));
+    parsed_line pl = run(TEXT_KLOG, s);
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+    CHECK_MEM(pl.msg, pl.msg_len, "failed");
+    CHECK(field_is(&pl, "err", "permission denied"));
+
+    pl = run(TEXT_KLOG, "E0824 10:00:01.000000       1 x.go:1] \"failed\" pod=a err=<\r\n"
+                        "\tfirst\r\n\tlevel=warn\r\n > count=2\r");
+    CHECK_MEM(pl.msg, pl.msg_len, "failed");
+    CHECK(field_is(&pl, "err", "first\nlevel=warn"));
+    CHECK(field_is(&pl, "pod", "a") && field_is(&pl, "count", "2"));
+    CHECK_U64(pl.field_count, 3);
+
+    pl = run(TEXT_KLOG, "E0824 10:00:01.000000       1 x.go:1] \"failed\" id=7\n\tpermission denied");
+    CHECK_MEM(pl.msg, pl.msg_len, "failed\n\tpermission denied");
+    CHECK(field_is(&pl, "id", "7"));
+
+    pl = run(TEXT_KLOG, "E0824 10:00:01.000000       1 x.go:1] core \"msg\"=\"failed\"\n\textra");
+    CHECK_MEM(pl.msg, pl.msg_len, "failed\n\textra");
+    CHECK(field_is(&pl, "logger", "core"));
+
+    pl = run(TEXT_KLOG, "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\n\tincomplete");
+    CHECK_MEM(pl.msg, pl.msg_len, "\"failed\" err=<\n\tincomplete");
+    CHECK(pl.lift_incomplete && pl.field_count == 0);
+
+    json_parse_config cfg = limits();
+    cfg.max_field_bytes = 4;
+    pl = (parsed_line){ 0 };
+    CHECK(text_parse(TEXT_KLOG, scratch_arena(), &cfg, s, strlen(s), &pl));
+    CHECK_MEM(pl.msg, pl.msg_len, "\"failed\" err=<\n\tpermission denied\n >");
+    CHECK(pl.lift_incomplete && pl.field_count == 0);
+}
+
+static void test_klog_value_blocks(void)
+{
+    const char *s = "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\n"
+                    "\tpermission denied\n > detail=<\n\t{\"error\":\"second value\"}\n > key=test";
+    parsed_line pl = run(TEXT_KLOG, s);
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR && !pl.lift_incomplete);
+    CHECK_MEM(pl.msg, pl.msg_len, "failed");
+    CHECK(field_is(&pl, "err", "permission denied"));
+    CHECK(field_is(&pl, "detail", "{\"error\":\"second value\"}"));
+    CHECK(field_is(&pl, "key", "test"));
+    CHECK_U64(pl.field_count, 3);
+
+    pl = run(TEXT_KLOG, "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\r\n"
+                        "\tfirst\r\n > id=2 detail=<\r\n\tsecond\r\n\tmore\r\n > extra=<\r\n"
+                        "\tlast\r\n >\r");
+    CHECK_MEM(pl.msg, pl.msg_len, "failed");
+    CHECK(field_is(&pl, "err", "first") && field_is(&pl, "id", "2"));
+    CHECK(field_is(&pl, "detail", "second\nmore") && field_is(&pl, "extra", "last"));
+    CHECK_U64(pl.field_count, 4);
+
+    // Either a block or an ordinary trailing field can exceed a limit.
+    const char *payload = strchr(s, '"');
+    json_parse_config cfg = limits();
+    cfg.max_field_bytes = strlen("permission denied");
+    pl = (parsed_line){ 0 };
+    CHECK(text_parse(TEXT_KLOG, scratch_arena(), &cfg, s, strlen(s), &pl));
+    CHECK(pl.lift_incomplete && field_is(&pl, "err", "permission denied"));
+    CHECK_U64(pl.field_count, 1);
+    CHECK_MEM(pl.msg, pl.msg_len, payload);
+
+    for (uint32_t cap = 1; cap <= 2; cap++) {
+        cfg = limits();
+        cfg.max_fields = cap;
+        pl = (parsed_line){ 0 };
+        CHECK(text_parse(TEXT_KLOG, scratch_arena(), &cfg, s, strlen(s), &pl));
+        CHECK(pl.lift_incomplete && field_is(&pl, "err", "permission denied"));
+        CHECK_U64(pl.field_count, cap);
+        CHECK_MEM(pl.msg, pl.msg_len, payload);
+    }
+
+    s = "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\n\tfirst\n > detail=<";
+    pl = run(TEXT_KLOG, s);
+    CHECK(pl.lift_incomplete && field_is(&pl, "err", "first"));
+    CHECK_U64(pl.field_count, 1);
+    CHECK_MEM(pl.msg, pl.msg_len, strchr(s, '"'));
+
+    s = "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\n\tfirst\n > detail=<\n\tsecond";
+    pl = run(TEXT_KLOG, s);
+    CHECK(pl.lift_incomplete && field_is(&pl, "err", "first"));
+    CHECK_U64(pl.field_count, 1);
+    CHECK_MEM(pl.msg, pl.msg_len, strchr(s, '"'));
+
+    s = "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<";
+    pl = run(TEXT_KLOG, s);
+    CHECK(pl.lift_incomplete && pl.field_count == 0);
+    CHECK_MEM(pl.msg, pl.msg_len, strchr(s, '"'));
+
+    s = "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\n\tfirst\n > extra text";
+    pl = run(TEXT_KLOG, s);
+    CHECK(pl.lift_incomplete && field_is(&pl, "err", "first"));
+    CHECK_MEM(pl.msg, pl.msg_len, strchr(s, '"'));
 }
 
 static void test_slog_text_reads_as_logfmt(void)
@@ -1384,24 +1651,63 @@ static void test_zerolog_console(void)
     CHECK(!run(TEXT_ZEROLOG, "prose that starts with words").matched);
 }
 
+static void test_zerolog_joined_detail(void)
+{
+    parsed_line pl = run(TEXT_ZEROLOG, "2026-12-18T14:31:06Z ERR failed id=q\n\tserver.go:27");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR && pl.has_ts);
+    CHECK(field_is(&pl, "id", "q"));
+    CHECK_MEM(pl.msg, pl.msg_len, "failed\n\tserver.go:27");
+
+    pl = run(TEXT_ZEROLOG, "2026-12-18T14:31:06Z \x1b[31mERR\x1b[0m failed id=\"q\"\r\n"
+                           "\tserver.go:27\n\tretry=false");
+    CHECK(field_is(&pl, "id", "q"));
+    CHECK_U64(pl.field_count, 1);
+    CHECK_MEM(pl.msg, pl.msg_len, "failed\r\n\tserver.go:27\n\tretry=false");
+
+    pl = run(TEXT_ZEROLOG, "2026-12-18T14:31:06Z WRN failed\n\tstep=retry");
+    CHECK(pl.matched && pl.severity == LOG_SEV_WARN);
+    CHECK_U64(pl.field_count, 0);
+    CHECK_MEM(pl.msg, pl.msg_len, "failed\n\tstep=retry");
+
+    pl = run(TEXT_ZEROLOG, "2026-12-18T14:31:06Z ERR failed\n\t\x1b[31mserver.go:27\x1b[0m");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+    CHECK_MEM(pl.msg, pl.msg_len, "failed\n\tserver.go:27");
+
+    pl = run(TEXT_ZEROLOG, "\x1b[90m2026-12-18T14:31:06Z\x1b[0m ERR failed id=q\r\n"
+                           "\t\x1b[31mserver.go:27\x1b[0m\n\tretry=false");
+    CHECK(field_is(&pl, "id", "q"));
+    CHECK_U64(pl.field_count, 1);
+    CHECK_MEM(pl.msg, pl.msg_len, "failed\r\n\tserver.go:27\n\tretry=false");
+
+    pl = run(TEXT_ZEROLOG, "2026-12-18T14:31:06Z ERR failed\x1b[31\r\n\tserver.go:27");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+    CHECK_MEM(pl.msg, pl.msg_len, "failed\r\n\tserver.go:27");
+}
+
 static void test_traefik_clf_reads_as_nginx(void)
 {
+    const char *suffix[] = { "", "\r", "\n\tat retry", "\r\n\tat retry" };
+    for (size_t i = 0; i < _Countof(suffix); i++) {
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "172.24.0.1 - - [14/Aug/2022:00:00:00 +0000] \"GET / HTTP/1.1\" 200 691 \"-\" "
+                 "\"-\" 6 \"whoami@docker\" \"http://172.24.0.2:80\" 1ms%s", suffix[i]);
+        parsed_line pl = run(TEXT_NGINX, line);
+        CHECK(pl.matched);
+        CHECK(pl.severity == LOG_SEV_INFO);
+        CHECK(pl.has_ts);
+        CHECK(field_is(&pl, "response_code", "200"));
+        CHECK(field_is(&pl, "request_count", "6"));
+        CHECK(field_is(&pl, "router", "whoami@docker"));
+        CHECK(field_is(&pl, "service_url", "http://172.24.0.2:80"));
+        CHECK(field_is(&pl, "duration_ms", "1"));
+        CHECK_MEM(pl.msg, pl.msg_len, line);
+    }
+
     parsed_line pl =
         run(TEXT_NGINX,
-            "172.24.0.1 - - [14/Aug/2022:00:00:00 +0000] \"GET / HTTP/1.1\" 200 691 \"-\" "
-            "\"-\" 6 \"whoami@docker\" \"http://172.24.0.2:80\" 1ms");
-    CHECK(pl.matched);
-    CHECK(pl.severity == LOG_SEV_INFO);
-    CHECK(pl.has_ts);
-    CHECK(field_is(&pl, "response_code", "200"));
-    CHECK(field_is(&pl, "request_count", "6"));
-    CHECK(field_is(&pl, "router", "whoami@docker"));
-    CHECK(field_is(&pl, "service_url", "http://172.24.0.2:80"));
-    CHECK(field_is(&pl, "duration_ms", "1"));
-
-    pl = run(TEXT_NGINX,
-             "127.0.0.1 - - [24/Aug/2026:10:49:01 +0000] \"GET / HTTP/1.1\" 200 896 \"-\" "
-             "\"Wget\" \"-\"");
+            "127.0.0.1 - - [24/Aug/2026:10:49:01 +0000] \"GET / HTTP/1.1\" 200 896 \"-\" "
+            "\"Wget\" \"-\"");
     CHECK(pl.matched);
     CHECK(!field_is(&pl, "request_count", "6"));
 }
@@ -1483,6 +1789,54 @@ static void test_haproxy_console(void)
     CHECK(pl.matched);
     CHECK(field(&pl, "caller", &(size_t){0}) == nullptr);
     CHECK(pl.msg_len > 8 && memcmp(pl.msg, "http://x", 8) == 0);
+}
+
+static void test_haproxy_access_probe(void)
+{
+    const char *http = "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1/6 200 4";
+    const char *tcp = "127.0.0.1:34550 [15/Oct/2003:15:24:28.312] px-tcp px-tcp/srv1 0/0/5007 "
+                      "0 cD 0/0/0/0/0 0/0";
+    const char *prefixed = "haproxy[674]: 127.0.0.1:33320 [15/Oct/2003:08:32:17.925] fe be/s1 "
+                           "9/0/7/14/+30 502 +243 - - PH-- 3/2/2/0/0 0/0 \"GET / HTTP/1.0\"\r";
+    CHECK(text_haproxy_access(http, strlen(http)));
+    CHECK(text_haproxy_access(tcp, strlen(tcp)));
+    CHECK(text_haproxy_access(prefixed, strlen(prefixed)));
+    for (size_t i = 0; i < strlen(http); i++)
+        CHECK(!text_haproxy_access(http, i));
+
+    static const char *const OTHER[] = {
+        "[NOTICE]   (1) : New worker (8) forked, waiting for connections",
+        "2026/12/18 14:31:06 INFO controller.go:27 ready",
+        "10.0.0.1 - - [18/Dec/2026:14:31:07 +0000] \"GET /ok HTTP/1.1\" 200 1",
+        " 127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1/6 200 4",
+        "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1 200 4",
+        "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1/6 bad 4",
+        "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1/6 200 4x",
+        "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7",
+    };
+    for (size_t i = 0; i < _Countof(OTHER); i++)
+        CHECK(!text_haproxy_access(OTHER[i], strlen(OTHER[i])));
+}
+
+static void test_haproxy_joined_detail(void)
+{
+    parsed_line pl = run(TEXT_HAPROXY,
+                         "2026/12/18 14:31:06 ERROR failed\n\tcontroller.go:27 reconcile");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+    CHECK_U64(pl.field_count, 0);
+    CHECK_MEM(pl.msg, pl.msg_len, "failed\n\tcontroller.go:27 reconcile");
+
+    pl = run(TEXT_HAPROXY, "2026/12/18 14:31:06 ERROR controller.go:27 failed\n\tmore");
+    CHECK(field_is(&pl, "caller", "controller.go:27"));
+    CHECK_MEM(pl.msg, pl.msg_len, "failed\n\tmore");
+
+    const char *line = "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1/6 200 4 - - ---- "
+                       "1/1/0/0/0 0/0 \"GET /root HTTP/1.0\"\r\n    at f (server.js:12:8)";
+    pl = run(TEXT_HAPROXY, line);
+    CHECK(pl.matched && pl.severity == LOG_SEV_INFO && pl.lift_incomplete);
+    CHECK(field_is(&pl, "method", "GET") && field_is(&pl, "path", "/root"));
+    CHECK(field_is(&pl, "protocol", "HTTP/1.0"));
+    CHECK_MEM(pl.msg, pl.msg_len, line);
 }
 
 static void test_node_console(void)
@@ -2061,6 +2415,37 @@ static void test_postgres_auto_detected(void)
     CHECK(text_detect(a, &cfg, sp, strlen(sp), &pl, TEXT_POSTGRES) == TEXT_SPRING);
 }
 
+static void test_postgres_detail_pid(void)
+{
+    const char *pg   = "2026-09-07 11:03:55.845 UTC [81] ERROR:  bad key";
+    const char *same = "2026-09-07 11:03:55.846 UTC:app@db:[81]:DETAIL:  same";
+    const char *diff = "2026-09-07 11:03:55.846 UTC [92] DETAIL:  other";
+    const char *pair = "2026-09-07 11:03:55.846 UTC user=app,pid=92,db=test HINT:  other";
+    const char *none = "2026-09-07 11:03:55.846 UTC [12-1] HINT:  unknown";
+    const char *pool = "2026-09-07 11:05:10.946: main pid 166: ERROR:  failure";
+    const char *hint = "2026-09-07 11:05:10.946: main pid 166: HINT:  same";
+    const char *cntx = "2026-09-07 11:05:10.946: main pid 167: CONTEXT:  other";
+    CHECK(text_postgres_continuation(pg, strlen(pg), same, strlen(same)));
+    CHECK(!text_postgres_continuation(pg, strlen(pg), diff, strlen(diff)));
+    CHECK(!text_postgres_continuation(pg, strlen(pg), pair, strlen(pair)));
+    CHECK(text_postgres_continuation(pg, strlen(pg), none, strlen(none)));
+    CHECK(text_postgres_continuation(pg, strlen(pg), hint, strlen(hint)));
+    CHECK(!text_postgres_continuation(pg, strlen(pg), pg, strlen(pg)));
+    CHECK(text_postgres_continuation(pool, strlen(pool), hint, strlen(hint)));
+    CHECK(!text_postgres_continuation(pool, strlen(pool), cntx, strlen(cntx)));
+}
+
+static void test_nginx_access_probe(void)
+{
+    const char *acc = "10.0.0.1 - - [18/Dec/2026:14:31:07 +0000] \"GET /ok HTTP/1.1\" 200 1";
+    const char *bad = "10.0.0.1 - - [18/Dec/2026:14:31:07 +0000] \"GET /ok HTTP/1.1\" 20 1";
+    const char *err = "2026/12/18 14:31:06 [notice] 1#1: starting up";
+    CHECK(text_nginx_access(acc, strlen(acc)));
+    CHECK(!text_nginx_access(acc, strlen(acc) - 1));
+    CHECK(!text_nginx_access(bad, strlen(bad)));
+    CHECK(!text_nginx_access(err, strlen(err)));
+}
+
 static void test_postgres_reads_within_the_line(void)
 {
     static const char *const LINES[] = {
@@ -2159,11 +2544,17 @@ void suite_text(void)
     test_run("text/spring-single-bracket", test_spring_single_bracket);
     test_run("text/spring-joined-trace", test_spring_joined_trace);
     test_run("text/klog-console", test_klog_console);
+    test_run("text/klog-single-line-crlf", test_klog_single_line_crlf);
+    test_run("text/klog-joined-detail", test_klog_joined_detail);
+    test_run("text/klog-value-blocks", test_klog_value_blocks);
     test_run("text/slog-reads-as-logfmt", test_slog_text_reads_as_logfmt);
     test_run("text/logrus-reads-as-logfmt", test_logrus_reads_as_logfmt);
     test_run("text/zerolog-console", test_zerolog_console);
+    test_run("text/zerolog-joined-detail", test_zerolog_joined_detail);
     test_run("text/traefik-clf-reads-as-nginx", test_traefik_clf_reads_as_nginx);
     test_run("text/haproxy-console", test_haproxy_console);
+    test_run("text/haproxy-access-probe", test_haproxy_access_probe);
+    test_run("text/haproxy-joined-detail", test_haproxy_joined_detail);
     test_run("text/node-console", test_node_console);
     test_run("text/node-auto-detected", test_node_auto_detected);
     test_run("text/nats-console", test_nats_console);
@@ -2172,6 +2563,7 @@ void suite_text(void)
     test_run("text/postgres-console", test_postgres_console);
     test_run("text/pgpool-console", test_pgpool_console);
     test_run("text/postgres-joined-parts", test_postgres_joined_parts);
+    test_run("text/postgres-detail-pid", test_postgres_detail_pid);
     test_run("text/postgres-auto-detected", test_postgres_auto_detected);
     test_run("text/postgres-reads-within-the-line", test_postgres_reads_within_the_line);
     test_run("text/varnish-console", test_varnish_console);
@@ -2179,9 +2571,11 @@ void suite_text(void)
     test_run("text/nextjs-glyph-lines", test_nextjs_glyph_lines);
     test_run("text/nextjs-error-stack", test_nextjs_error_stack);
     test_run("text/nginx-access-log", test_nginx_access_log);
+    test_run("text/nginx-access-probe", test_nginx_access_probe);
     test_run("text/istio-decline-leaves-no-trace", test_istio_decline_leaves_no_trace);
     test_run("text/logfmt-keys-rank-like-json", test_logfmt_keys_rank_like_json);
     test_run("text/nginx-error-log", test_nginx_error_log);
+    test_run("text/nginx-error-joined-detail", test_nginx_error_joined_detail);
     test_run("text/nginx-auto-detected", test_nginx_auto_detected);
     test_run("text/auto-detection-probe", test_auto_detection_probe);
     test_run("text/spring-boot2-layout", test_spring_boot2_layout);
@@ -2191,6 +2585,9 @@ void suite_text(void)
     test_run("text/logfmt", test_logfmt);
     test_run("text/logfmt-indexed-fields", test_logfmt_indexed_fields);
     test_run("text/logfmt-probe", test_logfmt_probe);
+    test_run("text/logfmt-crlf", test_logfmt_crlf);
+    test_run("text/logfmt-joined-detail", test_logfmt_joined_detail);
+    test_run("text/logfmt-long-key", test_logfmt_long_key);
     test_run("text/logfmt-repeated-key", test_logfmt_repeated_key);
     test_run("text/logfmt-a-key-is-a-name", test_logfmt_a_key_is_a_name);
     test_run("text/long-field-cut-on-boundary", test_long_field_is_cut_on_a_boundary);
@@ -2204,14 +2601,17 @@ void suite_text(void)
              test_istio_message_excludes_trailing_pairs);
     test_run("text/istio-tabs-in-message", test_istio_tabs_inside_the_message);
     test_run("text/istio-no-scope", test_istio_operational_without_scope);
+    test_run("text/istio-joined-detail", test_istio_joined_detail);
     test_run("text/istio-go-standard", test_istio_go_standard_line);
     test_run("text/go-std-console", test_go_std_console);
+    test_run("text/go-std-joined-detail", test_go_std_joined_detail);
     test_run("text/go-std-auto-detected", test_go_std_auto_detected);
     test_run("text/every-voice-after-every-other", test_every_voice_after_every_other);
     test_run("text/envoy-access-log", test_envoy_access_log);
     test_run("text/envoy-severity", test_envoy_severity_from_status);
     test_run("text/envoy-own-voice", test_envoy_own_and_bracket_severity);
     test_run("text/envoy-vanilla-order", test_envoy_vanilla_field_order);
+    test_run("text/envoy-joined-detail", test_envoy_joined_detail);
     test_run("text/detect-multi-voice", test_detect_locks_the_wider_voice);
     test_run("text/varnish-relay-detected", test_varnish_relay_detected);
     test_run("text/istio-tab-chunk-stays", test_istio_tab_chunk_stays);

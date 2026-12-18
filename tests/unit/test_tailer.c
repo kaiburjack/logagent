@@ -875,6 +875,312 @@ static void test_auto_timestamp_keeps_logfmt_separate(void)
     tailer_free(&t);
 }
 
+static void test_auto_mixed_records_after_startup(void)
+{
+    const char *input =
+        TS " stdout F " TS "\tinfo\tproxy ready\n"
+        TS " stdout F method=GET path=\"/a\"\r\n"
+        TS " stdout F method=GET path=\"/b\"\r\n"
+        TS " stdout F {\"level\":\"error\",\"msg\":\"failed\"}\n"
+        TS " stdout F shutdown notice\n"
+        TS " stdout F E0824 10:00:01.000000       1 x.go:1] failed\n"
+        TS " stdout F \tpermission denied\n"
+        TS " stdout F I0824 10:00:02.000000       1 x.go:1] ready\n"
+        TS " stdout F 10.0.0.1 - - [18/Dec/2026:14:31:07 +0000] \"GET /ok HTTP/1.1\" 200 1\n"
+        TS " stdout F 10.0.0.1 - - [18/Dec/2026:14:31:08 +0000] \"GET /b HTTP/1.1\" 404 2\n"
+        TS " stdout F " TS " ERROR boom\n"
+        TS " stdout F \tat Foo.java:7\n";
+    multiline_rule r = multiline_rule_defaults();
+    r.mode = ML_AUTO;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    s.refuse = 1;
+    source *src = feed(&t, input);
+    pump_dry(&t, src);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 10);
+    CHECK_STR(s.msg[1], "method=GET path=\"/a\"\r");
+    CHECK_STR(s.msg[2], "method=GET path=\"/b\"\r");
+    CHECK_STR(s.msg[3], "{\"level\":\"error\",\"msg\":\"failed\"}");
+    CHECK_STR(s.msg[4], "shutdown notice");
+    CHECK_STR(s.msg[5], "E0824 10:00:01.000000       1 x.go:1] failed\n\tpermission denied");
+    CHECK_STR(s.msg[6], "I0824 10:00:02.000000       1 x.go:1] ready");
+    CHECK(strstr(s.msg[7], "GET /ok") && !s.joined[7]);
+    CHECK(strstr(s.msg[8], "GET /b") && !s.joined[8]);
+    CHECK_STR(s.msg[9], TS " ERROR boom\n\tat Foo.java:7");
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_auto_mixed_diagnostics(void)
+{
+    static const char *const INPUT =
+        TS " stdout F E1001 payment failed\n"
+        TS " stdout F " TS " ERROR unexpected\n"
+        TS " stdout F java.lang.Exception: failure\n"
+        TS " stdout F \tat f()\n"
+        TS " stdout F 2026-09-07 11:03:55.845 UTC [81] ERROR:  bad key\n"
+        TS " stdout F 2026-09-07 11:03:55.846 UTC [81] DETAIL:  why\n"
+        TS " stdout F 2026-09-07 11:03:55.846 UTC [92] DETAIL:  another backend\n"
+        TS " stdout F " TS " INFO started\n"
+        TS " stdout F Error: failed\n"
+        TS " stdout F     at log (/app.js:1:2)\n"
+        TS " stdout F TypeError [ERR_INVALID_ARG_TYPE]: invalid argument\n"
+        TS " stdout F     at log (/app.js:2:2)\n"
+        TS " stderr F E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\r\n"
+        TS " stderr F \t{\"reason\":\"forbidden\"}\r\n"
+        TS " stderr F  >\r\n"
+        TS " stderr F \t{\"msg\":\"independent\"}\n"
+        TS " stderr F panic: boom\n"
+        TS " stderr F goroutine 1 [running]:\n"
+        TS " stderr F main.main()\n"
+        TS " stderr F \t/app/main.go:9 +0x1d\n"
+        TS " stderr F I0824 10:00:02.000000       1 x.go:1] ready\n";
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    source *src = feed(&t, INPUT);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 11);
+    CHECK_STR(s.msg[0], "E1001 payment failed");
+    CHECK_STR(s.msg[1], TS " ERROR unexpected\njava.lang.Exception: failure\n\tat f()");
+    CHECK_STR(s.msg[2], "2026-09-07 11:03:55.845 UTC [81] ERROR:  bad key\n"
+                        "2026-09-07 11:03:55.846 UTC [81] DETAIL:  why");
+    CHECK_STR(s.msg[3], "2026-09-07 11:03:55.846 UTC [92] DETAIL:  another backend");
+    CHECK_STR(s.msg[4], TS " INFO started");
+    CHECK_STR(s.msg[5], "Error: failed\n    at log (/app.js:1:2)");
+    CHECK_STR(s.msg[6], "TypeError [ERR_INVALID_ARG_TYPE]: invalid argument\n    at log (/app.js:2:2)");
+    CHECK_STR(s.msg[7], "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\r\n"
+                        "\t{\"reason\":\"forbidden\"}\r\n >\r");
+    CHECK_STR(s.msg[8], "\t{\"msg\":\"independent\"}");
+    CHECK_STR(s.msg[9], "panic: boom\ngoroutine 1 [running]:\nmain.main()\n\t/app/main.go:9 +0x1d");
+    CHECK_STR(s.msg[10], "I0824 10:00:02.000000       1 x.go:1] ready");
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_auto_structured_boundaries(void)
+{
+    static const char INPUT[] =
+        TS " stdout F " TS "\tinfo\tproxy ready\n"
+        TS " stdout F [" TS "] \"GET /ok HTTP/1.1\" 200 - 0 42 17 10 \"-\" \"demo\" \"id\" \"host\" \"svc\"\n"
+        TS " stdout F next plain line\n"
+        TS " stdout F " TS " INFO started\n"
+        TS " stdout F   first detail\n"
+        TS " stdout F TypeError: wrong type\n"
+        TS " stdout F     at log (/app.js:1:2)\n"
+        TS " stdout F TypeError: another\n"
+        TS " stdout F     at f (/app.js:2:2)\n"
+        TS " stdout F recovered\n"
+        TS " stdout F " TS " ERROR request failed\n"
+        TS " stdout F Traceback (most recent call last):\n"
+        TS " stdout F   File \"app.py\", line 7\n"
+        TS " stdout F     {\"foo\": \"bar\"}\n"
+        TS " stdout F     ^^^^^^^^^^^^^^\n"
+        TS " stdout F TypeError: invalid operand\n"
+        TS " stdout F E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\n"
+        TS " stdout F \tpermission denied\n"
+        TS " stdout F  > detail=<\n"
+        TS " stdout F \t{\"error\":\"second value\"}\n"
+        TS " stdout F  > key=test\n"
+        TS " stderr F SIGSEGV: segmentation violation\n"
+        TS " stderr F PC=0x465b01 m=0 sigcode=1 addr=0x0\n"
+        TS " stderr F \n"
+        TS " stderr F goroutine 1 [running]:\n"
+        TS " stderr F main.main()\n"
+        TS " stderr F \t/app/main.go:9 +0x1d\n";
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    source *src = feed(&t, INPUT);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 10);
+    CHECK(strstr(s.msg[1], "GET /ok") && !s.joined[1]);
+    CHECK_STR(s.msg[2], "next plain line");
+    CHECK_STR(s.msg[3], TS " INFO started\n  first detail");
+    CHECK_STR(s.msg[4], "TypeError: wrong type\n    at log (/app.js:1:2)");
+    CHECK_STR(s.msg[5], "TypeError: another\n    at f (/app.js:2:2)");
+    CHECK_STR(s.msg[6], "recovered");
+    CHECK_STR(s.msg[7], TS " ERROR request failed\nTraceback (most recent call last):\n"
+                        "  File \"app.py\", line 7\n    {\"foo\": \"bar\"}\n"
+                        "    ^^^^^^^^^^^^^^\nTypeError: invalid operand");
+    CHECK_STR(s.msg[8], "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\n"
+                        "\tpermission denied\n > detail=<\n\t{\"error\":\"second value\"}\n > key=test");
+    CHECK_STR(s.msg[9], "SIGSEGV: segmentation violation\nPC=0x465b01 m=0 sigcode=1 addr=0x0\n"
+                        "\ngoroutine 1 [running]:\nmain.main()\n\t/app/main.go:9 +0x1d");
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_auto_python_tracebacks(void)
+{
+#define PY_TRACE TS " stdout F Traceback (most recent call last):\r\n" \
+                 TS " stdout F   File \"app.py\", line 1\r\n"          \
+                 TS " stdout F     1/0\r\n"                           \
+                 TS " stdout F ZeroDivisionError: division by zero\r\n"
+    static const char INPUT[] =
+        TS " stdout F May 2027 schedule\n"
+        TS " stdout F 2026-99-99-invalid prefix\n"
+        TS " stdout F 24:88:95 identifier\n"
+        PY_TRACE
+        TS " stdout F \r\n"
+        TS " stdout F During handling of the above exception, another exception occurred:\r\n"
+        TS " stdout F \r\n"
+        PY_TRACE
+        TS " stdout F INFO:root:resumed\n"
+        TS " stdout F " TS " ERROR request failed\n"
+        PY_TRACE PY_TRACE
+        TS " stdout F INFO:root:done\n"
+        TS " stdout F " TS " ERROR java\n"
+        TS " stdout F java.lang.IllegalArgumentException: bad\n"
+        TS " stdout F \tat Thing.run(Thing.java:33)\n";
+#undef PY_TRACE
+    static const char TRACE[] = "Traceback (most recent call last):\r\n"
+                                "  File \"app.py\", line 1\r\n    1/0\r\n"
+                                "ZeroDivisionError: division by zero\r";
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    s.refuse = 1;
+    source *src = feed(&t, INPUT);
+    pump_dry(&t, src);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 9);
+    CHECK_STR(s.msg[0], "May 2027 schedule");
+    CHECK_STR(s.msg[1], "2026-99-99-invalid prefix");
+    CHECK_STR(s.msg[2], "24:88:95 identifier");
+    CHECK(strstr(s.msg[3], "During handling") && strstr(s.msg[3], TRACE) == s.msg[3] &&
+          strstr(s.msg[3] + 1, TRACE));
+    CHECK_STR(s.msg[4], "INFO:root:resumed");
+    CHECK(strstr(s.msg[5], TS " ERROR request failed\n") == s.msg[5] && strstr(s.msg[5], TRACE));
+    CHECK_STR(s.msg[6], TRACE);
+    CHECK_STR(s.msg[7], "INFO:root:done");
+    CHECK_STR(s.msg[8], TS " ERROR java\njava.lang.IllegalArgumentException: bad\n"
+                        "\tat Thing.run(Thing.java:33)");
+    CHECK_U64(s.safe[8], strlen(INPUT));
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_auto_error_context_and_access_boundaries(void)
+{
+#define HAPROXY "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1/6 200 4 " \
+                "- - ---- 1/1/0/0/0 0/0 \"GET /root HTTP/1.0\""
+    const char *input =
+        TS " stdout F " TS " ERROR assertion failed\n"
+        TS " stdout F AssertionError: expected 1\n"
+        TS " stdout F \tat org.test.Hi.run(Hi.java:1)\n"
+        TS " stdout F 2026/12/18 14:31:06 job failed:\n"
+        TS " stdout F Error: deadline exceeded\n"
+        TS " stdout F Call stack:\n"
+        TS " stdout F \tfoo.go:12\n"
+        TS " stdout F " HAPROXY "\n"
+        TS " stdout F " HAPROXY "\n"
+        TS " stderr F I0824 10:00:02.000000 x.go:1] hello\n"
+        TS " stderr F \tdetail\n";
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    source *src = feed(&t, input);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 5);
+    CHECK_STR(s.msg[0], TS " ERROR assertion failed\nAssertionError: expected 1\n"
+                        "\tat org.test.Hi.run(Hi.java:1)");
+    CHECK_STR(s.msg[1], "2026/12/18 14:31:06 job failed:\nError: deadline exceeded\n"
+                        "Call stack:\n\tfoo.go:12");
+    CHECK_STR(s.msg[2], HAPROXY);
+    CHECK_STR(s.msg[3], HAPROXY);
+    CHECK_STR(s.msg[4], "I0824 10:00:02.000000 x.go:1] hello\n\tdetail");
+#undef HAPROXY
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_auto_timestamped_exception_context(void)
+{
+#define HEAD TS " stdout F 2026/12/18 14:31:06 "
+#define STACK TS " stdout F Error: deadline exceeded\n" TS " stdout F \tfoo.go:12\n"
+#define TRACE TS " stdout F Traceback (most recent call last):\n" \
+              TS " stdout F   File \"app.py\", line 7\n"           \
+              TS " stdout F RuntimeError: failed\n"
+    const char *input = HEAD "ERROR: request failed\n" STACK
+                        HEAD "INFO: started\n" STACK
+                        HEAD "1 request complete\n" STACK
+                        HEAD "INFO ready\n" TRACE
+                        HEAD "ERROR: request failed\n" TRACE
+                        HEAD "INFO: server ready\n"
+                        TS " stdout F   File \"app.py\", line 2\n"
+                        TS " stdout F SyntaxError: invalid syntax\n";
+#undef TRACE
+#undef STACK
+#undef HEAD
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    source *src = feed(&t, input);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 10);
+    CHECK_STR(s.msg[0], "2026/12/18 14:31:06 ERROR: request failed\n"
+                        "Error: deadline exceeded\n\tfoo.go:12");
+    CHECK_STR(s.msg[1], "2026/12/18 14:31:06 INFO: started");
+    CHECK_STR(s.msg[2], "Error: deadline exceeded\n\tfoo.go:12");
+    CHECK_STR(s.msg[3], "2026/12/18 14:31:06 1 request complete");
+    CHECK_STR(s.msg[4], "Error: deadline exceeded\n\tfoo.go:12");
+    CHECK_STR(s.msg[5], "2026/12/18 14:31:06 INFO ready");
+    CHECK_STR(s.msg[6], "Traceback (most recent call last):\n  File \"app.py\", line 7\n"
+                        "RuntimeError: failed");
+    CHECK_STR(s.msg[7], "2026/12/18 14:31:06 ERROR: request failed\n"
+                        "Traceback (most recent call last):\n  File \"app.py\", line 7\n"
+                        "RuntimeError: failed");
+    CHECK_STR(s.msg[8], "2026/12/18 14:31:06 INFO: server ready");
+    CHECK_STR(s.msg[9], "  File \"app.py\", line 2\nSyntaxError: invalid syntax");
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_reload_boundary_with_blocked_sink(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_PATTERN;
+    r.start          = "NEXT*";
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    char path[sizeof(FEED_PATH)];
+    source *src = feed_file(&t, TS " stdout F head\n", path);
+    int fd = open(path, O_WRONLY | O_APPEND);
+    unlink(path);
+    CHECK(fd >= 0);
+    r.mode = ML_TIMESTAMP;
+    tailer_refresh_group(&t, src);
+    s.refuse = 100;
+    CHECK(tailer_flush_expired(&t, src, now_mono_ms()));
+    const char *more = TS " stdout F NEXT request\n" TS " stdout F   frame\n";
+    CHECK(write(fd, more, strlen(more)) == (ssize_t)strlen(more));
+    close(fd);
+    pump_dry(&t, src);
+    CHECK_U64((uint64_t)s.n, 0);
+    s.refuse = 0;
+    pump_dry(&t, src);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[0], "head");
+    CHECK_STR(s.msg[1], "NEXT request\n  frame");
+    source_release(src);
+    tailer_free(&t);
+}
+
 static void test_auto_logfmt_retries_after_a_timestamp(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -1583,6 +1889,225 @@ static void test_busy_file_keeps_a_residue_not_a_chunk(void)
     tailer_free(&t);
 }
 
+static void test_a_partial_frame_refreshes_the_deadline(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s;
+    char   path[sizeof(FEED_PATH)];
+    tailer_for(&t, &s, &r);
+    source *src = feed_file(&t, TS " stdout F " TS " ERROR failed\n", path);
+    int     fd  = open(path, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    unlink(path);
+    uint64_t deadline = src->join_deadline_ms;
+    mono_advance(500);
+    const char *other = TS " stderr P progress\n";
+    CHECK(write(fd, other, strlen(other)) == (ssize_t)strlen(other));
+    pump_dry(&t, src);
+    CHECK_U64(src->join_deadline_ms, deadline);
+    mono_advance(300);
+    const char *frame = TS " stdout P     at example.\n";
+    CHECK(write(fd, frame, strlen(frame)) == (ssize_t)strlen(frame));
+    pump_dry(&t, src);
+    mono_advance(400);
+    CHECK(tailer_flush_expired(&t, src, now_mono_ms()));
+    CHECK_U64((uint64_t)s.n, 0);
+    const char *end = TS " stdout F Foo.java:4\n";
+    CHECK(write(fd, end, strlen(end)) == (ssize_t)strlen(end));
+    close(fd);
+    pump_dry(&t, src);
+    mono_advance(r.flush_timeout_ms);
+    CHECK(!tailer_flush_expired(&t, src, now_mono_ms()));
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK_STR(s.msg[0], TS " ERROR failed\n    at example.Foo.java:4");
+    CHECK(s.joined[0] && s.reassembled[0]);
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_last_fragments_preserve_the_open_trace(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    source *src = feed(&t, TS " stderr F " TS " ERROR crash\n"
+                           TS " stderr P     at example.Foo\n"
+                           TS " stdout P progress\n");
+    src->finished = true;
+    s.refuse      = 1;
+    CHECK(!tailer_flush_eof(&t, src));
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[0], TS " ERROR crash\n    at example.Foo");
+    CHECK_STR(s.msg[1], "progress");
+    CHECK(s.stream[0] == 'e' && s.joined[0] && s.reassembled[0] && !s.truncated[0]);
+    CHECK(s.stream[1] == 'o' && !s.joined[1] && s.reassembled[1] && !s.truncated[1]);
+    CHECK(!tailer_has_buffered(src));
+    source_release(src);
+    tailer_free(&t);
+}
+
+static bool track_until_ack(void *ud, const entry *e)
+{
+    uint64_t seq;
+    return !source_ring_full(e->src) && collect(ud, e) && source_track(e->src, e->safe_end, &seq);
+}
+
+static void test_malformed_line_during_partial(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer t;
+    sink   s = { 0 };
+    CHECK(tailer_init(&t, 4096, 256, 512, track_until_ack, &s));
+    tailer_set_multiline(&t, rule_ret, &r);
+    source *src = feed(&t, TS " stdout P   at foo\n" TS " stderr P progress\ndamaged\n");
+    src->finished = true;
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 3);
+    CHECK_STR(s.msg[0], "damaged");
+    CHECK_STR(s.msg[1], "  at foo");
+    CHECK_STR(s.msg[2], "progress");
+    source_ack(src, src->ring_head);
+    CHECK_U64(src->safe_offset, 0);
+    while (source_inflight(src))
+        source_ack(src, src->ring_head);
+    CHECK_U64(src->safe_offset, src->read_offset);
+    source_release(src);
+    tailer_free(&t);
+
+    // The head fits, but the malformed line must wait for its ACK.
+    s = (sink){ 0 };
+    CHECK(tailer_init(&t, 4096, 256, 512, track_until_ack, &s));
+    tailer_set_multiline(&t, rule_ret, &r);
+    char path[sizeof(FEED_PATH)];
+    const char *heads = TS " stdout F first\n" TS " stdout F second\n";
+    src = feed_file(&t, heads, path);
+    source_set_ring_max(src, 2);
+    int fd = open(path, O_WRONLY | O_APPEND);
+    unlink(path);
+    CHECK(fd >= 0);
+    const char *more = TS " stdout P   at foo\ndamaged\n" TS " stdout F .bar\n";
+    CHECK(write(fd, more, strlen(more)) == (ssize_t)strlen(more));
+    close(fd);
+    pump_dry(&t, src);
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[0], "first");
+    CHECK_STR(s.msg[1], "second");
+    CHECK(src->partial_active[0]);
+    source_ack(src, src->ring_head);
+    pump_dry(&t, src);
+    CHECK_U64((uint64_t)s.n, 3);
+    CHECK_STR(s.msg[2], "damaged");
+    source_ack(src, src->ring_head);
+    source_ack(src, src->ring_head);
+    CHECK_U64(src->safe_offset, strlen(heads));
+    pump_dry(&t, src);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 4);
+    CHECK_STR(s.msg[3], "  at foo.bar");
+    source_ack(src, src->ring_head);
+    CHECK_U64(src->safe_offset, src->read_offset);
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_a_finished_trace_needs_no_spare_ack_slot(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s = { 0 };
+    CHECK(tailer_init(&t, 4096, 256, 512, track_until_ack, &s));
+    tailer_set_multiline(&t, rule_ret, &r);
+    source *src = feed(&t, TS " stdout F " TS " ERROR crash\n"
+                           TS " stderr P progress\n"
+                           TS " stdout F     at example.Foo\n");
+    src->finished = true;
+    source_set_ring_max(src, 2);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK(source_ring_full(src));
+    CHECK_STR(s.msg[0], TS " ERROR crash\n    at example.Foo");
+    source_ack(src, src->ring_head);
+    CHECK_U64(src->safe_offset, 0);
+    CHECK_STR(s.msg[1], "progress");
+    CHECK(!tailer_has_buffered(src));
+    CHECK_U64(src->safe_offset, 0);
+    source_ack(src, src->ring_head);
+    CHECK_U64(src->safe_offset, src->read_offset);
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_a_cut_file_drains_its_group_before_restarting(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s;
+    char   path[sizeof(FEED_PATH)];
+    tailer_for(&t, &s, &r);
+    source *src = feed_file(&t, TS " stdout F " TS " ERROR failed\n"
+                                TS " stdout F     at example.Foo\n", path);
+    CHECK_U64((uint64_t)s.n, 0);
+    int fd = open(path, O_WRONLY | O_TRUNC);
+    CHECK(fd >= 0);
+    const char *fresh = TS " stdout F fresh\n";
+    CHECK(write(fd, fresh, strlen(fresh)) == (ssize_t)strlen(fresh));
+    close(fd);
+    unlink(path);
+
+    s.refuse     = 1;
+    bool blocked = false;
+    tailer_pump(&t, src, 4096, &blocked);
+    CHECK(blocked && src->join_active);
+    CHECK_U64(src->cuts, 0);
+    pump_dry(&t, src);
+    CHECK_U64(src->cuts, 1);
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[0], TS " ERROR failed\n    at example.Foo");
+    CHECK_STR(s.msg[1], "fresh");
+    CHECK(s.joined[0] && !s.truncated[0] && !s.joined[1]);
+    CHECK(!tailer_has_buffered(src));
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_empty_last_piece_at_the_exact_record_cap(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_AUTO;
+    tailer t;
+    sink   s = { 0 };
+    CHECK(tailer_init(&t, 4096, 1024, 1024, collect_and_settle, &s));
+    tailer_set_multiline(&t, rule_ret, &r);
+    char text[1400];
+    snprintf(text, sizeof(text), TS " stdout F " TS " ERROR %0563d\n"
+                                 TS " stdout F  %0421d\n" TS " stdout F \n", 1, 2);
+    source *src = feed(&t, text);
+    CHECK(tailer_flush_eof(&t, src));
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK_U64(s.msg_len[0], 1024);
+    CHECK(s.joined[0] && !s.truncated[0]);
+    CHECK_U64(src->safe_offset, strlen(text));
+    source_release(src);
+
+    snprintf(text, sizeof(text), TS " stdout P " TS " ERROR %0563d\n" TS " stdout P %0424d\n"
+                                 TS " stdout F \n", 3, 4);
+    src = feed(&t, text);
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_U64(s.msg_len[1], 1024);
+    CHECK(s.reassembled[1] && !s.truncated[1]);
+    CHECK(!tailer_has_buffered(src));
+    CHECK_U64(src->safe_offset, strlen(text));
+    source_release(src);
+    tailer_free(&t);
+}
+
 void suite_tailer(void)
 {
     test_run("tailer/read-buffer-rests-and-comes-back", test_read_buffer_rests_and_comes_back);
@@ -1616,6 +2141,8 @@ void suite_tailer(void)
     test_run("tailer/cut-fragment-ships-nothing-past-the-gap",
              test_cut_fragment_ships_nothing_past_the_gap);
     test_run("tailer/malformed-never-locks", test_malformed_line_never_locks_auto);
+    test_run("tailer/malformed-during-partial", test_malformed_line_during_partial);
+    test_run("tailer/timestamped-exception-context", test_auto_timestamped_exception_context);
     test_run("tailer/a-malformed-line-takes-its-neighbours-time",
              test_a_malformed_line_takes_its_neighbours_time);
     test_run("tailer/auto-node-and-klog", test_auto_locks_node_and_klog);
@@ -1623,6 +2150,12 @@ void suite_tailer(void)
     test_run("tailer/auto-go-panic", test_auto_locks_go_on_a_panic_head);
     test_run("tailer/auto-timestamp-outranks-panic", test_auto_timestamp_outranks_a_later_panic);
     test_run("tailer/auto-timestamp-logfmt", test_auto_timestamp_keeps_logfmt_separate);
+    test_run("tailer/auto-mixed-records", test_auto_mixed_records_after_startup);
+    test_run("tailer/auto-mixed-diagnostics", test_auto_mixed_diagnostics);
+    test_run("tailer/auto-structured-boundaries", test_auto_structured_boundaries);
+    test_run("tailer/auto-python-tracebacks", test_auto_python_tracebacks);
+    test_run("tailer/auto-error-context-and-access", test_auto_error_context_and_access_boundaries);
+    test_run("tailer/reload-boundary-with-blocked-sink", test_reload_boundary_with_blocked_sink);
     test_run("tailer/auto-logfmt-retry", test_auto_logfmt_retries_after_a_timestamp);
     test_run("tailer/node-dump-one-record", test_node_error_dump_is_one_record);
     test_run("tailer/a-long-line-read-whole-is-cut", test_a_long_line_read_whole_is_cut);
@@ -1649,4 +2182,14 @@ void suite_tailer(void)
     test_run("tailer/shrunken-file-restarts", test_shrunken_file_restarts);
     test_run("tailer/truncation-resets-multiline", test_truncation_resets_multiline_detection);
     test_run("tailer/resume-reads-back-its-neighbour", test_resume_reads_back_its_neighbour);
+    test_run("tailer/a-partial-frame-refreshes-the-deadline",
+             test_a_partial_frame_refreshes_the_deadline);
+    test_run("tailer/last-fragments-preserve-the-open-trace",
+             test_last_fragments_preserve_the_open_trace);
+    test_run("tailer/a-finished-trace-needs-no-spare-ack-slot",
+             test_a_finished_trace_needs_no_spare_ack_slot);
+    test_run("tailer/a-cut-file-drains-its-group-before-restarting",
+             test_a_cut_file_drains_its_group_before_restarting);
+    test_run("tailer/empty-last-piece-at-the-exact-record-cap",
+             test_empty_last_piece_at_the_exact_record_cap);
 }

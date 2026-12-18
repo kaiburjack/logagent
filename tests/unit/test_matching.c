@@ -959,6 +959,110 @@ static void test_overrides_are_put_in_force_whole_or_not_at_all(void)
     rig_down(&r);
 }
 
+static void test_logconfig_rebinds_multiline_limits(void)
+{
+    rig r;
+    if (!rig_up(&r, "parse:\n"
+                    "  multiline:\n"
+                    "    default: pattern\n"
+                    "    start: \"BEGIN *\"\n"
+                    "    max_lines: 2\n"
+                    "    max_bytes: 4KB\n"
+                    "    flush_timeout: 50ms\n"
+                    "    rules:\n"
+                    "      - { match: { container: batch }, mode: auto, max_lines: 10 }\n"
+                    "      - { match: { container: worker }, mode: none }\n", nullptr))
+        return;
+    static const char DOC[] =
+        "version: 1\n"
+        "multiline:\n"
+        "  - { match: { container: worker }, mode: pattern, continuation: '> *' }\n"
+        "  - { match: { namespace: '*' }, mode: auto }\n";
+    static const char NEXT[] =
+        "parse:\n"
+        "  multiline: { default: none, max_lines: 7, max_bytes: 8KB, flush_timeout: 2s }\n";
+    char err[CONFIG_ERROR_MAX] = { 0 };
+    config_logconfig *doc = config_logconfig_parse(r.cfg, DOC, sizeof(DOC) - 1, err, sizeof(err));
+    config *next = config_parse(NEXT, sizeof(NEXT) - 1, err, sizeof(err));
+    CHECK(doc && next);
+    if (doc && next) {
+        CHECK(pipeline_set_logconfig(r.pipe, doc));
+        source app = { .pod = ID }, worker = { .pod = ID }, batch = { .pod = ID };
+        worker.pod.container = (char *)"worker";
+        batch.pod.container  = (char *)"batch";
+        const multiline_rule *m = pipeline_multiline(r.pipe, &app);
+        CHECK(m->mode == ML_AUTO && !m->start);
+        CHECK_U64(m->max_lines, 2);
+        CHECK_U64(m->max_bytes, 4096);
+        CHECK_U64(m->flush_timeout_ms, 50);
+        m = pipeline_multiline(r.pipe, &worker);
+        CHECK(m->mode == ML_PATTERN && !m->start);
+        CHECK_STR(m->cont, "> *");
+        CHECK_U64(m->max_lines, 2);
+        m = pipeline_multiline(r.pipe, &batch);
+        CHECK(m->mode == ML_AUTO);
+        CHECK_U64(m->max_lines, 10);
+        CHECK_U64(m->flush_timeout_ms, 50);
+
+        config_logconfig *rebound = config_logconfig_parse(next, config_logconfig_document(doc),
+                                                           config_logconfig_document_len(doc),
+                                                           err, sizeof(err));
+        CHECK(rebound != nullptr);
+        if (rebound) {
+            pipeline_configure(r.pipe, next, nullptr, 0);
+            CHECK(pipeline_set_logconfig(r.pipe, rebound));
+            m = pipeline_multiline(r.pipe, &app);
+            CHECK(m->mode == ML_AUTO);
+            CHECK_U64(m->max_lines, 7);
+            CHECK_U64(m->max_bytes, 8192);
+            CHECK_U64(m->flush_timeout_ms, 2000);
+            CHECK_U64(pipeline_multiline(r.pipe, &worker)->max_lines, 7);
+            CHECK_U64(pipeline_multiline(r.pipe, &batch)->max_lines, 7);
+            CHECK(pipeline_set_logconfig(r.pipe, nullptr));
+            config_logconfig_free(rebound);
+        }
+    }
+    rig_down(&r);
+    config_free(next);
+    config_logconfig_free(doc);
+}
+
+static void test_only_effective_parser_waits_for_metadata(void)
+{
+    rig r;
+    if (!rig_up(&r, "parse:\n"
+                    "  text:\n"
+                    "    default: logfmt\n"
+                    "    rules:\n"
+                    "      - { match: { label: 'format=nginx' }, mode: nginx }\n", nullptr))
+        return;
+    CHECK(pipeline_accept_file(r.pipe, &ID) == FILTER_ACCEPT);
+    fake_cache cache = { 0 };
+    pod_meta meta = meta_for(&cache);
+    pipeline_set_pod_meta(r.pipe, &meta);
+    CHECK(pipeline_accept_file(r.pipe, &ID) == FILTER_UNKNOWN);
+    static const char DOC[] =
+        "version: 1\n"
+        "text:\n"
+        "  - { match: { container: app }, mode: spring }\n"
+        "  - { match: { namespace: '*' }, mode: auto }\n";
+    char err[CONFIG_ERROR_MAX] = { 0 };
+    config_logconfig *doc = config_logconfig_parse(r.cfg, DOC, sizeof(DOC) - 1, err, sizeof(err));
+    CHECK(doc != nullptr);
+    if (doc) {
+        CHECK(pipeline_set_logconfig(r.pipe, doc));
+        CHECK(pipeline_accept_file(r.pipe, &ID) == FILTER_ACCEPT);
+        pod_identity worker = ID;
+        worker.container = (char *)"worker";
+        CHECK(pipeline_accept_file(r.pipe, &worker) == FILTER_UNKNOWN);
+        cache.known = true;
+        CHECK(pipeline_accept_file(r.pipe, &worker) == FILTER_ACCEPT);
+        CHECK(pipeline_set_logconfig(r.pipe, nullptr));
+    }
+    config_logconfig_free(doc);
+    rig_down(&r);
+}
+
 static void test_text_for_meta_honors_labels(void)
 {
     static const char *YAML = "parse:\n"
@@ -1289,7 +1393,10 @@ static void test_route_a_table_that_asks_nothing(void)
 void suite_matching(void)
 {
     arena_init(&g_arena, 32 * 1024);
+    test_run("matching/logconfig-rebinds-multiline-limits", test_logconfig_rebinds_multiline_limits);
     test_run("matching/text-for-meta-honors-labels", test_text_for_meta_honors_labels);
+    test_run("matching/only-effective-parser-waits-for-metadata",
+             test_only_effective_parser_waits_for_metadata);
     test_run("matching/fixed-and-expression", test_fixed_and_expression_both_hold);
     test_run("matching/expression-is-specific", test_an_expression_makes_a_rule_specific);
     test_run("matching/scope-sees-the-expression", test_scope_and_meta_see_through_the_expression);
