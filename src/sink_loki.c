@@ -739,6 +739,10 @@ static bool identity_metadata(loki_sink *ls, buf *w, const record *r)
 typedef struct {
     const record_keys *tables[RECORD_ROWS];
     char               encoded[RECORD_ROWS][128];
+    const record_keys *last_table;
+    uint8_t            last_row;
+    size_t             last_len;
+    char               last_fields[256];
     uint64_t           ts_ns;
     size_t             stamp_len;
     char               stamp[14];
@@ -786,6 +790,37 @@ static void write_short_metadata(char *p, const record *r, const buf *id, const 
         memcpy(p, id->p, id->len);
     if (sev->len)
         memcpy(p + id->len, sev->p, sev->len);
+}
+
+static bool encode_fields(loki_sink *ls, buf *w, const record *r, push_metadata *memo)
+{
+    // Larger sets can include multi-byte lengths. Keep the actual encoding
+    // of one plain row, separate from identity, severity and per-record marks.
+    const bool plain = r->keys_plain;
+    bool       reuse = plain && record_indexed(r);
+    size_t     start = w->len;
+    if (reuse && memo->last_table == r->src->field_keys &&
+        memo->last_row == record_value_index(r))
+        return buf_append(w, memo->last_fields, memo->last_len) == 0;
+
+    record_field_iter it;
+    log_field         f;
+    for (record_fields_begin(r, &it); record_field_next(&it, &f);) {
+        if (ls->lift_nulls && log_field_is_null(f.val, f.val_len))
+            continue;
+        bool cut = false;
+        if (!(plain ? put_metadata_raw_to(w, f.key, f.key_len, f.val, f.val_len)
+                    : put_metadata(w, f.key, f.key_len, f.val, f.val_len, &cut)))
+            return false;
+        ls->enc_cuts += cut;
+    }
+    if (reuse && w->len - start <= sizeof(memo->last_fields)) {
+        memo->last_table = r->src->field_keys;
+        memo->last_row   = record_value_index(r);
+        memo->last_len   = w->len - start;
+        memcpy(memo->last_fields, w->p + start, memo->last_len);
+    }
+    return true;
 }
 
 static bool encode_entry(loki_sink *ls, buf *w, const record *r, push_metadata *memo)
@@ -848,20 +883,7 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r, push_metadata *
         return true;
     }
 
-    record_field_iter it;
-    log_field         f;
-    const bool        plain = r->keys_plain;
-    for (record_fields_begin(r, &it); record_field_next(&it, &f);) {
-        if (ls->lift_nulls && log_field_is_null(f.val, f.val_len))
-            continue;
-        bool cut = false;
-        if (!(plain ? put_metadata_raw_to(w, f.key, f.key_len, f.val, f.val_len)
-                    : put_metadata(w, f.key, f.key_len, f.val, f.val_len, &cut)))
-            return false;
-        ls->enc_cuts += cut;
-    }
-
-    if (!identity_metadata(ls, w, r))
+    if (!encode_fields(ls, w, r, memo) || !identity_metadata(ls, w, r))
         return false;
 
     if (r->severity != LOG_SEV_UNKNOWN && !put_severity(ls, w, r->severity))
@@ -925,7 +947,8 @@ static bool encode_push(loki_sink *ls)
 {
     push_metadata memo;
     memset(memo.tables, 0, sizeof(memo.tables));
-    memo.stamp_len = 0;
+    memo.last_table = nullptr;
+    memo.stamp_len  = 0;
     buf_reset(&ls->packed);
     ls->raw_len    = 0;
     ls->piece_most = 0;

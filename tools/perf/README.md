@@ -140,6 +140,8 @@ compare them only with each other.
   agent CPU seconds, peak RSS and compressed bytes. Defaults are five rounds
   and 80,000 lines per file across 16 files. Use `--files 1 --lines 1280000`
   to concentrate the same traffic in a single pod.
+  With `--field-rows` the drill replays the two JSON inputs from `queued.py`
+  and a five-field variant where the sequence number changes on every line.
   With `--bursts` the drill writes 32 bursts of 8,192 plain lines to one
   file, waiting for delivery between bursts. This mode uses a 262,144-slot
   queue and reports RSS from `smaps_rollup` after the last delivery.
@@ -663,6 +665,38 @@ of 103.2 ms of CPU before and 98.4 ms after. CPU time fell in all six
 pairs. Median peak RSS fell from 4,588 to 4,528 KiB. All six single-file
 replays of 100,000 lines produced the same ordered entries and labels
 across varying push sizes.
+
+On `6b0a08a`, the shared table needed a matching long final value before
+it could hold a set of field values. The next build accepts 16 to 95
+bytes of values and lengths regardless of the final field. It pauses
+lookups after repeated collisions. Loki keeps up to 256 bytes for one
+more encoded row on the general encoding path.
+
+These are arm64 glibc medians from `drills/queued.py --rounds 3` with
+65,536 records waiting on a stalled receiver. The live byte counts
+include the extra 516 bytes per active table.
+
+| Input | Live bytes before | Live bytes after | RSS before | RSS after |
+|---|---:|---:|---:|---:|
+| Plain text | 3,211,264 | 3,211,264 | 8,224 KiB | 8,220 KiB |
+| Five fixed fields | 4,852,793 | 3,083,864 | 10,292 KiB | 8,256 KiB |
+| Twelve fixed fields | 7,801,962 | 2,559,678 | 12,348 KiB | 7,240 KiB |
+
+With an accepting receiver, `drills/loki-cpu.py --field-rows --files 1
+--lines 600000 --rounds 5` gave these median agent CPU times.
+
+| Input | CPU on `6b0a08a` | CPU after |
+|---|---:|---:|
+| Five fixed fields | 135.2 ms | 129.2 ms |
+| Five fields with a changing sequence | 137.0 ms | 138.0 ms |
+| Twelve fixed fields | 238.3 ms | 211.3 ms |
+
+The gains depend on repeated values. In six paired Spring runs at
+30,000 lines/s with a 100 ms receiver delay, median CPU time per
+300,000 lines changed from 99.1 to 98.8 ms. Median peak RSS changed
+from 4,584 to 4,458 KiB. In separate comparisons of 50,000 lines for
+each of the three JSON inputs, access logs and Spring, the decoded
+entries and labels matched in order.
 
 ## experiments/
 

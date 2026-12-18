@@ -13,6 +13,7 @@ from statistics import median
 
 FILES = 16
 SHAPES = ("json", "access", "rotate", "plain")
+FIELD_ROWS = ("5fields", "vary5", "12fields")
 
 
 def message(shape, line, container):
@@ -92,12 +93,21 @@ routes:
         folder.mkdir(parents=True)
         spring_log(loggen, folder / "0.log", lines)
         return
+    fixed = None
+    if shape in FIELD_ROWS:
+        from queued import SHAPES as queued_shapes
+        fixed = queued_shapes["5fields" if shape == "vary5" else shape]
+        if shape == "vary5" and '"seq":1782' not in fixed:
+            raise RuntimeError("expected the sequence field in the five-field input")
     for i in range(files):
         folder = root / f"pods/ns{i}_pod{i}_{i:08d}-0000-0000-0000-000000000000/app"
         folder.mkdir(parents=True)
         with (folder / "0.log").open("w") as log:
             for n in range(lines):
-                log.write(f"2026-08-23T10:00:00.{n:09d}Z stdout F {message(shape, n, i)}\n")
+                body = fixed or message(shape, n, i)
+                if shape == "vary5":
+                    body = body.replace('"seq":1782', f'"seq":{n + 1000}')
+                log.write(f"2026-08-23T10:00:00.{n:09d}Z stdout F {body}\n")
 
 
 def wait_for_delivery(agent, expected):
@@ -194,6 +204,8 @@ def main():
     mode.add_argument("--bursts", action="store_true",
                       help="drain a 262144-slot queue after each of 32 bursts of 8192 lines")
     mode.add_argument("--loggen", help="use this loggen binary for the dev Spring workload")
+    mode.add_argument("--field-rows", action="store_true",
+                      help="replay queued.py JSON records with fixed or changing field values")
     parser.add_argument("--paced", action="store_true", help="feed loggen lines at 30000/s")
     args = parser.parse_args()
     if args.files is None:
@@ -208,6 +220,8 @@ def main():
     try:
         wait_for_receiver(stub)
         shapes = ("spring",) if args.loggen else ("bursts",) if args.bursts else SHAPES
+        if args.field_rows:
+            shapes = FIELD_ROWS
         when = "after delivery" if args.bursts else "peak"
         for shape in shapes:
             with tempfile.TemporaryDirectory() as work:

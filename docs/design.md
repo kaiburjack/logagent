@@ -141,20 +141,27 @@ If there is space after the names, the table can hold the last field's value too
 with an exact match stores just its length. When the iterator reaches the end of the values
 immediately after a nonzero length, it finds the value just past the last name in the table.
 
-When the last value matches and the remaining values and lengths take 16 to 31 bytes, the
-record can hold a one-byte index instead. The table has 32 slots with 32 bytes each for
-the values and their lengths. A hash selects the first slot to try. An empty slot takes a
+When the values and their lengths take 16 to 95 bytes, the record can hold a one-byte
+index instead. If the last value already lives with the names, only its length counts
+toward that limit. The table has 32 slots of 96 bytes each, including one byte for the
+size of the packed values. A hash selects the first slot to try. An empty slot takes a
 copy. A populated slot requires an exact match including the lengths. On a mismatch the
 agent tries the next slot, wrapping at the end of the table. If both slots hold different
 values, the record keeps its own copy. Occupied slots, names and the last value stay fixed
 until all records using the table are released.
 
-Each slot also has space for the first 48 bytes of a message. For records routed to a
-single Loki sink, the first message long enough sets the prefix. Each exact match stores
-only the suffix in the record. A shorter message or a mismatch stays intact. The prefix
-can end inside a UTF-8 character since the encoder copies both parts directly into the
-same protobuf string. It uses the complete length when sizing the push. If a replacement
-sink takes over queued or in-flight records on reload, it gets contiguous messages again.
+After eight consecutive collisions where neither slot fits, the agent stores the next
+120 eligible combinations directly in their records. This limits the cost for logs with
+unique request IDs. Four-field combinations up to 32 bytes with a shared last value
+use a separate fast path and keep checking the table during this pause.
+
+Combinations up to 47 bytes leave room in the slot for the first 48 bytes of a message.
+For records routed to a single Loki sink, the first message long enough sets the prefix.
+Each exact match stores only the suffix in the record. A shorter message or a mismatch
+stays intact. The prefix can end inside a UTF-8 character since the encoder copies both
+parts directly into the same protobuf string. It uses the complete length when sizing
+the push. If a replacement sink takes over queued or in-flight records on reload, it
+gets contiguous messages again.
 
 The table remains valid through configuration changes and pipeline shutdown until the last
 record releases it. Live record bytes count the table once while in use. Queues charge each
@@ -178,10 +185,12 @@ can reserve the entire entry once and write the final length up front. It can do
 structured metadata is off. Other entries still have their length filled in after encoding.
 
 Within one push, Loki can reuse up to 128 bytes of encoded metadata for each indexed set of
-values. It checks the address of the shared values so different tables can use the same index.
-Identity and severity still come from the individual record. Loki uses the running size estimate
-for a whole batch and counts cut fields once when a push settles. Splitting a push starts a
-fresh count for the smaller request.
+values on the short path. The general encoder also keeps one set of up to 256 encoded bytes
+for an indexed row whose field names need no changes. Both check the table address and row
+index so different tables can use the same index. Identity, severity and record markers still
+come from the individual record. Loki uses the running size estimate for a whole batch and
+counts cut fields once when a push settles. Splitting a push starts a fresh count for the
+smaller request.
 
 Snappy finds a candidate by matching four bytes. On little-endian machines it compares the
 next eight bytes at a time until the match ends or reaches 68 bytes, enough for a full

@@ -31194,6 +31194,28 @@ static void scenario_loki_shared_values_across_pushes(void)
         CHECK(!loki_metadata_is(body, n, "worker", workers[1 - i]));
     }
 
+    // The first pair needs a multi-byte protobuf length. The two rows
+    // hash to the same slot and differ only in the middle of the value.
+    const char *key = "worker_instance_identifier_in_the_application_cluster";
+    const char *ids[] = {
+        "worker-0123456789abcdef0123456789abcdef-blue-0123456789abcdef0123456789abcdef",
+        "worker-0123456789abcdef0123456789abcdef-gold-0123456789abcdef0123456789abcdef",
+    };
+    for (unsigned i = 0; i < _Countof(ids); i++) {
+        buf lines = BUF_INIT;
+        for (unsigned j = 0; j < 3; j++)
+            CHECK(buf_printf(&lines, TS " stdout F {\"msg\":\"ok\",\"%s\":\"%s\",\"logger\":\"app\"}\n",
+                             key, ids[j < 2 ? i : 1 - i]) == 0);
+        CHECK(it_append(log, lines.p, lines.len) == 0);
+        buf_free(&lines);
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 9 + 3 * i, 5000));
+        char body[4096];
+        size_t n = it_stub_last_body(&stub, body, sizeof(body));
+        CHECK_U64(loki_metadata_count(body, n, key, ids[i]), 2);
+        CHECK_U64(loki_metadata_count(body, n, key, ids[1 - i]), 1);
+        CHECK_U64(loki_metadata_count(body, n, "logger", "app"), 3);
+    }
+
     env_stop(&e);
     it_stub_stop(&stub);
     free(log);

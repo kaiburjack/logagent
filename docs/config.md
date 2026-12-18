@@ -4053,10 +4053,11 @@ determines the space for each pair of lengths. It takes two bytes per field
 up to 255 bytes, four up to 65,535 and eight beyond that. Records that
 share a table of field names store each value and its one-byte length.
 The source file holds the table pointer once. A repeated last value, such as a
-logger name, can also live in the table. If the remaining values and lengths
-take 16 to 31 bytes, a matching record can store a single byte for all its
-fields. The table reserves 1 KiB per pipeline for these combinations and
-1.5 KiB for message prefixes. A record sent to a single Loki sink can save
+logger name, can also live in the table. If the values and lengths take
+16 to 95 bytes after any such saving, a matching record can store a single
+byte for all its fields. The table reserves 3 KiB per pipeline for these
+combinations. Those up to 47 bytes leave room in their slots for message
+prefixes. A record sent to a single Loki sink can save
 another 48 bytes when its first 48 message bytes match the prefix stored
 with its field values. Queue and batch byte limits count the bytes held in
 the record. Loki push limits still account for the complete message.
