@@ -13,6 +13,7 @@
 
 #include "dirread.h"
 #include "inflate.h"
+#include "join.h"
 #include "log.h"
 #include "metrics.h"
 #include "source.h"
@@ -22,6 +23,7 @@
 #define CHECKPOINT_MAGIC        CHECKPOINT_MAGIC_PREFIX "2"
 #define CHECKPOINT_COPIES       "copies"
 #define CHECKPOINT_VOICES_MAGIC "logagent-voices 1"
+#define CHECKPOINT_JOINS_MAGIC "logagent-joins 1"
 #define CHECKPOINT_ENDS_MAGIC "logagent-ends 1"
 #define CHECKPOINT_GUARDS_MAGIC "logagent-guards 3"
 #define CHECKPOINT_GUARDS_MAGIC_2 "logagent-guards 2"
@@ -36,6 +38,14 @@ static constexpr size_t CHECKPOINT_STOP_LEN = sizeof(CHECKPOINT_STOP) - 1;
 #define CHECKPOINT_SEEN     "seen "
 static constexpr size_t CHECKPOINT_SEEN_LEN = sizeof(CHECKPOINT_SEEN) - 1;
 
+// A custom selector can change modes. Keep the last durable selection
+// alongside a newer one until the position file itself has been replaced.
+typedef struct {
+    join_modes stable;
+    join_modes next;
+    uint64_t   stable_at;
+} cp_join;
+
 typedef struct {
     dev_t    dev;
     ino_t    ino;
@@ -48,6 +58,7 @@ typedef struct {
     uint64_t seen;
     uint8_t  voice[2];
     uint64_t voice_at[2];
+    cp_join *join;
     bool     end_owed;
     uint64_t guard_at;
     uint64_t guard_hash;
@@ -75,6 +86,8 @@ struct checkpoint {
     bool      unknown;
     bool      gc_held;
     bool      voices_dirty;
+    bool      joins_dirty;
+    bool      joins_pending;
     bool      guards_dirty;
     bool      ends_dirty;
     uint64_t  ends_since;
@@ -103,6 +116,15 @@ static bool same_birth(uint64_t a, uint64_t b)
 static bool has_voice(const cp_entry *e)
 {
     return e->voice[0] || e->voice[1];
+}
+
+static void drop_join(checkpoint *cp, cp_entry *e)
+{
+    if (e->join) {
+        free(e->join);
+        e->join = nullptr;
+        cp->joins_dirty = true;
+    }
 }
 
 static cp_entry *find(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
@@ -137,6 +159,7 @@ static void learn_identity(checkpoint *cp, cp_entry *e, dev_t dev, uint64_t birt
         cp->dirty = true;
     }
     cp->voices_dirty |= learnt && has_voice(e);
+    cp->joins_dirty |= learnt && e->join;
     cp->guards_dirty |= learnt && e->guard_len != 0;
     cp->ends_dirty |= learnt && e->end_owed;
 }
@@ -356,6 +379,7 @@ static void load(checkpoint *cp)
 }
 
 static void load_voices(checkpoint *cp);
+static void load_joins(checkpoint *cp);
 static void load_guards(checkpoint *cp);
 static void load_ends(checkpoint *cp);
 
@@ -424,6 +448,7 @@ checkpoint *checkpoint_open(const char *path)
     }
     load(cp);
     load_voices(cp);
+    load_joins(cp);
     load_guards(cp);
     load_ends(cp);
     return cp;
@@ -444,8 +469,10 @@ void checkpoint_close(checkpoint *cp)
 {
     if (!cp)
         return;
-    for (uint32_t i = 0; i < cp->count; i++)
+    for (uint32_t i = 0; i < cp->count; i++) {
+        free(cp->entries[i].join);
         free(cp->entries[i].path);
+    }
     free(cp->entries);
     free(cp->path);
     free(cp->dir);
@@ -495,8 +522,29 @@ bool checkpoint_update_position(checkpoint *cp, dev_t dev, ino_t ino, uint64_t b
     return true;
 }
 
+static void take_join(checkpoint *cp, cp_entry *e, const source *src)
+{
+    join_modes modes;
+    if (!src->join || !join_snapshot(src, &modes)) {
+        drop_join(cp, e);
+        return;
+    }
+    if (!e->join) {
+        e->join = calloc(1, sizeof(*e->join));
+        if (!e->join) {
+            write_failed(cp, ENOMEM);
+            return;
+        }
+    }
+    if (memcmp(&modes, &e->join->next, sizeof(modes)) != 0) {
+        e->join->next = modes;
+        cp->joins_dirty = true;
+    }
+}
+
 static void take_voices(checkpoint *cp, cp_entry *e, const source *src)
 {
+    take_join(cp, e, src);
     for (int s = 0; s < 2; s++) {
         if (e->voice[s] != src->ml_auto[s] || e->voice_at[s] != src->ml_auto_at[s]) {
             e->voice[s]      = src->ml_auto[s];
@@ -564,8 +612,11 @@ bool checkpoint_update_kept(checkpoint *cp, const source *src)
 void checkpoint_take_guard(checkpoint *cp, const source *src)
 {
     cp_entry *e = find(cp, src->dev, src->ino, src->birth_ns);
-    if (e)
+    if (e) {
         take_guard(cp, e, src);
+        if (owes(e))
+            take_join(cp, e, src);
+    }
 }
 
 static void renamed(checkpoint *cp, cp_entry *e, char *path)
@@ -617,6 +668,7 @@ bool checkpoint_disowns(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, in
         return false;
     }
     *at              = e->guard_at;
+    drop_join(cp, e);
     e->offset        = 0;
     e->seen          = 0;
     e->guard_len     = 0;
@@ -633,6 +685,7 @@ void checkpoint_forget(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
     cp->voices_dirty |= has_voice(e);
     cp->guards_dirty |= e->guard_len != 0;
     cp->ends_dirty |= e->end_owed;
+    drop_join(cp, e);
     free(e->path);
     *e = cp->entries[cp->count - 1];
     cp->count--;
@@ -729,6 +782,7 @@ void checkpoint_skip(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, const
     if (e->skip && !owes(e) && strcmp(e->path, path) == 0)
         return;
 
+    drop_join(cp, e);
     point_at(cp, e, path);
     if (!e->skip || owes(e))
         cp->urgent = true;
@@ -749,6 +803,7 @@ void checkpoint_cut(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint64
         return;
     if (e->guard_at > offset)
         drop_guard(cp, e);
+    drop_join(cp, e);
     e->offset  = offset;
     e->seen    = 0;
     cp->dirty  = true;
@@ -771,6 +826,7 @@ void checkpoint_place(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint
     } else if (e->offset == offset) {
         return;
     }
+    drop_join(cp, e);
     e->offset = offset;
     e->seen   = 0;
     cp->dirty = true;
@@ -1132,6 +1188,7 @@ bool checkpoint_leave_to_copy(checkpoint *cp, dev_t dev, ino_t ino, uint64_t bir
 
 static void made_a_mark(checkpoint *cp, cp_entry *e)
 {
+    drop_join(cp, e);
     cp->voices_dirty |= has_voice(e);
     cp->guards_dirty |= e->guard_len != 0;
     e->skip      = true;
@@ -1161,7 +1218,10 @@ static followed follow(checkpoint *cp, cp_entry *e, const char *found, const str
         cp->guards_dirty |= e->guard_len != 0;
         cp->ends_dirty |= e->end_owed;
         char *path = there->path;
+        drop_join(cp, there);
+        cp->joins_dirty |= e->join != nullptr;
         *there       = *e;
+        e->join      = nullptr;
         there->path  = path;
         there->dev   = st->st_dev;
         there->ino   = st->st_ino;
@@ -1191,6 +1251,7 @@ static followed follow(checkpoint *cp, cp_entry *e, const char *found, const str
     e->ino   = st->st_ino;
     e->birth = birth;
     cp->dirty = true;
+    cp->joins_dirty |= e->join != nullptr;
     cp->voices_dirty |= has_voice(e);
     cp->guards_dirty |= e->guard_len != 0;
     cp->ends_dirty |= e->end_owed;
@@ -1394,6 +1455,7 @@ void checkpoint_gc(checkpoint *cp, const char *root)
         cp->voices_dirty |= has_voice(&cp->entries[i]);
         cp->guards_dirty |= cp->entries[i].guard_len != 0;
         cp->ends_dirty |= cp->entries[i].end_owed;
+        drop_join(cp, &cp->entries[i]);
         free(cp->entries[i].path);
         cp->entries[i] = cp->entries[cp->count - 1];
         cp->count--;
@@ -1539,6 +1601,28 @@ static bool write_voices(checkpoint *cp)
 {
     return write_beside(cp, ".voices", CHECKPOINT_VOICES_MAGIC, voice_line,
                         "a restart may group what it reads again differently");
+}
+
+static bool join_line(FILE *f, const cp_entry *e, const join_modes *m, uint64_t position)
+{
+    return fprintf(f, "%llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+                   (unsigned long long)e->dev, (unsigned long long)e->ino,
+                   (unsigned long long)e->birth, (unsigned long long)position,
+                   (unsigned long long)m->plan, (unsigned long long)m->stream[0].name,
+                   (unsigned long long)m->stream[0].end, (unsigned long long)m->stream[1].name,
+                   (unsigned long long)m->stream[1].end) >= 0;
+}
+
+static bool join_lines(FILE *f, const cp_entry *e)
+{
+    const cp_join *j = e->join;
+    if (!j)
+        return true;
+    if (j->stable_at && j->stable_at < e->offset &&
+        memcmp(&j->stable, &j->next, sizeof(j->next)) != 0 &&
+        !join_line(f, e, &j->stable, j->stable_at))
+        return false;
+    return join_line(f, e, &j->next, e->offset);
 }
 
 static bool end_line(FILE *f, const cp_entry *e)
@@ -1712,6 +1796,52 @@ static void load_voices(checkpoint *cp)
     buf_free(&path);
 }
 
+static void load_joins(checkpoint *cp)
+{
+    buf path = BUF_INIT;
+    if (buf_printf(&path, "%s.joins", cp->path) != 0) {
+        buf_free(&path);
+        return;
+    }
+    FILE *f = fopen(path.p, "re");
+    if (!f) {
+        int err = errno;
+        if (err != ENOENT) {
+            log_warn("checkpoint: cannot read %s: %s", path.p, strerror(err));
+            write_failed(cp, err);
+        }
+        buf_free(&path);
+        return;
+    }
+    char line[256];
+    bool ok = fgets(line, sizeof(line), f) && strcmp(line, CHECKPOINT_JOINS_MAGIC "\n") == 0;
+    while (ok && fgets(line, sizeof(line), f)) {
+        unsigned long long dev, ino, birth, pos, plan, name[2], end[2];
+        char tail;
+        if (sscanf(line, "%llu %llu %llu %llu %llu %llu %llu %llu %llu%c", &dev, &ino, &birth,
+                   &pos, &plan, &name[0], &end[0], &name[1], &end[1], &tail) != 10 ||
+            tail != '\n' || !pos || !(name[0] || name[1]) || end[0] > pos || end[1] > pos ||
+            (!name[0] != !end[0]) || (!name[1] != !end[1]))
+            continue;
+        cp_entry *e = find(cp, (dev_t)dev, (ino_t)ino, birth);
+        if (!e || pos > e->offset || (e->join && e->join->stable_at > pos))
+            continue;
+        if (!e->join && !(e->join = malloc(sizeof(*e->join)))) {
+            write_failed(cp, ENOMEM);
+            break;
+        }
+        e->join->next = (join_modes){
+            .plan = plan, .stream = { { name[0], end[0] }, { name[1], end[1] } },
+        };
+        e->join->stable = e->join->next;
+        e->join->stable_at = pos;
+    }
+    if (!ok)
+        log_warn("checkpoint: ignoring unrecognized join hints in %s", path.p);
+    fclose(f);
+    buf_free(&path);
+}
+
 static void load_ends(checkpoint *cp)
 {
     buf path = BUF_INIT;
@@ -1769,7 +1899,7 @@ static bool drop_guards_file(checkpoint *cp)
 
 static bool has_unwritten(const checkpoint *cp)
 {
-    return cp->dirty || cp->voices_dirty || cp->guards_dirty || cp->ends_dirty;
+    return cp->dirty || cp->voices_dirty || cp->joins_dirty || cp->guards_dirty || cp->ends_dirty;
 }
 
 static int flush_changes(checkpoint *cp);
@@ -1790,6 +1920,16 @@ int checkpoint_flush(checkpoint *cp)
     if (rc == 0 && !behind)
         metric_inc(cp->m_writes);
     if (!behind) {
+        if (cp->joins_pending) {
+            for (uint32_t i = 0; i < cp->count; i++) {
+                cp_join *j = cp->entries[i].join;
+                if (j) {
+                    j->stable = j->next;
+                    j->stable_at = cp->entries[i].offset;
+                }
+            }
+            cp->joins_pending = false;
+        }
         cp->unwritten = false;
     } else if (!cp->unwritten) {
         cp->unwritten          = true;
@@ -1818,6 +1958,13 @@ static int flush_changes(checkpoint *cp)
         cp->voices_dirty = false;
     else if (cp->voices_dirty)
         return -1;
+    if (cp->joins_dirty) {
+        if (!write_beside(cp, ".joins", CHECKPOINT_JOINS_MAGIC, join_lines,
+                          "a restart may select a different multiline mode"))
+            return -1;
+        cp->joins_dirty = false;
+        cp->joins_pending = true;
+    }
     if (cp->ends_dirty && write_ends(cp))
         cp->ends_dirty = false;
     else if (cp->ends_dirty)
@@ -1921,6 +2068,13 @@ bool checkpoint_voices(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birt
         at[s]   = e->voice_at[s];
     }
     return true;
+}
+
+void checkpoint_recall_join(const checkpoint *cp, source *src)
+{
+    const cp_entry *e = find(cp, src->dev, src->ino, src->birth_ns);
+    if (e && e->join)
+        join_restore(src, &e->join->next);
 }
 
 bool checkpoint_owes_end(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)

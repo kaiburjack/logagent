@@ -1292,6 +1292,101 @@ static void test_node_error_dump_is_one_record(void)
     tailer_free(&t);
 }
 
+static void test_fragmented_line_scans_only_new_bytes(void)
+{
+    static const char first[] = TS " stdout P head-\n";
+    static const char final[] = TS " stdout F ";
+    static const char suffix[] = "\n" TS " stderr F second\nthird";
+    char line[16 * 1024], path[sizeof(FEED_PATH)];
+    memcpy(line, final, sizeof(final) - 1);
+    memset(line + sizeof(final) - 1, 'x', sizeof(line) - (sizeof(final) - 1));
+
+    tailer t;
+    sink s = { 0 };
+    CHECK(tailer_init(&t, 127, sizeof(line), sizeof(line), collect, &s));
+    source *src = feed_file(&t, first, path);
+    int fd = open(path, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    unlink(path);
+    CHECK(write(fd, line, sizeof(line)) == (ssize_t)sizeof(line));
+    bool blocked;
+    for (size_t n = 0; n < sizeof(line); n += 1024) {
+        CHECK_U64(tailer_pump(&t, src, 1024, &blocked), 1024);
+        CHECK(!blocked && src->pending_open && src->partial_active[0]);
+        CHECK_U64(src->pending.len, n + 1024);
+    }
+    CHECK_U64(tailer_pump(&t, src, 4096, &blocked), 0);
+    CHECK(!blocked && src->pending_open && !src->skipping && !s.n);
+    CHECK_U64(src->safe_offset, 0);
+
+    // The final newline and the next line arrive in one read. A refusal
+    // must invalidate the fast path even though the last line is unfinished.
+    s.refuse = 1;
+    CHECK(write(fd, suffix, sizeof(suffix) - 1) == (ssize_t)sizeof(suffix) - 1);
+    close(fd);
+    CHECK_U64(tailer_pump(&t, src, 4096, &blocked), sizeof(suffix) - 1);
+    CHECK(blocked && !src->pending_open && src->partial_active[0] && !s.n);
+    CHECK_U64(tailer_pump(&t, src, 0, &blocked), 0);
+    CHECK(!blocked && src->pending_open && !src->partial_active[0]);
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK(s.reassembled[0] && !s.truncated[0] && !strncmp(s.msg[0], "head-xxx", 8));
+    CHECK_U64(s.msg_len[0], sizeof(line) - (sizeof(final) - 1) + 5);
+    CHECK_U64(s.end[0], strlen(first) + sizeof(line) + 1);
+    CHECK_STR(s.msg[1], "second");
+    CHECK_MEM(src->pending.p, src->pending.len, "third");
+
+    source_seek(src, s.end[0]);
+    CHECK(!src->pending_open && !src->pending.len);
+    pump_dry(&t, src);
+    CHECK(src->pending_open);
+    src->retired = true;
+    CHECK(tailer_flush(&t, src));
+    CHECK(!src->pending_open && !src->pending.len);
+    CHECK_U64((uint64_t)s.n, 4);
+    CHECK_STR(s.msg[2], "second");
+    CHECK_STR(s.msg[3], "third");
+    CHECK(s.truncated[3]);
+    CHECK_U64(s.safe[3], src->read_offset);
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_fragmented_line_crosses_cap_before_newline(void)
+{
+    char line[257], path[sizeof(FEED_PATH)];
+    memset(line, 'x', sizeof(line) - 1);
+    line[sizeof(line) - 1] = '\0';
+    tailer t;
+    sink s;
+    tailer_for(&t, &s, nullptr);
+    t.read_chunk = 23;
+    source *src = feed_file(&t, line, path);
+    CHECK(src->pending_open && !src->skipping && !s.n);
+    int fd = open(path, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    unlink(path);
+    CHECK(write(fd, "more", 4) == 4);
+    s.refuse = 1;
+    bool blocked;
+    CHECK_U64(tailer_pump(&t, src, 4096, &blocked), 4);
+    CHECK(blocked && !src->pending_open && !src->skipping && !s.n);
+    pump_dry(&t, src);
+    CHECK(src->skipping && !src->pending_open && !src->pending.len);
+    CHECK_U64((uint64_t)s.n, 1);
+    CHECK_STR(s.msg[0], line);
+    CHECK(s.truncated[0]);
+    CHECK(write(fd, "tail\nnext\n", 10) == 10);
+    close(fd);
+    pump_dry(&t, src);
+    CHECK(!src->skipping && !src->pending.len);
+    CHECK_U64((uint64_t)s.n, 2);
+    CHECK_STR(s.msg[1], "next");
+    CHECK_U64(s.start[1], 256 + 4 + 5);
+    CHECK_U64(s.safe[1], src->read_offset);
+    source_release(src);
+    tailer_free(&t);
+}
+
 static void test_a_long_line_read_whole_is_cut(void)
 {
     tailer t;
@@ -2163,6 +2258,48 @@ static void append_tail_input(const char *path, const char *input)
     close(fd);
 }
 
+static void test_go_panic_cache_per_group(void)
+{
+    static const char head[] = TS " stderr F panic: warm\n" TS " stderr F exit status 2\n"
+                               TS " stderr F cache panic\r\n";
+    static const char frames[] =
+        TS " stderr F main.main()\r\n" TS " stderr F main.run()\n"
+        TS " stderr F next.fn()\n" TS " stderr F after.fn()\n"
+        TS " stderr F retry panic\n" TS " stderr F app.next()\n"
+        TS " stderr F no incident\n" TS " stderr F   panic\n" TS " stderr F handler()\n"
+        TS " stderr F final panic\n" TS " stderr F app.last()\n";
+    static const char *const groups[] = {
+        "panic: warm\nexit status 2", "cache panic\r\nmain.main()\r\nmain.run()",
+        "next.fn()", "after.fn()", "retry panic\napp.next()", "no incident\n  panic",
+        "handler()", "final panic\napp.last()",
+    };
+    for (unsigned i = 0; i < 4; i++) {
+        multiline_rule r = multiline_rule_defaults();
+        r.mode = i & 1 ? ML_AUTO : ML_GO;
+        // A line cap closes on append. The byte cap instead reopens the
+        // group on the first frame that would exceed the available space.
+        if (i & 2)
+            r.max_lines = 3;
+        else
+            r.max_bytes = strlen(groups[1]) + 1;
+        tailer t;
+        sink s;
+        tailer_for(&t, &s, &r);
+        char path[sizeof(FEED_PATH)];
+        source *src = feed_file(&t, head, path);
+        CHECK(src->join_active && src->join_panic == ML_PANIC_UNCHECKED);
+        append_tail_input(path, frames);
+        pump_dry(&t, src);
+        CHECK(src->join_active && src->join_panic == ML_PANIC_PRESENT);
+        CHECK(tailer_flush_eof(&t, src));
+        CHECK_U64((uint64_t)s.n, _Countof(groups));
+        for (size_t j = 0; j < _Countof(groups); j++)
+            CHECK_STR(s.msg[j], groups[j]);
+        source_release(src);
+        tailer_free(&t);
+    }
+}
+
 static void test_reload_boundary_is_not_a_timeout(void)
 {
     static const char input[] = TS " stdout F BEGIN first\n" TS " stdout F detail\n";
@@ -2668,6 +2805,7 @@ void suite_tailer(void)
     test_run("tailer/auto-node-and-klog", test_auto_locks_node_and_klog);
     test_run("tailer/auto-postgres", test_auto_locks_postgres);
     test_run("tailer/auto-go-panic", test_auto_locks_go_on_a_panic_head);
+    test_run("tailer/go-panic-cache-per-group", test_go_panic_cache_per_group);
     test_run("tailer/auto-timestamp-outranks-panic", test_auto_timestamp_outranks_a_later_panic);
     test_run("tailer/auto-timestamp-logfmt", test_auto_timestamp_keeps_logfmt_separate);
     test_run("tailer/auto-mixed-records", test_auto_mixed_records_after_startup);
@@ -2678,6 +2816,9 @@ void suite_tailer(void)
     test_run("tailer/reload-boundary-with-blocked-sink", test_reload_boundary_with_blocked_sink);
     test_run("tailer/auto-logfmt-retry", test_auto_logfmt_retries_after_a_timestamp);
     test_run("tailer/node-dump-one-record", test_node_error_dump_is_one_record);
+    test_run("tailer/fragmented-line-scans-only-new-bytes", test_fragmented_line_scans_only_new_bytes);
+    test_run("tailer/fragmented-line-crosses-cap-before-newline",
+             test_fragmented_line_crosses_cap_before_newline);
     test_run("tailer/a-long-line-read-whole-is-cut", test_a_long_line_read_whole_is_cut);
     test_run("tailer/an-empty-first-line-is-a-group-like-any-other",
              test_an_empty_first_line_is_a_group_like_any_other);

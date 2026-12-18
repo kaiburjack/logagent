@@ -33,6 +33,7 @@ void checkpoint_seen(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth, uint6
 
 bool checkpoint_voices(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
                        uint8_t lock[2], uint64_t at[2]);
+void checkpoint_recall_join(const checkpoint *cp, source *src);
 
 bool checkpoint_owes_end(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth);
 

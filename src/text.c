@@ -402,11 +402,14 @@ static void append_detail(arena *scratch, parsed_line *out, const char *line, si
     out->msg_len += n;
 }
 
-static bool parse_pairs(arena *scratch, const json_parse_config *cfg, const char *line,
-                        size_t len, parsed_line *out, const logfmt_pair *scanned, size_t count)
+// Specialize the same streaming role assignment for both the native scanner
+// and maps already decoded by a pattern. No second scan or pair array.
+[[gnu::always_inline]] static inline bool project_pairs(
+    arena *scratch, const json_parse_config *cfg, const char *line, size_t len, parsed_line *out,
+    const logfmt_pair *scanned, const log_field *fields, bool plain, size_t count)
 {
     size_t pairs = 0;
-    size_t end   = scanned ? len : without_cr(line, len);
+    size_t end   = scanned || fields ? len : without_cr(line, len);
 
     const char *msg     = nullptr;
     size_t      msg_len = 0;
@@ -417,7 +420,21 @@ static bool parse_pairs(arena *scratch, const json_parse_config *cfg, const char
     bool skipped = false;
     for (size_t i = 0;;) {
         logfmt_pair pair;
-        if (scanned) {
+        if (fields) {
+            if (pairs == count)
+                break;
+            const log_field *f = &fields[pairs];
+            if (!f->key_len || f->key_len > PARSE_MAX_KEY_BYTES) {
+                skipped = true;
+                pairs++;
+                continue;
+            }
+            pair = (logfmt_pair){
+                .key = { f->key, f->key_len },
+                .val = { f->val, f->val_len },
+                .plain = plain || record_name_is_plain(f->key, f->key_len)
+            };
+        } else if (scanned) {
             if (pairs == count)
                 break;
             pair = scanned[pairs];
@@ -478,6 +495,27 @@ static bool parse_pairs(arena *scratch, const json_parse_config *cfg, const char
     if (!msg)
         out->layout = RECORD_KEYS_LOGFMT;
     return accept(out, out->severity, msg ? msg : line, msg ? msg_len : len);
+}
+
+static bool parse_pairs(arena *scratch, const json_parse_config *cfg, const char *line,
+                        size_t len, parsed_line *out, const logfmt_pair *scanned, size_t count)
+{
+    return project_pairs(scratch, cfg, line, len, out, scanned, nullptr, false, count);
+}
+
+bool text_project_logfmt(arena *scratch, const json_parse_config *cfg, const char *line,
+                         size_t head, size_t len, parsed_line *out, const log_field *fields,
+                         bool plain, size_t count)
+{
+    if (!count || !project_pairs(scratch, cfg, line, head, out, nullptr, fields, plain, count))
+        return false;
+    // An unquoted message in the original view can already include the CR
+    // that precedes the first continuation. Append only the remaining LF.
+    if (head < len && line[head] == '\r' && out->msg + out->msg_len == line + head + 1)
+        head++;
+    if (head < len)
+        append_detail(scratch, out, line, head, len);
+    return true;
 }
 
 static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, const char *line,
@@ -2670,6 +2708,37 @@ bool text_scan_logfmt(const char *line, size_t len, logfmt_scan *scan)
     return scan_logfmt(line, len, scan, true);
 }
 
+// For a complete pairs operation, write the borrowed slices directly in
+// their final map layout. Leave escapes and extended keys to the configured
+// scanner. The caller has already selected the view and leading-space policy.
+unsigned text_scan_fields(const char *s, size_t len, log_field *fields, unsigned cap,
+                          bool *plain)
+{
+    if (!g_keyclass_ready)
+        keyclass_init();
+    unsigned n = 0;
+    bool simple = true;
+    for (size_t i = skip_byte(s, 0, len, ' '); i < len; i = skip_byte(s, i, len, ' ')) {
+        size_t key = i;
+        uint8_t classes;
+        i = scan_pair_key(s, i, len, &classes);
+        if (!(classes & KEY_ALNUM) || i == len || s[i] != '=' || n == cap)
+            return 0;
+        size_t width = i - key;
+        simple &= plain_key(s[key], width, classes);
+        i++;
+        bool quoted = i < len && s[i] == '"';
+        bool esc;
+        token value;
+        i = pair_value(s, i, len, false, &value, &esc);
+        if (quoted && (esc || value.s + value.len == s + len || (i < len && s[i] != ' ')))
+            return 0;
+        fields[n++] = (log_field){ s + key, (uint32_t)width, value.s, (uint32_t)value.len };
+    }
+    *plain = simple;
+    return n;
+}
+
 bool text_parse_logfmt_scan(arena *scratch, const json_parse_config *cfg, const char *line,
                             size_t len, parsed_line *out, const logfmt_scan *scan)
 {
@@ -2773,6 +2842,35 @@ bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, co
     return MODES[mode].parse(scratch, cfg, line, len, out);
 }
 
+static inline bool retry_hint(arena *scratch, const json_parse_config *cfg, const char *line,
+                              size_t len, parsed_line *out, text_mode hint)
+{
+    return hint == TEXT_LOGFMT ? probe_logfmt(scratch, cfg, line, len, out)
+           : hint == TEXT_NODE ? parse_node_probe(scratch, cfg, line, len, out)
+                               : text_parse(hint, scratch, cfg, line, len, out);
+}
+
+bool text_probe(text_mode mode, bool retry, arena *scratch, const json_parse_config *cfg,
+                const char *line, size_t len, parsed_line *out)
+{
+    if (!g_keyclass_ready)
+        keyclass_init();
+    if (!len)
+        return false;
+    if (retry)
+        return retry_hint(scratch, cfg, line, len, out, mode);
+    // Detection can be narrower than the mode selected for following lines.
+    switch (mode) {
+    case TEXT_LOGFMT: return probe_logfmt(scratch, cfg, line, len, out);
+    case TEXT_NODE: return parse_node_probe(scratch, cfg, line, len, out);
+    case TEXT_GO: return parse_go_std_line(scratch, cfg, line, len, out);
+    case TEXT_ISTIO: return parse_istio_line(scratch, cfg, line, len, out);
+    case TEXT_ZEROLOG: return parse_zerolog_line(scratch, cfg, line, len, out);
+    case TEXT_ENVOY: return line[0] == '[' && parse_envoy_line(scratch, cfg, line, len, out);
+    default: return text_parse(mode, scratch, cfg, line, len, out);
+    }
+}
+
 text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *line, size_t len,
                       parsed_line *out, text_mode hint)
 {
@@ -2781,13 +2879,8 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
     if (len == 0)
         return TEXT_NONE;
 
-    if (hint != TEXT_NONE && hint != TEXT_AUTO) {
-        bool won = hint == TEXT_LOGFMT ? probe_logfmt(scratch, cfg, line, len, out)
-                   : hint == TEXT_NODE ? parse_node_probe(scratch, cfg, line, len, out)
-                                       : text_parse(hint, scratch, cfg, line, len, out);
-        if (won)
-            return hint;
-    }
+    if (hint != TEXT_NONE && hint != TEXT_AUTO && retry_hint(scratch, cfg, line, len, out, hint))
+        return hint;
 
     char c0     = line[0];
     bool digit0 = is_digit(c0);

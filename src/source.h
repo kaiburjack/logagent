@@ -151,6 +151,7 @@ struct source {
 
     buf  pending;
     bool skipping;
+    bool pending_open; // The buffered bytes have already been checked for a newline.
 
     buf        partial[2];
     uint64_t   partial_ts_ns[2];
@@ -176,11 +177,22 @@ struct source {
     bool       join_truncated;
     bool       join_reassembled;
     bool       join_python;
+    bool       join_named;
+    bool       join_malformed;
     uint8_t    join_mode;
+    multiline_panic join_panic;
 
     uint8_t text_memo[2];
+    uint16_t format_hint[2];
+    uint32_t format_generation;
+    uint32_t format_selector;
+    uint32_t format_tables;
+    uint32_t format_meta_gen;
+    uint64_t format_pod;
+    uint8_t format_mode;
     uint8_t ml_auto[2];
     uint64_t ml_auto_at[2];
+    struct join_memory *join;
 
     const multiline_rule *ml_rule;
     uint32_t              ml_gen;

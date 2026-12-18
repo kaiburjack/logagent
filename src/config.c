@@ -12,6 +12,7 @@
 #include "eswire.h"
 #include "grpc.h"
 #include "http.h"
+#include "join.h"
 #include "yaml.h"
 
 static constexpr unsigned CONFIG_MAX_FILE = 1u << 20;
@@ -1210,17 +1211,59 @@ static bool bind_telemetry(binder *b, yaml_node *root)
     return true;
 }
 
+static pat_builder compiler(binder *b, const char *path)
+{
+    return (pat_builder){ .mem = &b->c->arena, .err = b->err, .errcap = b->errcap,
+                          .path = path, .lib = b->c->library };
+}
+
 static bool bind_multiline_rule(binder *b, yaml_node *n, const char *path, const char *mode_key,
                                 multiline_rule *out)
 {
     bool explicit_pattern = yaml_map_get(n, "start") || yaml_map_get(n, "continuation");
+    yaml_node *mode = yaml_map_get(n, mode_key);
+    yaml_node *use = yaml_map_get(n, "use");
+    yaml_node *single = yaml_map_get(n, "single");
+    if (b->sinks_unknown && (use || single)) {
+        berr(b, n->line, "%s requires local parser configuration", path);
+        return false;
+    }
+    if (use && (mode || explicit_pattern)) {
+        berr(b, n->line, "%s.use conflicts with %s, start or continuation", path, mode_key);
+        return false;
+    }
+    if (mode || use || explicit_pattern) {
+        out->program = nullptr;
+        out->owner = nullptr;
+    }
+    if (use) {
+        pat_builder pb = compiler(b, path);
+        out->program = pat_join(&pb, use);
+        if (!out->program)
+            return false;
+        b->c->library = pb.lib;
+        out->mode = ML_PATTERN;
+        out->json = &b->c->json;
+        out->owner = b->c;
+    }
+    if (single) {
+        pat_builder pb = compiler(b, path);
+        if (!yaml_as_string(single, &out->single) || !*out->single ||
+            strlen(out->single) != single->u.scalar.len)
+            return pat_error(&pb, single, "expected a nonempty single glob");
+        out->single_plan = pat_boundary(&pb, single, out->single);
+        if (!out->single_plan)
+            return false;
+        b->c->library = pb.lib;
+    }
     // Replace both globs together. An inherited start would shadow a rule's continuation.
     if (explicit_pattern) {
         out->start = nullptr;
         out->cont  = nullptr;
+        if (!mode)
+            out->mode = ML_PATTERN;
     }
 
-    yaml_node *mode = yaml_map_get(n, mode_key);
     if (mode) {
         const char *s;
         if (!yaml_as_string(mode, &s) || !multiline_mode_from_name(s, &out->mode)) {
@@ -1251,7 +1294,7 @@ static bool bind_multiline_rule(binder *b, yaml_node *n, const char *path, const
     if (!bind_size(b, n, "max_bytes", sub, 1024, 64u << 20, &out->max_bytes))
         return false;
 
-    if (out->mode == ML_PATTERN && !out->start && !out->cont) {
+    if (out->mode == ML_PATTERN && !out->program && !out->start && !out->cont) {
         berr(b, n->line, "%s uses mode \"pattern\" but sets neither start nor continuation",
              path);
         return false;
@@ -1261,10 +1304,61 @@ static bool bind_multiline_rule(binder *b, yaml_node *n, const char *path, const
              path);
         return false;
     }
-    if (out->mode == ML_PATTERN) {
+    out->pattern_hash = 0;
+    out->boundary = nullptr;
+    if (out->program)
+        out->pattern_hash = join_hash(out->program, b->c->json.enabled);
+    else if (out->mode == ML_PATTERN) {
         // Compare the effective glob on reload without retaining old config strings.
-        const char *glob = out->start ? out->start : out->cont;
-        out->pattern_hash = fnv1a64(glob, strlen(glob)) ^ (out->start ? 0 : UINT64_MAX);
+        bool start = out->start && *out->start;
+        const char *glob = start ? out->start : out->cont;
+        if (glob && *glob) {
+            pat_builder pb = compiler(b, path);
+            out->boundary = pat_boundary(&pb, n, glob);
+            if (!out->boundary)
+                return false;
+            b->c->library = pb.lib;
+            out->pattern_hash = fnv1a64(glob, strlen(glob)) ^ (start ? 0 : UINT64_MAX);
+        }
+    }
+    if (out->single)
+        out->pattern_hash = out->pattern_hash * UINT64_C(1099511628211) ^
+                            fnv1a64(out->single, strlen(out->single));
+    return true;
+}
+
+static bool text_program(binder *b, yaml_node *n, const char *path, bool dflt,
+                         text_mode *mode, const format_program **out)
+{
+    const char *key = dflt ? "default" : "mode";
+    yaml_node *m = yaml_map_get(n, key);
+    yaml_node *use = yaml_map_get(n, "use");
+    yaml_node *format = yaml_map_get(n, "format");
+    if ((m && (use || format)) || (use && format)) {
+        berr(b, n->line, "%s takes only one of %s, use or format", path, key);
+        return false;
+    }
+    if (use || format) {
+        pat_builder pb = compiler(b, path);
+        if (!pb.lib) {
+            if (!pat_library(&pb, nullptr))
+                return false;
+            b->c->library = pb.lib;
+        }
+        *out = use ? pat_format(&pb, use) : pat_inline(&pb, format);
+        b->c->text.custom = true;
+        return *out != nullptr;
+    }
+    if (!m) {
+        if (dflt)
+            return true;
+        berr(b, n->line, "%s needs a mode, use or format", path);
+        return false;
+    }
+    const char *s;
+    if (!yaml_as_string(m, &s) || !text_mode_from_name(s, mode)) {
+        berr(b, m->line, "%s.%s must be none, logfmt, istio, envoy, spring, nginx, nextjs, varnish, klog, nats, redis, zerolog, haproxy, node, go, postgres or auto", path, key);
+        return false;
     }
     return true;
 }
@@ -1277,15 +1371,8 @@ static bool bind_text(binder *b, yaml_node *parse)
     if (!want_kind(b, n, YAML_MAP, "parse.text"))
         return false;
 
-    yaml_node *d = yaml_map_get(n, "default");
-    if (d) {
-        const char *s;
-        if (!yaml_as_string(d, &s) || !text_mode_from_name(s, &b->c->text.dflt)) {
-            berr(b, d->line,
-                 "parse.text.default must be none, logfmt, istio, envoy, spring, nginx, nextjs, varnish, klog, nats, redis, zerolog, haproxy, node, go, postgres or auto");
-            return false;
-        }
-    }
+    if (!text_program(b, n, "parse.text", true, &b->c->text.dflt, &b->c->text.program))
+        return false;
 
     yaml_node *rules = yaml_map_get(n, "rules");
     if (!rules)
@@ -1313,16 +1400,8 @@ static bool bind_text(binder *b, yaml_node *parse)
             !require_file_scoped(b, &o->match, yaml_map_get(item, "match"), sub))
             return false;
 
-        yaml_node *m = yaml_map_get(item, "mode");
-        if (!m) {
-            berr(b, item->line, "%s needs a mode", path);
+        if (!text_program(b, item, path, false, &o->mode, &o->program))
             return false;
-        }
-        const char *s;
-        if (!yaml_as_string(m, &s) || !text_mode_from_name(s, &o->mode)) {
-            berr(b, m->line, "%s.mode must be none, logfmt, istio, envoy, spring, nginx, nextjs, varnish, klog, nats, redis, zerolog, haproxy, node, go, postgres or auto", path);
-            return false;
-        }
         b->c->text.rule_count++;
     }
     return true;
@@ -1336,6 +1415,13 @@ static bool bind_parse(binder *b, yaml_node *root)
     if (!want_kind(b, n, YAML_MAP, "parse"))
         return false;
 
+    yaml_node *library = yaml_map_get(n, "library");
+    if (library) {
+        pat_builder pb = compiler(b, "parse.library");
+        if (!pat_library(&pb, library))
+            return false;
+        b->c->library = pb.lib;
+    }
     if (!bind_text(b, n))
         return false;
 
@@ -2662,8 +2748,12 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
     c->text_hash               = fnv1a64(text, len);
     c->text_len                = len;
 
+    // Settings borrow strings, while parser plans also retain definition
+    // trees to compare boundaries on reload. Discard all other YAML nodes.
+    arena scratch;
+    arena_init(&scratch, 4096);
     yaml_error yerr;
-    yaml_node *root = yaml_parse(&c->arena, text, len, &yerr);
+    yaml_node *root = yaml_parse_split(&scratch, &c->arena, "library", text, len, &yerr);
     if (!root) {
         if (errcap) {
             if (yerr.line > 0)
@@ -2671,12 +2761,14 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
             else
                 snprintf(err, errcap, "%s", yerr.msg);
         }
+        arena_free(&scratch);
         config_free(c);
         return nullptr;
     }
     if (root->kind != YAML_MAP) {
         if (errcap)
             snprintf(err, errcap, "the document must be a map of settings");
+        arena_free(&scratch);
         config_free(c);
         return nullptr;
     }
@@ -2729,6 +2821,7 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
         ok = false;
     }
 
+    arena_free(&scratch);
     if (!ok || b.failed) {
         config_free(c);
         return nullptr;
@@ -3336,8 +3429,8 @@ static bool leave_out(const config *base, yaml_node *root, config_logconfig *d)
     if (!nr && !et->count)
         return true;
     const char **gone  = arena_calloc(&d->shim->arena, (size_t)(nr + et->count) * sizeof(*gone));
-    uint8_t     *alone = et->count ? arena_calloc(&d->shim->arena, et->count) : nullptr;
-    if (!gone || (et->count && !alone))
+    uint8_t     *alone = arena_calloc(&d->shim->arena, et->count);
+    if (!gone || !alone)
         return false;
     uint32_t ngone = 0;
     for (uint32_t i = 0; i < nr; i++) {
@@ -3604,27 +3697,29 @@ text_mode config_text_for(const config *c, const pod_identity *id)
     return config_text_for_meta(c, id, nullptr);
 }
 
-text_mode config_text_for_meta(const config *c, const pod_identity *id, const pod_meta *meta)
+const text_override *config_text_match(const config *c, const pod_identity *id, const pod_meta *meta)
 {
     for (uint32_t i = 0; i < c->text.rule_count; i++) {
         if (match_rule_check(&c->text.rules[i].match, id, meta) == MATCH_YES)
-            return c->text.rules[i].mode;
+            return &c->text.rules[i];
     }
-    return c->text.dflt;
+    return nullptr;
+}
+
+text_mode config_text_for_meta(const config *c, const pod_identity *id, const pod_meta *meta)
+{
+    const text_override *o = config_text_match(c, id, meta);
+    return o ? o->mode : c->text.dflt;
 }
 
 bool config_text_rule_for_meta(const config *c, const pod_identity *id, const pod_meta *meta,
                                text_mode *out)
 {
-    for (uint32_t i = 0; i < c->text.rule_count; i++) {
-        if (match_rule_check(&c->text.rules[i].match, id, meta) == MATCH_YES) {
-            if (c->text.rules[i].mode == TEXT_AUTO)
-                return false;
-            *out = c->text.rules[i].mode;
-            return true;
-        }
-    }
-    return false;
+    const text_override *o = config_text_match(c, id, meta);
+    if (!o || o->mode == TEXT_AUTO)
+        return false;
+    *out = o->mode;
+    return true;
 }
 
 bool config_text_needs_meta(const config *c)

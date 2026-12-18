@@ -2722,8 +2722,39 @@ static void test_a_configuration_knows_its_text(void)
     config_free(d);
 }
 
+static void test_parser_selector_storage(void)
+{
+    buf yaml = BUF_INIT;
+    CHECK(buf_printf(&yaml,
+        "parse:\n"
+        "  library:\n"
+        "    version: 1\n"
+        "    patterns: {header: {scan: [{literal: APP}]}}\n"
+        "    joins: {custom: {rules: [{pattern: header, action: start}], fallback: single}}\n"
+        "    formats: {custom: {rules: [{pattern: header, emit: {severity: info}}], fallback: raw}}\n") == 0);
+    for (unsigned i = 0; i < 2; i++) {
+        CHECK(buf_printf(&yaml, "  %s:\n    rules:\n", i ? "multiline" : "text") == 0);
+        for (unsigned j = 0; j < 300; j++)
+            CHECK(buf_printf(&yaml, "      - {match: {container: 'other-%u'}, use: custom}\n", j) == 0);
+    }
+    config *c = config_parse(yaml.p, yaml.len, g_err, sizeof(g_err));
+    buf_free(&yaml);
+    CHECK(c);
+    if (!c)
+        return;
+    char name[] = "other-299";
+    pod_identity pod = { .container = name };
+    CHECK(config_multiline_rule_for(c, &pod) == &c->multiline.rules[299].rule);
+    CHECK(c->text.rules[299].program == c->text.rules[0].program);
+    size_t kept = arena_bytes(&c->arena);
+    if (kept > 224 * 1024)
+        test_failf(__FILE__, __LINE__, "600 simple selectors retained %zu bytes", kept);
+    config_free(c);
+}
+
 void suite_config(void)
 {
+    test_run("config/parser-selector-storage", test_parser_selector_storage);
     test_run("config/a-control-plane-source-needs-an-endpoint",
              test_a_control_plane_source_needs_an_endpoint);
     test_run("config/defaults", test_defaults);

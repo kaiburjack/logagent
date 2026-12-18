@@ -13092,6 +13092,69 @@ static bool wait_for_mark(const char *path, int timeout_ms)
     return wait_for_entry(path, "skip ", timeout_ms);
 }
 
+static void scenario_multiline_program_restart(void)
+{
+    env e;
+    env_init(&e);
+    char state[320], joins[352];
+    snprintf(state, sizeof(state), "%s/state", e.root);
+    it_mkdirs(state);
+    snprintf(e.positions, sizeof(e.positions), "%s/positions", state);
+    snprintf(joins, sizeof(joins), "%s/positions.joins", state);
+    char *log = it_make_container_dir(e.root, "prod", "svc", UID_A, "app", "0.log");
+    env_config(&e,
+               "input: { start_position: beginning }\n"
+               "checkpoint: { interval: 100ms }\n"
+               "parse:\n"
+               "  library:\n"
+               "    version: 1\n"
+               "    joins:\n"
+               "      trace:\n"
+               "        select: [{ when: 'raw = ENABLE', remember: enabled }]\n"
+               "        rules:\n"
+               "          - { when: 'raw = ENABLE', action: single }\n"
+               "          - { when: 'mode = enabled && indented', action: append }\n"
+               "          - { when: 'mode = enabled', action: start }\n"
+               "        fallback: single\n"
+               "  multiline: { use: trace, flush_timeout: 10m }\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_sandbox_info{layer=\"seccomp\",state=\"in_force\"}",
+                         1, 5000));
+    it_append_cri(log, TS, "stdout", "F", "ENABLE");
+    unsigned long long boundary = (unsigned long long)it_file_size(log);
+    it_append_cri(log, TS, "stdout", "F", "open trace");
+    CHECK(it_wait_metric(e.port, "logagent_lines_read_total", 2, 5000));
+    // Wait for the acknowledged position instead of assuming a checkpoint ran.
+    for (int i = 0; i < 100 && position_offset(e.positions) != boundary; i++)
+        it_sleep_ms(50);
+    CHECK(boundary > 0);
+    CHECK_U64(position_offset(e.positions), boundary);
+    CHECK(it_file_size(joins) > 0);
+    it_kill(&e.proc);
+
+    // Replay the open group without its selector and keep stderr independent.
+    it_append_cri(log, TS, "stdout", "F", "  after restart");
+    it_append_cri(log, TS, "stderr", "F", "warning");
+    it_append_cri(log, TS, "stderr", "F", "  separate");
+    env_start_config(&e);
+    CHECK(expect_lines(&e, 4, 5000));
+    env_stop(&e);
+    it_lines l = it_read_lines(e.out);
+    CHECK_U64(l.count, 4);
+    CHECK(has_message(&l, "ENABLE"));
+    CHECK(has_message(&l, "open trace\n  after restart"));
+    CHECK(has_message(&l, "warning"));
+    CHECK(has_message(&l, "  separate"));
+    it_free_lines(&l);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_checkpoint_written_periodically(void)
 {
     env e;
@@ -32771,6 +32834,8 @@ int main(int argc, char **argv)
              scenario_multiline_stop_keeps_a_trace_its_file_went_on_with);
     test_run("multiline auto restart keeps its voice",
              scenario_multiline_auto_restart_keeps_its_voice);
+    test_run("multiline program restart keeps the selected stream mode",
+             scenario_multiline_program_restart);
     test_run("an idle agent sleeps", scenario_an_idle_agent_sleeps);
     test_run("a push keeps its room", scenario_a_push_keeps_its_room);
     test_run("a wave of records reuses the last", scenario_a_wave_of_records_reuses_the_last);

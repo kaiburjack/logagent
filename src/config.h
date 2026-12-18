@@ -130,10 +130,13 @@ typedef struct {
 typedef struct {
     match_rule match;
     text_mode  mode;
+    const struct format_program *program;
 } text_override;
 
 typedef struct {
     text_mode      dflt;
+    const struct format_program *program;
+    bool           custom;
     text_override *rules;
     uint32_t       rule_count;
 } text_config;
@@ -282,6 +285,7 @@ typedef struct config {
     security_config   security;
     enrich_config     enrich;
     json_parse_config json;
+    struct pattern_library *library;
     multiline_config  multiline;
     text_config       text;
     redact_config     redact;
@@ -375,6 +379,8 @@ bool config_text_rule_for_meta(const config *c, const pod_identity *id,
                                const struct pod_meta *meta, text_mode *out);
 
 bool config_text_needs_meta(const config *c);
+const text_override *config_text_match(const config *c, const pod_identity *id,
+                                       const pod_meta *meta);
 
 bool config_text_undecided(const config *c, const pod_identity *id,
                            const struct pod_meta *meta);

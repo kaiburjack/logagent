@@ -53,6 +53,11 @@ typedef struct {
 
 yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err);
 
+// Keep strings and subtrees under keep_key in storage. All other nodes,
+// sequence vectors and the line index live only until binding completes.
+yaml_node *yaml_parse_split(arena *scratch, arena *storage, const char *keep_key,
+                            const char *text, size_t len, yaml_error *err);
+
 yaml_node *yaml_map_get(yaml_node *n, const char *key);
 bool       yaml_unused_key(const yaml_node *n, const char **out_key, int *out_line);
 

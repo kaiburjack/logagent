@@ -33,6 +33,17 @@ void  arena_reset(arena *a);
 void  arena_free(arena *a);
 size_t arena_bytes(const arena *a);
 
+// Save and restore scratch allocations in LIFO order. A mark remains
+// valid until the arena is reset, freed or rewound past it.
+typedef struct {
+    arena_block *head;
+    arena_block *next;
+    size_t       used;
+} arena_mark;
+
+arena_mark arena_save(const arena *a);
+void arena_rewind(arena *a, arena_mark mark);
+
 typedef struct {
     char  *p;
     size_t len;

@@ -5,6 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "join.h"
 #include "log.h"
 #include "metrics.h"
 #include "queue.h"
@@ -240,6 +241,7 @@ void source_release(source *src)
     buf_free(&src->partial[0]);
     buf_free(&src->partial[1]);
     buf_free(&src->joined);
+    join_forget(src);
     pod_identity_free(&src->pod);
     free(src->ring);
     free(src->series);
@@ -590,6 +592,8 @@ void source_rest(source *src)
         buf_free(&src->pending);
     if (src->joined.len == 0)
         buf_free(&src->joined);
+    if (src->join)
+        join_rest(src);
     for (size_t i = 0; i < _Countof(src->partial); i++)
         if (src->partial[i].len == 0)
             buf_free(&src->partial[i]);
@@ -605,6 +609,7 @@ void source_seek(source *src, uint64_t offset)
     src->maybe_more  = true;
 
     buf_reset(&src->pending);
+    src->pending_open = false;
     src->skipping    = false;
     src->last_cri_ns = 0;
     for (int pi = 0; pi < 2; pi++) {
@@ -612,6 +617,7 @@ void source_seek(source *src, uint64_t offset)
         src->partial_active[pi]    = false;
         src->partial_truncated[pi] = false;
         src->text_memo[pi]         = 0;
+        src->format_hint[pi]       = 0;
         src->ml_auto[pi]           = 0;
         src->ml_auto_at[pi]        = 0;
     }
@@ -619,6 +625,7 @@ void source_seek(source *src, uint64_t offset)
     src->settle_owed = 0;
 
     buf_reset(&src->joined);
+    join_forget(src);
     src->join_active = false;
     src->join_lines  = 0;
 

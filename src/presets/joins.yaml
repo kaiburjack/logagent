@@ -1,0 +1,142 @@
+# The order and IDs here are part of the v1 include/except interface.
+builtin.none:
+  rules: []
+  fallback: single
+
+builtin.indented:
+  rules:
+    - { id: object, probe: object, action: single }
+    - { id: map, probe: map, action: start }
+    - { id: indent, when: 'open && indented', action: append }
+  fallback: start
+
+builtin.java:
+  rules:
+    - { include: builtin.indented }
+    - { id: cause, when: 'open && raw = "Caused by:*"', action: append }
+    - { id: suppressed, when: 'open && raw = "Suppressed:*"', action: append }
+    - { id: omitted, when: 'open && raw = "...*"', action: append }
+    - { id: timestamp, probe: undated, when: open, action: append }
+  fallback: start
+
+builtin.timestamp:
+  rules:
+    - { include: builtin.indented, except: [indent] }
+    - { id: timestamp, probe: timestamp, action: start }
+    - { id: detail, when: open, action: append }
+  fallback: start
+
+builtin.postgres:
+  rules:
+    - { include: builtin.indented }
+    - { id: detail, probe: postgres-detail, when: open, action: append }
+  fallback: start
+
+builtin.go:
+  rules:
+    - { include: builtin.indented }
+    - { id: exit, when: 'open && raw = "exit status *"', action: end }
+    - { id: goroutine, when: 'open && raw = "goroutine *"', action: append }
+    - { id: created, when: 'open && raw = "created by *"', action: append }
+    - { id: signal, probe: signal, when: open, action: append }
+    - { id: dump, probe: go-dump, when: open, action: append }
+    - { id: frame, probe: go-frame, when: 'open && head = "*panic*"', action: append }
+  fallback: start
+
+builtin.node:
+  rules:
+    - { include: builtin.indented, except: [indent] }
+    - { id: frame, probe: v8-frame, when: open, action: append }
+    - { id: property, probe: error-head, when: 'open && indented', action: append }
+    - { id: close, probe: error-head, when: 'open && raw = "}"', action: end }
+    - { id: pino, probe: pino-head, when: 'open && indented', action: append }
+  fallback: start
+
+builtin.python:
+  rules:
+    - { id: trace, probe: python-continuation, when: open, action: append }
+    - { include: builtin.indented, except: [indent] }
+  fallback: start
+
+builtin.auto:
+  select:
+    - { id: node, probe: node, when: '!mode && !malformed', remember: node }
+    - { id: postgres, probe: postgres, when: '!mode && !malformed', remember: postgres }
+    - { id: timestamp, probe: timestamp, when: '!mode && !malformed', remember: timestamp }
+    - { id: klog, probe: klog, when: '!mode && !malformed', remember: indented }
+    - { id: go, probe: go, when: '!mode && !malformed', remember: go }
+  rules:
+    - { id: record, probe: auto-single, action: single }
+    - { id: close, probe: auto-end, action: end }
+    - { id: detail, probe: auto-append, action: append }
+  fallback: start
+
+# An editable alternative. The state records the relevant history so each
+# rule inspects only the current line and, at most, the header and previous line.
+builtin.python-state:
+  rules:
+    - { id: chained, when: 'state = chain && raw = "Traceback (most recent call last):"', action: append, next: trace }
+    - { id: traceback, when: 'raw = "Traceback (most recent call last):"', action: start, next: trace }
+    - { id: source, when: 'state = frame && raw = "    *"', action: append, next: trace }
+    - { include: builtin.indented, except: [indent] }
+    - { id: frame, probe: python-file, when: 'state = trace || state = frame || state = chain', action: append, next: frame }
+    - { id: syntax, probe: python-file, action: start, next: frame }
+    - id: chain
+      when: 'state = exception && (raw = "During handling of the above exception*" || raw = "The above exception was the direct cause*")'
+      action: append
+      next: chain
+    - { id: after-frame, probe: blank, when: 'state = frame', action: append, next: trace }
+    - { id: blank, probe: blank, when: 'state = trace || state = exception || state = chain', action: append }
+    - { id: caret, when: 'indented && (state = trace || state = frame)', action: append, next: trace }
+    - { id: exception, probe: python-class, when: 'state = trace || state = frame', action: append, next: exception }
+    - { id: ordinary, when: 'open && indented', action: append }
+  fallback: start
+
+# This alternative separates the mixed-stream exceptions into editable rules.
+# Both lists can be included and amended independently.
+builtin.auto-mixed:
+  select:
+    - { id: node, probe: node, when: '!mode && !malformed && (!state || state = exception)', remember: node }
+    - { include: builtin.auto, except: [node] }
+  rules:
+    # Inside a quoted block a tab can introduce any value, even a JSON object.
+    - { id: klog-value, when: "state = block && raw = '\t*'", action: append }
+    - { id: klog-more, when: 'state = block && raw = " > *=<"', action: append }
+    - { id: klog-close, when: 'state = block && (raw = " >" || raw = " > *")', action: end }
+    - { id: klog-open, probe: klog, when: 'raw = "*=<"', action: start, next: block }
+    - { id: klog, probe: klog, action: start, next: logger }
+    - { id: error-trace, probe: python-context, when: '(state = initial || state = failure) && raw = "Traceback (most recent call last):"', action: append, next: trace }
+    - { id: error-source, probe: python-file, when: 'state = failure', action: append, next: frame }
+    - { include: builtin.python-state, except: [ordinary] }
+
+    # Runtime register pairs belong to a signal. Test them before logfmt.
+    - { id: registers, probe: go-registers, action: append }
+    - id: pairs
+      pattern: builtin.access
+      when: '!malformed && (mode = timestamp || mode = go || state = dump) && raw = "[A-Za-z_]*"'
+      action: single
+    - { id: envoy, probe: envoy-access, action: single }
+    - { id: nginx, probe: nginx-access, action: single }
+    - { id: haproxy, probe: haproxy-access, action: single }
+    - { id: database, probe: postgres-detail, when: 'mode = timestamp || mode = postgres', action: append }
+    - { id: bracket, probe: bracketed, action: start }
+    - { id: failure, probe: failure, when: 'mode = timestamp', action: start, next: failure }
+    - { id: timestamp, probe: timestamp, action: start }
+
+    - { id: bare-exception, probe: node-error, when: 'state = failure', action: append, next: initial }
+    - { id: node-error, probe: node-error, action: start, next: stack }
+    - { id: node-close, when: 'state = stack && raw = "}"', action: end }
+    - { id: node-property, when: 'state = stack && indented', action: append }
+    - { id: node-frame, probe: v8-frame, when: 'open && mode = node', action: append }
+    - { id: node-clock, probe: pino-head, when: 'indented && mode = node', action: append }
+
+    - { id: signal, probe: signal, when: 'state = dump', action: append }
+    - { id: dump, probe: go, action: start, next: dump }
+    - { id: exit, when: 'open && (mode = go || state = dump) && raw = "exit status *"', action: end }
+    - { id: dump-body, when: 'state = dump', action: append }
+    - { id: go-context, when: 'open && mode = go && (raw = "goroutine *" || raw = "created by *")', action: append }
+    - { id: go-frame, probe: go-frame, when: 'mode = go && head = "*panic*"', action: append }
+    - { id: indent, when: 'open && indented && (mode = indented || mode = go || mode = postgres || state = block || state = logger)', action: append }
+    - { id: dated-detail, when: 'mode = timestamp && (state = initial || state = failure)', action: append, next: initial }
+    - { id: known, when: mode, action: start }
+  fallback: single

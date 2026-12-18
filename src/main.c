@@ -39,6 +39,8 @@
 #include "metrics.h"
 #include "phase.h"
 #include "pipeline.h"
+#include "parse_debug.h"
+#include "pattern.h"
 #include "record.h"
 #include "sandbox.h"
 #include "server.h"
@@ -260,6 +262,10 @@ static void usage(FILE *out, const char *argv0)
             "  --control-plane  watch the whole cluster and serve pod metadata to agents\n"
             "  -c PATH   configuration file (default: %s)\n"
             "  -t        check the configuration and exit\n"
+            "  --parser-presets     print editable parser library YAML and exit\n"
+            "  --explain-parse      print compiled custom parser plans and exit\n"
+            "  --trace-parse FILE   trace a local CRI fixture before redaction and exit\n"
+            "  --trace-source PATH  use a Kubernetes pod log path for trace selectors\n"
             "\n"
             "Overrides, which win over the configuration file and survive reloads:\n"
             "  -d PATH   pod log directory        (input.pods_dir)\n"
@@ -2882,10 +2888,16 @@ int main(int argc, char **argv)
 
     bool explicit_config = false;
     bool check_only      = false;
+    bool explain = false;
+    const char *fixture = nullptr, *identity = nullptr;
 
     int opt;
     static const struct option LONG_OPTS[] = {
         { "control-plane", no_argument, nullptr, 1000 },
+        { "parser-presets", no_argument, nullptr, 1001 },
+        { "explain-parse", no_argument, nullptr, 1002 },
+        { "trace-parse", required_argument, nullptr, 1003 },
+        { "trace-source", required_argument, nullptr, 1004 },
         { 0, 0, 0, 0 },
     };
     while ((opt = getopt_long(argc, argv, "c:td:p:o:b:a:l:Vh", LONG_OPTS, nullptr)) != -1) {
@@ -2931,6 +2943,17 @@ int main(int argc, char **argv)
         case 1000:
             a.control_plane = true;
             break;
+        case 1001:
+            return parse_print_presets(stdout) ? 0 : 1;
+        case 1002:
+            explain = true;
+            break;
+        case 1003:
+            fixture = optarg;
+            break;
+        case 1004:
+            identity = optarg;
+            break;
         case 'V':
             printf("%s\n", LOGAGENT_VERSION);
             return 0;
@@ -2945,7 +2968,11 @@ int main(int argc, char **argv)
 
     char err[CONFIG_ERROR_MAX] = { 0 };
 
-    if (check_only) {
+    if (identity && !fixture) {
+        fprintf(stderr, "--trace-source requires --trace-parse\n");
+        return 2;
+    }
+    if (check_only || explain || fixture) {
         config *c = config_load(a.config_path, err, sizeof(err));
         if (!c) {
             fprintf(stderr, "%s: %s\n", a.config_path, err);
@@ -2956,6 +2983,13 @@ int main(int argc, char **argv)
             fprintf(stderr, "%s: %s\n", a.config_path, err);
             config_free(c);
             return 1;
+        }
+        if (explain || fixture) {
+            if (explain)
+                pat_explain(c->library, stdout);
+            bool ok = !fixture || parse_trace(c, fixture, identity, stdout);
+            config_free(c);
+            return ok && !ferror(stdout) ? 0 : 1;
         }
         if (a.control_plane)
             printf("%s: ok -- control plane, serving %s\n", a.config_path,

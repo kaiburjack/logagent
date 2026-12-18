@@ -27,16 +27,19 @@ watcher ──> tailer ──> pipeline ──> queue ──> sink_loki ──> 
   │           │           │                       ├─ group by resource
   │           │           │                       ├─ protobuf, then gzip
   │           │           │                       └─ semconv attribute names
-  │           │           ├─ parse    JSON → timestamp, severity, fields
+  │           │           ├─ parse    event → message, timestamp, severity, fields
+  │           │           ├─ redact and edit
   │           │           └─ route    ordered rules, first match wins
   │           ├─ cri      CRI P/F tags → one entry per application write
   │           └─ multiline           → one entry per logical event
   └─ filter   include/exclude, before a descriptor is ever opened
 ```
 
-The [proposal for configurable parsing and multiline joining](parser-design.md) covers
-how operators could define and compile their own formats. The current agent accepts
-the [documented configuration](config.md#parsing-lines-that-are-not-json).
+The agent supports both native modes and a
+[local parser library](config.md#local-parser-library). The
+[parser design](parser-design.md) describes the implementation and its limits.
+The [offline trace](config.md#testing-a-parser-locally) runs a CRI fixture through
+the tailer and parser without starting sinks.
 
 Understand these rules before you change anything:
 
@@ -83,6 +86,51 @@ The tailer counts accepted lines in each input chunk, including a partial chunk 
 blocks. Only the group still open at the end of the chunk needs a timer. Opening or extending
 a group marks its timer for an update. A refused line restores the previous deadline, and a
 group already at its limit stays due immediately.
+
+**Parsing has two decision points.** Once CRI fragments form an application
+line, the tailer applies the selected [join program](join.md). It can start
+or extend a group, close it on the current line, or send an independent
+event. A local `single` glob takes priority over the join program and its
+mode selection. Built-in modes run their native classifiers directly.
+
+At emission the pipeline selects a [format](format.md) independently of
+the join program. The default order tries whole-event JSON lifting first,
+then the selected text program. A format with `json: explicit` chooses the
+position of a JSON scan itself. Disabling JSON turns off both mechanisms.
+The first successful rule supplies the message and fields. A miss preserves
+the original event. Inference, timestamp checks, redaction, edits and
+routing work on the resulting record. Synthetic events bypass application
+parsing.
+
+Each decision follows the same [selector precedence](config.md#parser-precedence).
+An explicit pushed mode wins. Pushed `auto` defers to the first matching
+local file rule and wins over the local default. When no pushed rule applies,
+the local rules and default decide. The selectors can therefore choose a
+native join mode and a custom format for the same source.
+
+**Programs compile on configuration load.** The version 1 library resolves
+[scan patterns](scan.md), joins and formats in separate namespaces. Shipped
+YAML definitions are embedded at build time. The compiler loads a preset
+namespace on demand, expands includes, binds capture names to slots and
+compiles conditions to forward branches. It rejects cyclic references and
+checks the expanded plans against the step and storage limits before the
+configuration can replace a live one.
+
+The tailer can pass captures directly to the pipeline during synchronous
+emission. Reuse requires the same pattern and input span, and a scan whose
+result is independent of group context. Earlier rules and the JSON check
+retain their priority. The pipeline can also borrow slices from a raw access
+log. The record writer verifies field offsets before storing them relative
+to the retained message. Decoding, clipping or editing a value can require
+an owned copy instead.
+
+**Recovery keeps only acknowledged decisions.** Native automatic joining
+uses the checkpoint's `.voices` file. Custom remembered join modes use
+`.joins`, with file identity, program fingerprint and per-stream evidence.
+Neither saves captured message text. Replaying from the safe offset rebuilds
+an open group. A changed join program closes the old group before the next
+line, while a format change applies when an event is emitted. See
+[reload and recovery](join.md#reload-and-recovery).
 
 **Repeated JSON keys can share one layout.** The pipeline uses 1,232 bytes on a 64-bit build
 to remember the ordered names and roles of a complete, flat object with fewer than 32 members.

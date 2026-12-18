@@ -40,6 +40,38 @@ static void test_arena_basic(void)
     CHECK_U64(arena_bytes(&a), 0);
 }
 
+static void test_arena_rewind(void)
+{
+    arena a;
+    arena_init(&a, 1024);
+    arena_mark empty = arena_save(&a);
+    char *saved = arena_strdup(&a, "preserved");
+    char *prior = arena_alloc(&a, 3000);
+    CHECK(prior);
+    prior[0] = 'a';
+    size_t before = arena_bytes(&a);
+    arena_mark outer = arena_save(&a);
+    char *small = arena_alloc(&a, 32);
+    CHECK(small);
+    CHECK(arena_alloc(&a, 5000));
+    arena_mark inner = arena_save(&a);
+    size_t during = arena_bytes(&a);
+    CHECK(arena_alloc(&a, 2000));
+    for (unsigned i = 0; i < 5; i++)
+        CHECK(arena_alloc(&a, 512));
+    CHECK(arena_alloc(&a, 6000));
+    arena_rewind(&a, inner);
+    CHECK_U64(arena_bytes(&a), during);
+    arena_rewind(&a, outer);
+    CHECK_U64(arena_bytes(&a), before);
+    CHECK(arena_alloc(&a, 32) == small);
+    CHECK_STR(saved, "preserved");
+    CHECK(prior[0] == 'a');
+    arena_rewind(&a, empty);
+    CHECK(arena_bytes(&a) < before);
+    arena_free(&a);
+}
+
 static void test_arena_large_alloc(void)
 {
     arena a;
@@ -1596,6 +1628,7 @@ void suite_util(void)
     test_run("base64/decode", test_base64_decode);
     test_run("base64/encode", test_base64_encode);
     test_run("arena/basic", test_arena_basic);
+    test_run("arena/rewind", test_arena_rewind);
     test_run("arena/large-alloc", test_arena_large_alloc);
     test_run("arena/reset", test_arena_reset);
     test_run("arena/reset-releases-a-big-first-block",

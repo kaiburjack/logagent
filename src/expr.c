@@ -35,16 +35,6 @@ typedef enum {
     ACC_MSG,
 } accessor;
 
-typedef enum {
-    OP_PRESENT,
-    OP_EQ,
-    OP_NE,
-    OP_LT,
-    OP_LE,
-    OP_GT,
-    OP_GE,
-} cmp_op;
-
 struct expr {
     expr_kind kind;
     union {
@@ -91,6 +81,7 @@ typedef enum {
     T_AND,
     T_OR,
     T_NOT,
+    T_COMMA,
 } tok_kind;
 
 typedef struct {
@@ -106,6 +97,8 @@ typedef struct {
     char  *err;
     size_t errcap;
     bool   failed;
+    expr_bind_fn bind;
+    void  *ud;
 } lexer;
 
 LA_PRINTF(2, 3) static void lex_fail(lexer *lx, const char *fmt, ...);
@@ -160,6 +153,11 @@ static void lex_next(lexer *lx)
     }
 
     char c = lx->s[lx->i];
+    if (lx->bind && c == ',') {
+        lx->i++;
+        lx->kind = T_COMMA;
+        return;
+    }
     switch (c) {
     case '(':
         lx->i++;
@@ -225,7 +223,8 @@ static void lex_next(lexer *lx)
     }
 
     size_t start = lx->i;
-    while (lx->i < lx->len && !word_stops(lx->s[lx->i])) {
+    while (lx->i < lx->len && !word_stops(lx->s[lx->i]) &&
+           !(lx->bind && lx->s[lx->i] == ',')) {
         if (lx->s[lx->i] == '[') {
             size_t j = lx->i + 1;
             char   q = j < lx->len && (lx->s[j] == '"' || lx->s[j] == '\'') ? lx->s[j] : '\0';
@@ -358,6 +357,55 @@ static bool literal_number(const char *s, double *out)
     return true;
 }
 
+static expr *predicate(parser *p, expr *e, const char *name)
+{
+    lexer *lx = p->lx;
+    const char *a = nullptr, *b = nullptr, *lit = nullptr;
+    bool quoted_a = false, quoted_b = false;
+    cmp_op op = OP_PRESENT;
+    lex_next(lx);
+    if (lx->kind == T_LPAREN) {
+        lex_next(lx);
+        if (lx->kind != T_IDENT && lx->kind != T_STRING)
+            goto invalid;
+        quoted_a = lx->kind == T_STRING;
+        a = lx->text;
+        lex_next(lx);
+        if (lx->kind == T_COMMA) {
+            lex_next(lx);
+            if (lx->kind != T_IDENT && lx->kind != T_STRING)
+                goto invalid;
+            quoted_b = lx->kind == T_STRING;
+            b = lx->text;
+            lex_next(lx);
+        }
+        if (lx->kind != T_RPAREN)
+            goto invalid;
+        lex_next(lx);
+    }
+    if (lx->kind == T_OP) {
+        op = lx->op;
+        lex_next(lx);
+        if (lx->kind != T_IDENT && lx->kind != T_STRING)
+            goto invalid;
+        lit = lx->text;
+        lex_next(lx);
+    }
+    const void *arg = lx->bind(lx->ud, name, a, b, quoted_a, quoted_b, op, lit);
+    if (!arg)
+        return nullptr;
+    e->u.test.leaf = arena_calloc(p->a, sizeof(*e->u.test.leaf));
+    if (!e->u.test.leaf) {
+        lex_fail(lx, "out of memory");
+        return nullptr;
+    }
+    e->u.test.leaf->leaf = (cond_leaf){ .on = COND_ON_PREDICATE, .u.predicate = arg };
+    return e;
+invalid:
+    lex_fail(lx, "invalid arguments or comparison for %s", name);
+    return nullptr;
+}
+
 static struct expr *parse_primary(parser *p, int depth)
 {
     lexer *lx = p->lx;
@@ -384,6 +432,8 @@ static struct expr *parse_primary(parser *p, int depth)
     struct expr *e     = node(p, EX_TEST);
     if (!e)
         return nullptr;
+    if (lx->bind)
+        return predicate(p, e, ident);
     if (!split_accessor(ident, &e->u.test.acc, &e->u.test.key)) {
         lex_fail(lx, "\"%s\" does not name anything", ident);
         return nullptr;
@@ -476,12 +526,14 @@ static struct expr *parse_or(parser *p, int depth)
     return l;
 }
 
-expr *expr_parse(arena *a, const char *text, size_t len, char *err, size_t errcap)
+static expr *parse_expression(arena *a, const char *text, size_t len, expr_bind_fn bind,
+                              void *ud, char *err, size_t errcap)
 {
     if (errcap)
         err[0] = '\0';
 
-    lexer lx = { .a = a, .s = text, .len = len, .err = err, .errcap = errcap };
+    lexer lx = { .a = a, .s = text, .len = len, .err = err, .errcap = errcap,
+                 .bind = bind, .ud = ud };
     parser p = { .lx = &lx, .a = a };
 
     lex_next(&lx);
@@ -500,6 +552,8 @@ expr *expr_parse(arena *a, const char *text, size_t len, char *err, size_t errca
         return nullptr;
     }
 
+    if (bind)
+        return e;
     e->text = arena_strndup(a, text, len);
     if (!e->text || !leaves_make(a, e, &e->accs)) {
         if (errcap)
@@ -507,6 +561,17 @@ expr *expr_parse(arena *a, const char *text, size_t len, char *err, size_t errca
         return nullptr;
     }
     return e;
+}
+
+expr *expr_parse(arena *a, const char *text, size_t len, char *err, size_t errcap)
+{
+    return parse_expression(a, text, len, nullptr, nullptr, err, errcap);
+}
+
+expr *expr_predicates(arena *a, const char *text, expr_bind_fn bind, void *ud,
+                      char *err, size_t errcap)
+{
+    return parse_expression(a, text, strlen(text), bind, ud, err, errcap);
 }
 
 const char *expr_text(const expr *e)
@@ -563,7 +628,7 @@ static match_result not3(match_result a)
 
 bool expr_value_number(const char *s, size_t len, double *out)
 {
-    if (!s || len == 0 || len >= EXPR_NUM_MAX)
+    if (!s || len == 0 || len >= EXPR_NUM_MAX || memchr(s, '\0', len))
         return false;
     char tmp[EXPR_NUM_MAX];
     memcpy(tmp, s, len);

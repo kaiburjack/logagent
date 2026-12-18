@@ -1,0 +1,140 @@
+# Local example. Match container names to the workloads that actually use
+# these layouts. No change to the default detection order is required.
+parse:
+  library:
+    version: 1
+    patterns:
+      threadtime:
+        scan:
+          - timestamp: {as: local, layout: '%m-%d %H:%M:%S.%f'}
+          - space: {}
+          - unsigned: {as: pid}
+          - space: {}
+          - unsigned: {as: tid}
+          - space: {}
+          - class: {as: priority, chars: VDIWEFA, max: 1}
+          - space: {}
+          - until: {as: tag, delimiter: ': ', min: 1}
+          - rest: {as: body}
+      env_logger:
+        view: ansi
+        scan:
+          - literal: '['
+          - timestamp: {layout: rfc3339, as: clock}
+          - space: {}
+          - word: {as: level}
+          - space: {}
+          - until: {as: target, delimiter: '] ', min: 1}
+          - rest: {as: body}
+        require: is_severity(level)
+      tracing:
+        view: ansi
+        scan:
+          - timestamp: {layout: rfc3339, as: clock}
+          - space: {}
+          - word: {as: level}
+          - space: {}
+          - until: {as: target, delimiter: ': ', min: 1}
+          - rest: {as: body}
+        require: is_severity(level)
+      spdlog:
+        view: ansi
+        scan:
+          - literal: '['
+          - timestamp: {layout: '%Y-%m-%d %H:%M:%S.%f', as: local}
+          - literal: '] ['
+          - optional: [{until: {as: logger, delimiter: '] [', max: 128}}]
+          - word: {as: level}
+          - literal: '] '
+          - rest: {as: body}
+        require: is_severity(level)
+      glog:
+        scan:
+          - class: {as: marker, chars: IWEF, max: 1}
+          - choice:
+              - {timestamp: {layout: '%Y%m%d %H:%M:%S.%f', as: local}}
+              - {timestamp: {layout: '%m%d %H:%M:%S.%f', as: local}}
+          - space: {}
+          - unsigned: {as: tid}
+          - space: {}
+          - until: {as: file, delimiter: ':', min: 1}
+          - unsigned: {as: line}
+          - literal: '] '
+          - rest: {as: body}
+      elixir:
+        view: ansi
+        scan:
+          - timestamp: {layout: '%H:%M:%S.%f', as: local}
+          - space: {}
+          - until: {delimiter: '[', as: metadata}
+          - word: {as: level}
+          - literal: '] '
+          - rest: {as: body}
+        require: is_severity(level)
+      erlang:
+        scan:
+          - timestamp: {layout: rfc3339, as: clock}
+          - space: {}
+          - word: {as: level}
+          - literal: ': '
+          - rest: {as: body}
+        require: is_severity(level)
+    joins:
+      rust:
+        rules:
+          - {pattern: env_logger, action: single}
+          - {pattern: tracing, action: single}
+          - {when: 'starts_with(raw, "thread ") && contains(raw, " panicked at ")', action: start, next: reason}
+          - {when: 'is_object(raw) || logfmt_record(raw)', action: single}
+          - {when: 'state = reason', action: append, next: trace}
+          - {when: 'state = trace && (indented || raw = "stack backtrace:*" || raw = "note:*")', action: append}
+        fallback: single
+    formats:
+      android:
+        rules:
+          - pattern: threadtime
+            emit:
+              message: body
+              severity: {from: priority, map: {V: trace, D: debug, I: info, W: warn, E: error, F: fatal, A: fatal}}
+              fields: {pid: pid, thread_id: tid, tag: {call: rtrim, from: tag}, local_time: local}
+        fallback: raw
+      rust:
+        rules:
+          - pattern: env_logger
+            emit: {message: body, severity: level, time: clock, fields: {target: target}}
+          - pattern: tracing
+            emit: {message: body, severity: level, time: clock, fields: {target: target}}
+          - {when: 'starts_with(raw, "thread ") && contains(raw, " panicked at ")', emit: {severity: error}}
+        fallback: raw
+      cpp:
+        rules:
+          - pattern: spdlog
+            emit: {message: body, severity: level, fields: {logger: logger, local_time: local}}
+          - pattern: glog
+            emit:
+              message: body
+              severity: {from: marker, map: {I: info, W: warn, E: error, F: fatal}}
+              fields: {thread_id: tid, file: file, line: line, local_time: local}
+        fallback: raw
+      beam:
+        rules:
+          - pattern: elixir
+            emit: {message: body, severity: level, fields: {metadata: {call: trim, from: metadata}, local_time: local}}
+          - pattern: erlang
+            emit: {message: body, severity: level, time: clock}
+        fallback: raw
+  text:
+    rules:
+      - {match: {container: android}, use: android}
+      - {match: {container: rust}, use: rust}
+      - {match: {container: cpp}, use: cpp}
+      - {match: {container: beam}, use: beam}
+      - {match: {container: go}, mode: go}
+      - {match: {container: slog}, mode: logfmt}
+      - {match: {container: zerolog}, mode: zerolog}
+  multiline:
+    rules:
+      - {match: {container: rust}, use: rust, max_lines: 200, flush_timeout: 2s}
+      - {match: {container: go}, mode: auto}
+      - {match: {container: cpp}, mode: indented}
+      - {match: {container: beam}, mode: indented}

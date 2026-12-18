@@ -234,6 +234,34 @@ char *arena_strdup(arena *a, const char *s)
     return arena_strndup(a, s, strlen(s));
 }
 
+arena_mark arena_save(const arena *a)
+{
+    arena_block *b = a ? a->head : nullptr;
+    return b ? (arena_mark){ b, b->next, b->used } : (arena_mark){ 0 };
+}
+
+void arena_rewind(arena *a, arena_mark mark)
+{
+    if (!mark.head) {
+        if (a)
+            arena_reset(a);
+        return;
+    }
+    // Ordinary blocks are prepended. Oversized allocations go immediately
+    // behind the then-current head, including the saved head itself.
+    while (a->head != mark.head) {
+        arena_block *b = a->head;
+        a->head = b->next;
+        free(b);
+    }
+    while (mark.head->next != mark.next) {
+        arena_block *b = mark.head->next;
+        mark.head->next = b->next;
+        free(b);
+    }
+    mark.head->used = mark.used;
+}
+
 void arena_reset(arena *a)
 {
     arena_block *b = a->head;

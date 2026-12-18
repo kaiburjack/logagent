@@ -344,9 +344,35 @@ static void test_byte_order_mark(void)
         CHECK_STR(scalar_of(n, "\xEF\xBB" "a"), "1");
 }
 
+static void test_storage_lifetimes(void)
+{
+    static const char *const docs[] = {
+        "parse: {library: {items: [{name: 'retained'}]}, after: \"value\"}\n",
+        "parse:\n  library:\n    items:\n      - name: retained\n  after: value\n",
+    };
+    for (size_t i = 0; i < _Countof(docs); i++) {
+        arena scratch, storage;
+        arena_init(&scratch, 256);
+        arena_init(&storage, 256);
+        yaml_node *root = yaml_parse_split(&scratch, &storage, "library", docs[i],
+                                           strlen(docs[i]), &g_err);
+        yaml_node *settings = yaml_map_get(root, "parse");
+        yaml_node *library = yaml_map_get(settings, "library");
+        const char *after = scalar_of(settings, "after");
+        arena_free(&scratch);
+        yaml_node *items = yaml_map_get(library, "items");
+        CHECK(items && items->kind == YAML_SEQ && items->u.seq.count == 1);
+        if (items && items->kind == YAML_SEQ && items->u.seq.count == 1)
+            CHECK_STR(scalar_of(items->u.seq.items[0], "name"), "retained");
+        CHECK_STR(after, "value");
+        arena_free(&storage);
+    }
+}
+
 void suite_yaml(void)
 {
     arena_init(&g_arena, 16 * 1024);
+    test_run("yaml/storage-lifetimes", test_storage_lifetimes);
 
     test_run("yaml/flat-map", test_flat_map);
     test_run("yaml/nested-map", test_nested_map);

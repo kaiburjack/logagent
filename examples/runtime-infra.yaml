@@ -1,0 +1,118 @@
+# Match container names from the pod log path. Adjust these names locally.
+parse:
+  library:
+    version: 1
+    patterns:
+      apache:
+        scan:
+          - until: {as: address, delimiter: ' ', min: 1}
+          - until: {as: ident, delimiter: ' ', min: 1}
+          - until: {as: user, delimiter: ' ', min: 1}
+          - literal: '['
+          - timestamp: {as: clock, layout: '%d/%b/%Y:%H:%M:%S %z'}
+          - literal: '] '
+          - quoted: {as: request}
+          - optional: [{ref: {pattern: builtin.http_request, from: request}}]
+          - literal: ' '
+          - unsigned: {as: status, min: 3, max: 3}
+          - literal: ' '
+          - choice: [{unsigned: {as: bytes}}, {literal: '-'}]
+          - optional:
+              - literal: ' '
+              - quoted: {as: referer}
+              - literal: ' '
+              - quoted: {as: agent}
+        require: 'is_http_status(status) && (method || request = "-")'
+      syslog_5424:
+        scan:
+          - literal: '<'
+          - unsigned: {as: priority, max: 3}
+          - literal: '>1 '
+          - choice: [{timestamp: {as: clock}}, {literal: '-'}]
+          - literal: ' '
+          - until: {as: host, delimiter: ' ', min: 1, max: 255}
+          - until: {as: app, delimiter: ' ', min: 1, max: 48}
+          - until: {as: procid, delimiter: ' ', min: 1, max: 128}
+          - until: {as: msgid, delimiter: ' ', min: 1, max: 32}
+          # A dash or one unescaped structured-data element.
+          - choice:
+              - {literal: '-'}
+              - [{literal: '['}, {class: {as: sd, chars: '^]\'}}, {literal: ']'}]
+          - optional: [{literal: ' '}, {rest: {as: body}}]
+      syslog_3164:
+        scan:
+          - optional: [{literal: '<'}, {unsigned: {as: priority, max: 3}}, {literal: '>'}]
+          - timestamp: {as: month, layout: '%b'}
+          - space: {max: 2}
+          - unsigned: {as: day, max: 2}
+          - literal: ' '
+          - timestamp: {as: clock, layout: '%H:%M:%S'}
+          - literal: ' '
+          - until: {as: host, delimiter: ' ', min: 1}
+          - class: {as: app, chars: 'A-Za-z0-9._/-'}
+          - optional: [{literal: '['}, {unsigned: {as: pid}}, {literal: ']'}]
+          - literal: ': '
+          - rest: {as: body}
+        require: 'day >= 1 && day <= 31 && (!priority || syslog_severity(priority) = "*")'
+    formats:
+      apache:
+        rules:
+          - pattern: apache
+            emit:
+              message: raw
+              time: {from: clock, required: true}
+              severity: {from: status, ranges: {"400..499": warn, "500..599": error}, default: info}
+              fields:
+                remote_addr: address
+                ident: {from: ident, omit: '-'}
+                user: {from: user, omit: '-'}
+                method: method
+                path: path
+                protocol: protocol
+                response_code: status
+                bytes: bytes
+                referer: {from: referer, omit: '-'}
+                user_agent: {from: agent, omit: '-'}
+        fallback: raw
+      syslog:
+        rules:
+          - pattern: syslog_5424
+            emit:
+              message: body
+              severity: {call: syslog_severity, from: priority, required: true}
+              time: {from: clock}
+              fields:
+                priority: priority
+                host: {from: host, omit: '-'}
+                app: {from: app, omit: '-'}
+                procid: {from: procid, omit: '-'}
+                msgid: {from: msgid, omit: '-'}
+                structured_data: sd
+          - pattern: syslog_3164
+            emit:
+              message: body
+              severity: {call: syslog_severity, from: priority}
+              fields: {priority: priority, month: month, day: day, clock: clock, host: host, app: app, pid: pid}
+        fallback: raw
+  text:
+    default: none
+    rules:
+      - {match: {container: httpd}, use: apache}
+      - {match: {container: apache}, use: apache}
+      - {match: {container: syslog}, use: syslog}
+      - {match: {container: nginx}, mode: nginx}
+      - {match: {container: envoy}, mode: envoy}
+      - {match: {container: istio-proxy}, mode: istio}
+      - {match: {container: haproxy}, mode: haproxy}
+      - {match: {container: kube-apiserver}, mode: klog}
+      - {match: {container: redis}, mode: redis}
+      - {match: {container: postgres}, mode: postgres}
+  multiline:
+    default: none
+    rules:
+      - {match: {container: postgres}, mode: postgres}
+      - {match: {container: kube-apiserver}, mode: auto}
+sinks:
+  - {name: preview, type: stdout, path: '-'}
+routes:
+  - {match: {}, sinks: [preview]}

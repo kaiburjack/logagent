@@ -115,7 +115,7 @@ bool multiline_python_header(const char *line, size_t len)
     return false;
 }
 
-static bool python_exception_line(const char *s, size_t n)
+bool multiline_python_class(const char *s, size_t n)
 {
     // Exceptions outside builtins are printed with their module name.
     // Test the class name, so "requests.exceptions.HTTPError" qualifies
@@ -179,7 +179,7 @@ static bool python_continues(const char *group, size_t n, bool new_traceback)
     // A chain marker can introduce another traceback. An exception line
     // otherwise ends the trace, even if the next message looks like a class.
     return new_traceback ? python_chain_line(group + at, n - at)
-                         : !python_exception_line(group + at, n - at);
+                         : !multiline_python_class(group + at, n - at);
 }
 
 bool multiline_python_exception(const char *group, size_t n)
@@ -211,7 +211,7 @@ static bool go_dump_header(const char *s, size_t len)
     }
 }
 
-static bool go_frame_func(const char *s, size_t n)
+bool multiline_go_frame(const char *s, size_t n)
 {
     if (n < 4 || s[n - 1] != ')')
         return false;
@@ -232,7 +232,7 @@ bool multiline_go_registers(const char *group, size_t group_len, const char *lin
 }
 
 static multiline_action classify_go(const char *first, size_t first_len, const char *line,
-                                    size_t len)
+                                    size_t len, multiline_panic *panic)
 {
     if (is_indented(line, len))
         return ML_CONTINUE;
@@ -245,13 +245,20 @@ static multiline_action classify_go(const char *first, size_t first_len, const c
     if (go_dump_header(first, first_len) && !go_dump_header(line, len) &&
         !looks_like_timestamp(line, len))
         return ML_CONTINUE;
-    if (go_frame_func(line, len) && memmem(first, first_len, "panic", 5) != nullptr)
-        return ML_CONTINUE;
-    return ML_START;
+    if (!multiline_go_frame(line, len))
+        return ML_START;
+    // A logger can prefix the panic. Search the header once, even when
+    // thousands of frames follow it and the joined buffer moves.
+    if (*panic == ML_PANIC_UNCHECKED)
+        *panic = memmem(first, first_len, "panic", 5) ? ML_PANIC_PRESENT : ML_PANIC_ABSENT;
+    return *panic == ML_PANIC_PRESENT ? ML_CONTINUE : ML_START;
 }
 
 static multiline_action classify_pattern(const multiline_rule *r, const char *line, size_t len)
 {
+    if (r->boundary)
+        return glob_plan_match(r->boundary, line, len) == (r->start && *r->start)
+                   ? ML_START : ML_CONTINUE;
     if (r->start && *r->start)
         return glob_match_n(r->start, line, len) ? ML_START : ML_CONTINUE;
     if (r->cont && *r->cont)
@@ -259,7 +266,7 @@ static multiline_action classify_pattern(const multiline_rule *r, const char *li
     return ML_START;
 }
 
-static bool node_clock_head(const char *s, size_t n)
+bool multiline_pino_head(const char *s, size_t n)
 {
     if (n < 16 || s[0] != '[' || s[13] != ']' || s[14] != ' ')
         return false;
@@ -277,7 +284,7 @@ static bool brace_close(const char *s, size_t n)
     return n == 1 && s[0] == '}';
 }
 
-static bool braced_line(const char *s, size_t n, multiline_action *action)
+bool multiline_object(const char *s, size_t n, multiline_action *action)
 {
     size_t a = 0;
     while (a < n && (s[a] == ' ' || s[a] == '\t'))
@@ -308,26 +315,29 @@ static size_t without_cr(const char *s, size_t n)
 bool multiline_python_continuation(const char *group, size_t n, const char *line, size_t len)
 {
     len = without_cr(line, len);
-    if (braced_line(line, len, nullptr))
+    if (multiline_object(line, len, nullptr))
         return python_source(group, n, line, len);
     if (!len || python_chain_line(line, len))
         return true;
     if (is_indented(line, len) && !starts_with(line, len, "  File \""))
         return true;
     bool traceback = starts_with(line, len, "Traceback (most recent call last)");
-    return (traceback || is_indented(line, len) || python_exception_line(line, len)) &&
+    return (traceback || is_indented(line, len) || multiline_python_class(line, len)) &&
            python_continues(group, n, traceback);
 }
 
-multiline_action multiline_classify(const multiline_rule *r, const char *first, size_t first_len,
-                                    const char *line, size_t len)
+multiline_action multiline_classify_cached(const multiline_rule *r, const char *first,
+                                           size_t first_len, const char *line, size_t len,
+                                           multiline_panic *panic)
 {
+    if (r && multiline_single(r, line, len))
+        return ML_SINGLE;
     if (!r || r->mode == ML_NONE)
         return ML_START;
 
     len = without_cr(line, len);
     multiline_action object;
-    if (r->mode != ML_PATTERN && braced_line(line, len, &object)) {
+    if (r->mode != ML_PATTERN && multiline_object(line, len, &object)) {
         // A traceback can display a dictionary literal as source code.
         if (r->mode == ML_PYTHON && first && python_source(first, first_len, line, len))
             return ML_CONTINUE;
@@ -348,7 +358,7 @@ multiline_action multiline_classify(const multiline_rule *r, const char *first, 
             return multiline_python_continuation(first, first_len, line, len) ? ML_CONTINUE : ML_START;
         return is_indented(line, len) && !starts_with(line, len, "  File \"") ? ML_CONTINUE : ML_START;
     case ML_GO:
-        return classify_go(first, first_len, line, len);
+        return classify_go(first, first_len, line, len, panic);
     case ML_TIMESTAMP:
         return looks_like_timestamp(line, len) ? ML_START : ML_CONTINUE;
 
@@ -361,7 +371,7 @@ multiline_action multiline_classify(const multiline_rule *r, const char *first, 
             if (brace_close(line, len))
                 return ML_END;
         }
-        if (node_clock_head(first, first_len) && is_indented(line, len))
+        if (multiline_pino_head(first, first_len) && is_indented(line, len))
             return ML_CONTINUE;
         return ML_START;
 
@@ -382,7 +392,7 @@ multiline_action multiline_classify(const multiline_rule *r, const char *first, 
 
 // A timestamped failure can introduce a stack with a bare exception class.
 // Preserve that context while allowing a console stack after a startup notice.
-static bool introduces_error(const char *s, size_t n, bool python)
+bool multiline_introduces_error(const char *s, size_t n, bool python)
 {
     if (!looks_like_timestamp(s, n))
         return false;
@@ -409,7 +419,7 @@ static bool introduces_error(const char *s, size_t n, bool python)
     return python;
 }
 
-static bool bracketed_level(const char *line, size_t len)
+bool multiline_bracketed_level(const char *line, size_t len)
 {
     // CoreDNS uses [ERROR] and [INFO]. A Go dump can also contain
     // [signal ...] or a numeric index, neither of which starts a log.
@@ -424,8 +434,9 @@ static bool bracketed_level(const char *line, size_t len)
            log_severity_parse(line + 1, i - 1, &level);
 }
 
-multiline_action multiline_classify_auto(multiline_mode mode, const char *first, size_t first_len,
-                                         size_t group_len, const char *line, size_t len)
+multiline_action multiline_classify_auto_cached(multiline_mode mode, const char *first,
+                                                size_t first_len, size_t group_len,
+                                                const char *line, size_t len, multiline_panic *panic)
 {
     // The usual dated line needs no other format probes. PostgreSQL also
     // timestamps its continuation lines, with a space after the date.
@@ -453,13 +464,13 @@ multiline_action multiline_classify_auto(multiline_mode mode, const char *first,
     if (len && line[0] == '[' && text_envoy_access(line, len))
         return ML_SINGLE;
     const multiline_rule rule = { .mode = mode };
-    multiline_action act = multiline_classify(&rule, first, first_len, line, len);
+    multiline_action act = multiline_classify_cached(&rule, first, first_len, line, len, panic);
     if (mode == ML_TIMESTAMP && first && act == ML_SINGLE &&
         python_source(first, group_len, line, len))
         return ML_CONTINUE;
     if (first && (mode == ML_TIMESTAMP || mode == ML_GO) && len &&
         (line[0] == 'T' || line[0] == ' ') && multiline_python_header(line, len) &&
-        !introduces_error(first, first_len, true))
+        !multiline_introduces_error(first, first_len, true))
         return ML_START;
     if ((mode != ML_TIMESTAMP && mode != ML_GO) || (first && act != ML_CONTINUE) ||
         is_indented(line, len))
@@ -469,13 +480,13 @@ multiline_action multiline_classify_auto(multiline_mode mode, const char *first,
     // records on a mixed stream without changing its saved mode.
     if (text_nginx_access(line, len) || text_haproxy_access(line, len))
         return ML_SINGLE;
-    if (first && (bracketed_level(line, len) || text_klog_header(line, len) ||
+    if (first && (multiline_bracketed_level(line, len) || text_klog_header(line, len) ||
                   text_klog_header(first, first_len)))
         return ML_START;
     if (first && line_error_led(first, first_len))
         return brace_close(line, without_cr(line, len)) ? ML_END : ML_START;
     if (first && line_error_led(line, len) && !follows_python_frame(first, group_len) &&
-        !(first_len == group_len && introduces_error(first, first_len, false)))
+        !(first_len == group_len && multiline_introduces_error(first, first_len, false)))
         return ML_START;
     return act;
 }
@@ -510,7 +521,7 @@ bool multiline_leads_timestamp(const char *line, size_t len)
 bool multiline_node_evidence(const char *line, size_t len)
 {
     return line_error_led(line, len) || line_v8_frame(line, len) ||
-           node_clock_head(line, len);
+           multiline_pino_head(line, len);
 }
 
 bool multiline_go_evidence(const char *line, size_t len)
@@ -546,6 +557,20 @@ bool multiline_postgres_evidence(const char *line, size_t len)
 {
     bool part;
     return text_postgres_head(line, len, &part);
+}
+
+// Stable on-disk codes in the .voices sidecar.
+uint8_t multiline_detect(const char *line, size_t len)
+{
+    if (multiline_node_evidence(line, len))
+        return 2;
+    if (multiline_postgres_evidence(line, len))
+        return 5;
+    if (multiline_leads_timestamp(line, len))
+        return 1;
+    if (multiline_klog_evidence(line, len))
+        return 3;
+    return multiline_go_evidence(line, len) ? 4 : 0;
 }
 
 bool multiline_mode_from_name(const char *name, multiline_mode *out)

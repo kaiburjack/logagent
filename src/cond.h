@@ -37,6 +37,7 @@ enum : uint8_t {
     COND_ON_BITS,
     COND_ON_FIELD,
     COND_ON_MSG,
+    COND_ON_PREDICATE,
 };
 
 enum : uint8_t {
@@ -62,6 +63,7 @@ typedef struct {
     union {
         const glob_plan  *glob;
         const cond_order *order;
+        const void       *predicate;
     } u;
 } cond_leaf;
 
@@ -147,8 +149,19 @@ enum : uint8_t {
     COND_FIELD_IS,
     COND_FIELD_BEGINS,
     COND_FIELD_AMONG,
+    COND_PREDICATE,
     COND_ACTS,
 };
+
+// Alternative scope for the expression grammar used by parser guards.
+typedef enum {
+    OP_PRESENT, OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
+} cmp_op;
+typedef const void *(*expr_bind_fn)(void *ud, const char *name, const char *a,
+                                    const char *b, bool quoted_a, bool quoted_b, cmp_op op,
+                                    const char *literal);
+expr *expr_predicates(arena *a, const char *text, expr_bind_fn bind, void *ud,
+                      char *err, size_t errcap);
 
 static inline bool cond_asks_fields(uint8_t op)
 {

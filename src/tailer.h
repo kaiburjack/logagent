@@ -29,6 +29,7 @@ typedef struct {
     const log_field *fields;
     uint32_t         field_count;
     const struct logfmt_scan *logfmt; // Valid only during the synchronous emit.
+    const struct pat_match *captures; // Valid only during the synchronous emit.
 } entry;
 
 typedef bool (*tailer_emit_fn)(void *ud, const entry *e);
@@ -63,6 +64,7 @@ typedef struct {
     tailer_room_fn room;
     void          *room_ud;
     uint64_t taken;
+    arena    join_scratch;
 
     int      closing_pi;
     uint64_t closing_end;

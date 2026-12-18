@@ -239,7 +239,10 @@ static uint16_t gen_leaf(emitter *g, const cond_node *n, uint16_t yes, uint16_t 
         .n     = l->key_len,
         .key   = l->key,
     };
-    if (l->on == COND_ON_MSG) {
+    if (l->on == COND_ON_PREDICATE) {
+        i.op = COND_PREDICATE;
+        i.arg = l->u.predicate;
+    } else if (l->on == COND_ON_MSG) {
         i.op  = l->is == COND_IS_GLOB ? COND_MSG_GLOB : COND_MSG_ORDER;
         i.arg = l->is == COND_IS_GLOB ? (const void *)l->u.glob : (const void *)l->u.order;
     } else if (l->is == COND_IS_PRESENT) {

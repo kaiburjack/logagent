@@ -1,0 +1,270 @@
+# Copy a definition under your own name to change what counts as a match.
+builtin.access:
+  scan:
+    - pairs: {as: kv, syntax: logfmt, key_chars: 'a-zA-Z0-9._-', alnum_key: true, min: 2, leading_space: false, complete: true}
+  require: "raw != '*\t*'"
+builtin.logfmt:
+  scan:
+    - pairs: {as: kv, syntax: logfmt, key_chars: 'a-zA-Z0-9._-', alnum_key: true, min: 1, leading_space: true, complete: true}
+  require: "raw != '*\t*'"
+builtin.istio:
+  view: original
+  scan:
+    - timestamp: {as: clock, layout: rfc3339}
+    - literal: "\t"
+    - word: {as: level}
+    - literal: "\t"
+    - rest: {as: body}
+
+# Component diagnostics and the two common access layouts. Split a quoted
+# request independently of its enclosing record so an embedded space cannot
+# shift the status or tail columns.
+builtin.http_request:
+  scan:
+    - until: {as: method, delimiter: ' ', min: 1}
+    - until: {as: path, delimiter: ' ', min: 1}
+    - rest: {as: protocol, min: 1}
+builtin.envoy_access:
+  scan:
+    - literal: '['
+    - timestamp: {as: clock, layout: rfc3339}
+    - literal: '] '
+    - quoted: {as: request}
+    - ref: {pattern: builtin.http_request, from: request}
+    - space: {}
+    - unsigned: {as: status, min: 3, max: 3}
+    - space: {}
+    - tokens: {as: tail, min: 1, max: 40}
+builtin.envoy_diagnostic:
+  scan:
+    - literal: '['
+    - timestamp: {as: clock, layout: rfc3339}
+    - literal: ']['
+    - unsigned: {as: thread}
+    - literal: ']['
+    - word: {as: level}
+    - literal: ']['
+    - until: {as: component, delimiter: ']', min: 1}
+    - space: {min: 0, max: 1}
+    - rest: {as: body}
+builtin.bracket_level:
+  scan:
+    - literal: '['
+    - word: {as: level}
+    - literal: '] '
+    - rest: {as: body}
+builtin.istio_scope:
+  scan:
+    - timestamp: {as: clock, layout: rfc3339}
+    - literal: "\t"
+    - word: {as: level}
+    - literal: "\t"
+    - until: {as: scope, delimiter: "\t", min: 1}
+    - choice:
+        - [{until: {as: body, delimiter: "\t"}}, {pairs: {as: tags, min: 1}}]
+        - {rest: {as: body}}
+builtin.spring_header:
+  scan:
+    - timestamp: {as: clock, layout: rfc3339}
+    - space: {}
+    - class: {as: level, chars: A-Z}
+    - space: {}
+    - unsigned: {as: pid}
+    - space: {}
+    - literal: '---'
+    - space: {}
+    - literal: '['
+    - optional:
+        - until: {as: application, delimiter: ']'}
+        - space: {min: 0}
+        - literal: '['
+    - space: {min: 0}
+    - until: {as: thread, delimiter: ']'}
+    - space: {}
+    - until: {as: logger, delimiter: ' ', min: 1}
+    - space: {min: 0}
+    - literal: ':'
+    - space: {min: 0, max: 1}
+    - rest: {as: body}
+
+# Local or partial clocks validate the spelling without assigning an instant.
+builtin.go_console:
+  scan:
+    - choice:
+        - {timestamp: '%Y/%m/%d %H:%M:%S.%f'}
+        - {timestamp: '%Y/%m/%d %H:%M:%S'}
+    - space: {}
+    - optional: [{class: {as: level, chars: A-Z}}, {space: {}}]
+    - optional: [{until: {as: caller, delimiter: '.go:', max: 256}}, {unsigned: {as: line}}, {literal: ': '}]
+    - rest: {as: body, min: 1}
+  require: '!matches(builtin.nginx_error, raw)'
+builtin.nats_header:
+  scan:
+    - literal: '['
+    - unsigned: {as: pid}
+    - literal: '] '
+    - timestamp: {as: clock, layout: '%Y/%m/%d %H:%M:%S.%f'}
+    - literal: ' ['
+    - class: {as: level, chars: A-Z, min: 3, max: 3}
+    - literal: '] '
+    - rest: {as: body}
+  require: 'len(clock) = 26'
+builtin.redis_header:
+  scan:
+    - unsigned: {as: pid, max: 12}
+    - literal: ':'
+    - class: {as: role, chars: MSCX, max: 1}
+    - space: {}
+    - timestamp: {layout: '%d %b %Y %H:%M:%S.%f'}
+    - space: {}
+    - take: {as: marker, bytes: 1}
+    - space: {}
+    - rest: {as: body}
+builtin.varnish_header:
+  scan:
+    - until: {as: level, delimiter: ': ', min: 1, max: 8}
+    - rest: {as: body}
+    - optional: [{ref: {pattern: builtin.varnish_child, from: body}}]
+builtin.varnish_child:
+  scan:
+    - literal: 'Child ('
+    - unsigned: {as: pid}
+    - literal: ') said '
+    - until: {as: inner, delimiter: ': ', min: 1, max: 8}
+    - rest: {}
+builtin.nextjs_banner:
+  view: ansi
+  scan:
+    - space: {min: 0}
+    - take: {as: glyph, bytes: 3}
+    # Optional U+FE0F emoji presentation selector
+    - optional: [{literal: '️'}]
+    - literal: ' '
+    - rest: {as: body}
+builtin.zerolog_header:
+  view: ansi
+  scan:
+    - timestamp: {as: clock, layout: rfc3339}
+    - space: {}
+    - class: {as: level, chars: A-Z, min: 3, max: 3}
+    - space: {}
+    - rest: {as: body}
+builtin.pino_pretty:
+  view: ansi
+  scan:
+    - literal: '['
+    - timestamp: {layout: '%H:%M:%S.%f'}
+    - literal: '] '
+    - class: {as: level, chars: A-Z}
+    - literal: ' ('
+    - until: {as: process, delimiter: '): ', min: 1}
+    - rest: {as: body}
+builtin.node_http:
+  view: ansi
+  scan:
+    - class: {as: method, chars: A-Z}
+    - literal: ' '
+    - until: {as: path, delimiter: ' ', min: 1}
+    - unsigned: {as: status, min: 3, max: 3}
+    - space: {}
+    - class: {as: duration, chars: '0-9.'}
+    - literal: ' ms - '
+    - rest: {as: bytes, min: 1}
+  require: 'path = "/*"'
+builtin.haproxy_notice:
+  scan:
+    - literal: '['
+    - class: {as: level, chars: A-Z}
+    - literal: ']'
+    - space: {}
+    - literal: '('
+    - unsigned: {as: pid}
+    - literal: ') : '
+    - rest: {as: body}
+builtin.haproxy_http:
+  scan:
+    - tokens: {as: cols, min: 13, max: 13}
+    - ref: {pattern: builtin.http_request, from: cols.12}
+    - ref: {pattern: builtin.haproxy_clock, from: cols.1}
+    - ref: {pattern: builtin.haproxy_timers, from: cols.4}
+  require: 'cols.5 = "[0-9][0-9][0-9]"'
+builtin.haproxy_clock:
+  scan: [{timestamp: '%d/%b/%Y:%H:%M:%S.%f'}]
+builtin.haproxy_timers:
+  scan:
+    - tokens: {as: timers, separator: '/', min: 5, max: 5}
+builtin.nginx_access:
+  scan:
+    - until: {as: address, delimiter: ' - ', min: 1, max: 128}
+    - until: {as: user, delimiter: ' [', min: 1}
+    - timestamp: {as: clock, layout: '%d/%b/%Y:%H:%M:%S %z'}
+    - literal: '] '
+    - quoted: {as: request}
+    - ref: {pattern: builtin.http_request, from: request}
+    - space: {}
+    - unsigned: {as: status, min: 3, max: 3}
+    - space: {}
+    - tokens: {as: tail, min: 1, max: 16}
+builtin.nginx_error:
+  scan:
+    - timestamp: {layout: '%Y/%m/%d %H:%M:%S'}
+    - literal: ' ['
+    - word: {as: level}
+    - literal: '] '
+    - unsigned: {as: pid}
+    - literal: '#'
+    - unsigned: {as: thread}
+    - literal: ': '
+    - rest: {as: body}
+    - optional: [{ref: {pattern: builtin.nginx_context, from: body}}]
+builtin.nginx_context:
+  scan:
+    - until: {as: summary, delimiter: ', client: ', unique: true}
+    - until: {as: client, delimiter: ', server: ', unique: true}
+    - rest: {as: server}
+builtin.pg_record:
+  scan:
+    - choice:
+        - [{timestamp: {as: clock, layout: '%Y-%m-%d %H:%M:%S.%f %Z'}}, {literal: ' ['}, {unsigned: {as: pid}}, {literal: '] '}]
+        - [{timestamp: {as: clock, layout: rfc3339}}, {literal: ' ['}, {unsigned: {as: pid}}, {literal: '] '}]
+        - [{timestamp: '%Y-%m-%d %H:%M:%S'}, {literal: ': pid '}, {unsigned: {as: pid}}, {literal: ': '}]
+    - class: {as: tag, chars: A-Z}
+    - literal: ':'
+    - space: {}
+    - rest: {as: body}
+    - optional: [{ref: {pattern: builtin.pg_duration, from: body}}]
+builtin.pg_duration:
+  scan:
+    - literal: 'duration: '
+    - class: {as: duration, chars: '0-9.'}
+    - literal: ' ms'
+    - rest: {}
+builtin.klog_payload:
+  scan:
+    - class: {as: marker, chars: IWEF, max: 1}
+    - timestamp: {layout: '%m%d %H:%M:%S.%f'}
+    - space: {}
+    - optional: [{unsigned: {as: pid}}, {space: {}}]
+    - until: {as: file, delimiter: ':', min: 1, max: 256}
+    - unsigned: {as: line}
+    - literal: '] '
+    - rest: {as: payload}
+  require: 'file != "* *"'
+builtin.klog_line:
+  scan:
+    - ref: builtin.klog_payload
+    - ref: {pattern: builtin.klog_message, from: payload}
+builtin.klog_message:
+  scan:
+    - choice:
+        - [{quoted: {as: body}}, {pairs: {as: tags, leading_space: true, quoted_keys: true, min: 0}}]
+        - [{pairs: {as: tags, quoted_keys: true, min: 1}}]
+        - [{rest: {as: body}}]
+builtin.klog_block:
+  scan:
+    - ref: builtin.klog_payload
+    - ref: {pattern: builtin.klog_error, from: payload}
+builtin.klog_error:
+  scan:
+    - quoted: {as: body}
+    - block: {as: err, start: ' err=<', end: ' >', prefix: "\t", min: 1}

@@ -35,18 +35,16 @@ static void check_field(const record *rec, const char *key, const char *value)
 
 // Run each sequence both as whole CRI lines and as partial writes split
 // inside tokens. Small reads also split CRI headers across tailer pumps.
-static void replay(const char *text, const char *join, const expected_event *events,
-                   size_t count, bool fragments)
+static void replay_config(const char *parse, const char *container, const expected_event *events,
+                          size_t count, bool fragments)
 {
-    char yaml[512];
+    char yaml[8192];
     int len = snprintf(yaml, sizeof(yaml),
-                       "parse:\n"
-                       "  text: { default: %s }\n"
-                       "  multiline: { default: %s }\n"
+                       "%s\n"
                        "sinks:\n"
                        "  - { name: out, type: elasticsearch, index: logs, url: 'http://es:9200' }\n"
                        "routes:\n"
-                       "  - { match: {}, sinks: [out] }\n", text, join);
+                       "  - { match: {}, sinks: [out] }\n", parse);
     CHECK(len > 0 && (size_t)len < sizeof(yaml));
     if (len <= 0 || (size_t)len >= sizeof(yaml))
         return;
@@ -59,7 +57,9 @@ static void replay(const char *text, const char *join, const expected_event *eve
 
     static const sink_vtable keeps = { .type = "keeps" };
     pipeline *pipe = pipeline_new();
-    source *src = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 64);
+    char pod_path[160];
+    snprintf(pod_path, sizeof(pod_path), "/var/log/pods/prod_api_uid/%s/0.log", container);
+    source *src = source_new(pod_path, 1, 7, 64);
     sink out = { 0 };
     sink *sinks[] = { &out };
     tailer t = { 0 };
@@ -130,7 +130,7 @@ static void replay(const char *text, const char *join, const expected_event *eve
         record_release(rec);
         CHECK_U64(src->safe_offset, ends[i]);
         if (test_failures != before)
-            fprintf(stderr, "  %s/%s %s event %zu: %s\n", text, join,
+            fprintf(stderr, "  %s/%s %s event %zu: %s\n", parse, container,
                     fragments ? "fragmented" : "whole", i, e->input);
     }
 
@@ -143,6 +143,20 @@ done:
         source_release(src);
     pipeline_free(pipe);
     config_free(cfg);
+}
+
+static void replay(const char *text, const char *join, const expected_event *events,
+                   size_t count, bool fragments)
+{
+    char parse[512];
+    snprintf(parse, sizeof(parse), "parse:\n  text: { default: %s }\n"
+             "  multiline: { default: %s }\n", text, join);
+    replay_config(parse, "app", events, count, fragments);
+    if (!strchr(join, ',')) {
+        snprintf(parse, sizeof(parse), "parse:\n  text: { use: builtin.%s }\n"
+                 "  multiline: { use: builtin.%s }\n", text, join);
+        replay_config(parse, "app", events, count, fragments);
+    }
 }
 
 #define REPLAY(text, join, events)                                      \
@@ -286,8 +300,152 @@ static void test_pattern_priority(void)
     REPLAY("none", "pattern, start: 'BEGIN [0-9]*', continuation: '  *'", events);
 }
 
+// Use the documentation itself as the fixture. The examples must load and
+// produce the documented records, even with partial writes and CRLF.
+static void example(const char *marker, const char *container, const expected_event *rows, size_t n)
+{
+    static const char design[] = {
+#embed "../../docs/parser-design.md" suffix(, 0)
+    };
+    const char *p = design;
+    while ((p = strstr(p, "```yaml\n"))) {
+        p += 8;
+        const char *end = strstr(p, "\n```");
+        const char *hit = strstr(p, marker);
+        if (!end || !hit)
+            break;
+        if (hit > end)
+            continue;
+        char parse[4096];
+        size_t bytes = (size_t)(end - p);
+        CHECK(bytes < sizeof(parse));
+        if (bytes >= sizeof(parse))
+            return;
+        memcpy(parse, p, bytes);
+        parse[bytes] = '\0';
+        replay_config(parse, container, rows, n, false);
+        replay_config(parse, container, rows, n, true);
+        return;
+    }
+    test_failf(__FILE__, __LINE__, "missing YAML example: %s", marker);
+}
+
+static void test_documented_short_forms(void)
+{
+    static const expected_event simple[] = {
+        { "[INFO] started", "started", .severity = LOG_SEV_INFO },
+        { "[WARN] low", "low", .severity = LOG_SEV_WARN },
+        { "[NONSENSE] missing", .severity = LOG_SEV_UNKNOWN },
+        { "{\"msg\":\"first\",\"level\":\"debug\",\"id\":17}", "first", LOG_SEV_DEBUG, "id", "17" },
+    };
+    example("[{level}]", "app", simple, _Countof(simple));
+    static const expected_event mixed[] = {
+        { "APP ERROR checkout | failed\r\n\tat App()\nother", "failed\r\n\tat App()\nother",
+          LOG_SEV_ERROR, "service", "checkout" },
+        { "AUDIT ok", .severity = LOG_SEV_UNKNOWN },
+        { "APP warn db | retry", "retry", LOG_SEV_WARN, "service", "db" },
+        { "APP illegal x | invalid", .severity = LOG_SEV_UNKNOWN },
+    };
+    example("APP {level}", "app", mixed, _Countof(mixed));
+    static const expected_event java[] = {
+        { CLOCK " failed\n\tat Handler\nCaused by: closed\n  details", .severity = LOG_SEV_UNKNOWN },
+        { "AUDIT ok", .severity = LOG_SEV_UNKNOWN },
+        { "AUDIT another\r", .severity = LOG_SEV_UNKNOWN },
+        { CLOCK " recovered", .severity = LOG_SEV_UNKNOWN },
+    };
+    example("mode: java", "api", java, _Countof(java));
+    example("include: builtin.java", "api", java, _Countof(java));
+}
+
+static void test_documented_proxy(void)
+{
+    static const expected_event events[] = {
+        { CLOCK "\terror\tupstream reset\n\tat dial.go:27", "upstream reset\n\tat dial.go:27",
+          .severity = LOG_SEV_ERROR },
+        { "start_time=" CLOCK " method=GET path=\"/ready\" response_code=503",
+          nullptr, LOG_SEV_ERROR, "path", "/ready" },
+        { "method=GET path=/missing response_code=404", nullptr, LOG_SEV_WARN, "method", "GET" },
+        { "method=POST path=/ok response_code=204\r", nullptr, LOG_SEV_INFO, "response_code", "204" },
+        { "method=HEAD path=/bad response_code=2xx", .severity = LOG_SEV_UNKNOWN },
+        { "method=HEAD path=\"/bad response_code=500", .severity = LOG_SEV_UNKNOWN },
+        { CLOCK "\twarn\tretrying\r\n  method=GET path=/ok response_code=200\r",
+          "retrying\r\n  method=GET path=/ok response_code=200\r", .severity = LOG_SEV_WARN },
+        { "{\"msg\":\"json wins\",\"level\":\"warn\",\"k\":\"x\"}", "json wins",
+          LOG_SEV_WARN, "k", "x" },
+    };
+    example("use: proxy", "istio-proxy", events, _Countof(events));
+}
+
+static void test_documented_state(void)
+{
+    static const expected_event db[] = {
+        { CLOCK " [091] ERROR:  conflict\n" CLOCK " [091] DETAIL:  locked\n"
+          CLOCK " [091] HINT:  retry\n  at handler", "conflict\nlocked\nretry\n  at handler",
+          LOG_SEV_ERROR, "pid", "091" },
+        { CLOCK " [91] DETAIL:  other backend", "other backend", LOG_SEV_UNKNOWN, "pid", "91" },
+        { CLOCK " [91] WARNING:  slow", "slow", LOG_SEV_WARN, "pid", "91" },
+        { "foreign output", .severity = LOG_SEV_UNKNOWN },
+    };
+    example("use: db", "database", db, _Countof(db));
+    static const expected_event report[] = {
+        { "END REPORT", .severity = LOG_SEV_UNKNOWN },
+        { "BEGIN REPORT\n{\"msg\":\"line\"}\nitem\nEND REPORT", .severity = LOG_SEV_UNKNOWN },
+        { " tail", .severity = LOG_SEV_UNKNOWN },
+        { "BEGIN REPORT\ninterrupted", .severity = LOG_SEV_UNKNOWN },
+        { "BEGIN REPORT\r\nEND REPORT\r", .severity = LOG_SEV_UNKNOWN },
+        { "after", .severity = LOG_SEV_UNKNOWN },
+    };
+    example("use: reports", "reporter", report, _Countof(report));
+}
+
+static void test_system_runtimes(void)
+{
+    static const char yaml[] = {
+#embed "../../examples/runtime-systems.yaml" suffix(, 0)
+    };
+    static const expected_event android[] = {
+        { "12-18 14:31:06.078  37  325 E Radio   : modem timeout", "modem timeout", LOG_SEV_ERROR, "tag", "Radio" },
+        { "12-18 14:31:06.079  37  325 I Radio: connected", "connected", LOG_SEV_INFO, "thread_id", "325" },
+    };
+    static const expected_event rust[] = {
+        { "[" CLOCK " WARN  db::pool] no slots", "no slots", LOG_SEV_WARN, "target", "db::pool" },
+        { "thread 'main' (100) panicked at src/lib.rs:6:2:\nempty vector\nstack backtrace:\n   0: service::main",
+          .severity = LOG_SEV_ERROR },
+        { CLOCK "  INFO service::api: ready id=1", "ready id=1", LOG_SEV_INFO, "target", "service::api" },
+        { CLOCK "  INFO request{id=2}: db::pool: ok", "db::pool: ok", LOG_SEV_INFO, "target", "request{id=2}" },
+        { "[" CLOCK " BAD  target] keep", .severity = LOG_SEV_UNKNOWN },
+    };
+    static const expected_event cpp[] = {
+        { "[2026-12-18 14:31:06.010] [queue] [warn] waiting", "waiting", LOG_SEV_WARN, "logger", "queue" },
+        { "[2026-12-18 14:31:06.010] [info] started", "started", LOG_SEV_INFO, "local_time", "2026-12-18 14:31:06.010" },
+        { "E20261218 14:31:06.123456  57 client.cc:153] reset", "reset", LOG_SEV_ERROR, "file", "client.cc" },
+        { "I1218 14:31:06.123456  3 client.cc:154] retry", "retry", LOG_SEV_INFO, "line", "154" },
+    };
+    static const expected_event beam[] = {
+        { "14:31:06.015 [info] ready", "ready", LOG_SEV_INFO, "local_time", "14:31:06.015" },
+        { "14:31:06.015 req_id=abc [warning] stalled", "stalled", LOG_SEV_WARN, "metadata", "req_id=abc" },
+        { CLOCK " error: failed", "failed", .severity = LOG_SEV_ERROR },
+    };
+    static const expected_event slog[] = {
+        { "time=" CLOCK " level=WARN msg=\"no peers\" n=0", "no peers", LOG_SEV_WARN, "n", "0" },
+        { "{\"time\":\"" CLOCK "\",\"level\":\"INFO\",\"msg\":\"ready\",\"n\":2}",
+          "ready", LOG_SEV_INFO, "n", "2" },
+    };
+    for (unsigned f = 0; f < 2; f++) {
+        replay_config(yaml, "android", android, _Countof(android), f != 0);
+        replay_config(yaml, "rust", rust, _Countof(rust), f != 0);
+        replay_config(yaml, "cpp", cpp, _Countof(cpp), f != 0);
+        replay_config(yaml, "beam", beam, _Countof(beam), f != 0);
+        replay_config(yaml, "slog", slog, _Countof(slog), f != 0);
+    }
+}
+
 void suite_events(void)
 {
+    test_run("events/system-runtimes", test_system_runtimes);
+    test_run("events/documented-short-forms", test_documented_short_forms);
+    test_run("events/documented-proxy", test_documented_proxy);
+    test_run("events/documented-state", test_documented_state);
     test_run("events/istio-access-and-diagnostics", test_proxy_switches);
     test_run("events/spring-stack-to-nginx-and-console", test_java_and_access);
     test_run("events/go-registers-and-access", test_signal_and_console);

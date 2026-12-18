@@ -8,6 +8,7 @@
 #include "loop.h"
 #include "metrics.h"
 #include "multiline.h"
+#include "pattern.h"
 #include "redact.h"
 
 static_assert(PARSE_MAX_FIELDS <= UINT8_MAX, "record field count fits in a byte");
@@ -102,6 +103,8 @@ struct pipeline {
     uint32_t      tmemo_doc_gen;
     uint32_t      tmemo_meta_gen;
     text_mode     tmemo_mode;
+    const format_program *tmemo_program;
+    uint32_t      tmemo_selector;
 
     const source      *rmemo_src;
     uint32_t           rmemo_serial;
@@ -231,7 +234,7 @@ static uint32_t meta_generation(const pipeline *p)
     return p->meta.generation ? p->meta.generation(p->meta.ud) : 0;
 }
 
-static text_mode text_mode_for(pipeline *p, const source *src)
+static text_mode text_mode_for(pipeline *p, source *src)
 {
     uint32_t doc_gen  = config_logconfig_generation(p->lc);
     uint32_t meta_gen = (p->lc_text_needs_meta || p->cfg_text_needs_meta) ? meta_generation(p)
@@ -245,22 +248,57 @@ static text_mode text_mode_for(pipeline *p, const source *src)
         p->tmemo_doc_gen  = doc_gen;
         p->tmemo_meta_gen = meta_gen;
 
+        // Keep indices, never pointers into a previous configuration. This
+        // matters for interleaved files on nodes with many selector rules.
+        if (p->cfg->text.custom && src->format_generation == p->cfg->generation &&
+            src->format_tables == p->merged_gen &&
+            (src->format_meta_gen == meta_gen ||
+             (p->meta.changed && p->meta.changed(p->meta.ud, &src->pod) == src->format_pod))) {
+            src->format_meta_gen = meta_gen;
+            uint32_t id = src->format_selector;
+            p->tmemo_mode = (text_mode)src->format_mode;
+            p->tmemo_selector = id;
+            p->tmemo_program = id == UINT32_MAX ? nullptr :
+                               id ? p->cfg->text.rules[id - 1].program : p->cfg->text.program;
+            return p->tmemo_mode;
+        }
+
         uint32_t             n  = 0;
         const text_override *tr = config_logconfig_text(p->lc, &n);
         int                  at = n ? lc_first_match(&tr[0].match, sizeof(*tr), n, &src->pod,
                                                      &p->meta)
                                     : -1;
-        if (at >= 0) {
+        p->tmemo_program = nullptr;
+        p->tmemo_selector = 0;
+        if (at >= 0 && tr[at].mode != TEXT_AUTO) {
             p->tmemo_mode = tr[at].mode;
-            if (p->tmemo_mode == TEXT_AUTO) {
-                text_mode named;
-                if (config_text_rule_for_meta(p->cfg, &src->pod, &p->meta, &named))
-                    p->tmemo_mode = named;
-            }
+            p->tmemo_selector = UINT32_MAX;
         } else {
             if (at == -2)
                 metric_inc(p->lc_unresolved);
-            p->tmemo_mode = config_text_for_meta(p->cfg, &src->pod, &p->meta);
+            const text_override *o = config_text_match(p->cfg, &src->pod, &p->meta);
+            if (o) {
+                p->tmemo_mode = o->mode;
+                p->tmemo_program = o->program;
+                p->tmemo_selector = (uint32_t)(o - p->cfg->text.rules) + 1;
+            } else if (at >= 0) {
+                p->tmemo_mode = TEXT_AUTO;
+                p->tmemo_selector = UINT32_MAX;
+            } else {
+                p->tmemo_mode = p->cfg->text.dflt;
+                p->tmemo_program = p->cfg->text.program;
+            }
+        }
+        if (p->cfg->text.custom) {
+            if (src->format_generation != p->cfg->generation ||
+                src->format_selector != p->tmemo_selector)
+                src->format_hint[0] = src->format_hint[1] = 0;
+            src->format_generation = p->cfg->generation;
+            src->format_selector = p->tmemo_selector;
+            src->format_mode = (uint8_t)p->tmemo_mode;
+            src->format_tables = p->merged_gen;
+            src->format_meta_gen = meta_gen;
+            src->format_pod = p->meta.changed ? p->meta.changed(p->meta.ud, &src->pod) : 0;
         }
     }
     return p->tmemo_mode;
@@ -544,6 +582,7 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
     p->sinks      = sinks;
     p->sink_count = sink_count;
     p->layout     = (parse_layout){ 0 };
+    p->tmemo_src  = nullptr;
     p->id_sinks   = 0;
     p->loki_sinks = 0;
     for (unsigned i = 0; i < sink_count; i++) {
@@ -897,6 +936,7 @@ filter_result pipeline_accept_file(void *ud, const pod_identity *id)
 
 void pipeline_set_pod_meta(pipeline *p, const pod_meta *meta)
 {
+    p->tmemo_src = nullptr;
     p->meta = *meta;
     if (++p->merged_gen == 0)
         p->merged_gen = 1;
@@ -1152,72 +1192,154 @@ static uint64_t believed_time(pipeline *p, parsed_line *pl, const entry *e, bool
     return e->ts_ns;
 }
 
-bool pipeline_emit(void *ud, const entry *e)
+static pat_context format_context(pipeline *p, const entry *e, const parsed_line *pl)
 {
-    pipeline *p = ud;
+    const char *s = e->msg ? e->msg : "";
+    size_t n = e->msg_len;
+    const char *nl = e->joined ? mem_find(s, '\n', n) : nullptr;
+    size_t last = n;
+    if (nl)
+        while (last && s[last - 1] != '\n')
+            last--;
+    else
+        last = 0;
+    return (pat_context){
+        .raw = s, .len = n, .event = s, .event_len = n,
+        .first = s, .first_len = nl ? (size_t)(nl - s) : n,
+        .previous = s + last, .previous_len = n - last,
+        .malformed = e->malformed, .stream = e->stream, .scratch = &p->scratch,
+        .json = &p->cfg->json, .cached = e->captures, .result = pl
+    };
+}
 
-    parsed_line pl;
+static void infer_default(const entry *e, parsed_line *pl)
+{
+    if (!e->made &&
+        ((pl->severity == LOG_SEV_UNKNOWN && multiline_go_evidence(e->msg, e->msg_len)) ||
+         (e->joined && pl->severity != LOG_SEV_FATAL &&
+          multiline_go_dump_within(e->msg, e->msg_len))))
+        pl->severity = LOG_SEV_FATAL;
+    if (e->joined && pl->severity == LOG_SEV_UNKNOWN &&
+        multiline_python_exception(e->msg, e->msg_len))
+        pl->severity = LOG_SEV_ERROR;
+    if (pl->severity == LOG_SEV_UNKNOWN && pl->field_count && !e->made)
+        (void)parse_severity_from_fields(pl->fields, pl->field_count, &pl->severity);
+}
+
+typedef struct {
+    uint16_t *hint;
+    uint16_t saved;
+    bool     auto_hint, json, text, message, restamped;
+    uint64_t stamp;
+} parse_status;
+
+// A rejected record must retry with the same stream preference it saw.
+static void restore_preference(const parse_status *status, const entry *e)
+{
+    if (status->hint)
+        *status->hint = status->saved;
+    else if (status->auto_hint)
+        e->src->text_memo[e->stream == LOG_STREAM_STDERR] = (uint8_t)status->saved;
+}
+
+// Shared by delivery and the offline trace tool. No sink, checkpoint or
+// network state is needed to interpret an entry.
+static void parse_event(pipeline *p, const entry *e, parsed_line *pl, parse_status *status)
+{
+    // Keep the JSON-only path free of file selection when there are no
+    // custom rules. A program can choose its own position for JSON.
+    bool selected = !e->made && p->cfg->text.custom;
+    if (selected)
+        (void)text_mode_for(p, e->src);
+    const format_program *prog = selected ? p->tmemo_program : nullptr;
     if (e->made) {
-        parsed_line_reset(&pl);
-        pl.severity = e->severity;
+        parsed_line_reset(pl);
+        pl->severity = e->severity;
         for (uint32_t i = 0; i < e->field_count && i < PARSE_MAX_FIELDS; i++)
-            pl.fields[pl.field_count++] = e->fields[i];
-        pl.keys_plain = true;
+            pl->fields[pl->field_count++] = e->fields[i];
+        pl->keys_plain = true;
+    } else if (prog && format_explicit_json(prog)) {
+        arena_reset(&p->scratch);
+        buf_reset(&p->rendered);
+        parsed_line_reset(pl);
     } else {
-        parse_line_cached(&p->scratch, &p->rendered, &p->cfg->json, e->msg, e->msg_len, &pl,
+        parse_line_cached(&p->scratch, &p->rendered, &p->cfg->json, e->msg, e->msg_len, pl,
                           &p->layout);
     }
 
-    bool json_matched = pl.matched;
-    bool text_matched = false;
+    status->json = pl->matched;
+    status->text = false;
+    status->auto_hint = false;
 
-    if (!pl.matched && !e->made) {
-        text_mode mode = text_mode_for(p, e->src);
+    uint16_t *hint = nullptr, saved = 0;
+    if (prog) {
+        pat_context ctx = format_context(p, e, pl);
+        if (!status->json) {
+            source *s = e->src;
+            hint = &s->format_hint[e->stream == LOG_STREAM_STDERR ? 1 : 0];
+            saved = *hint;
+            status->text = format_run(prog, &ctx, pl, hint);
+        }
+        if (format_infers(prog))
+            format_infer(prog, &ctx, pl);
+    } else if (!pl->matched && !e->made) {
+        text_mode mode = selected ? p->tmemo_mode : text_mode_for(p, e->src);
         int       si   = e->stream == LOG_STREAM_STDERR ? 1 : 0;
         // Only joined records need a search for the end of the header.
         if ((mode == TEXT_LOGFMT && !e->joined) ||
             (e->logfmt && (mode == TEXT_ISTIO || mode == TEXT_GO ||
                            (mode == TEXT_AUTO && e->src->text_memo[si] == TEXT_LOGFMT)))) {
-            text_matched = text_parse_logfmt_scan(&p->scratch, &p->cfg->json, e->msg,
-                                                  e->msg_len, &pl, e->logfmt);
+            status->text = text_parse_logfmt_scan(&p->scratch, &p->cfg->json, e->msg,
+                                                  e->msg_len, pl, e->logfmt);
         } else if (!e->joined && (mode == TEXT_ISTIO || mode == TEXT_GO) &&
                    text_logfmt_lead(e->msg, e->msg_len)) {
             // These prefixes cannot be bracketed Envoy or dated diagnostics.
-            text_matched = text_probe_logfmt_single(&p->scratch, &p->cfg->json, e->msg,
-                                                    e->msg_len, &pl);
+            status->text = text_probe_logfmt_single(&p->scratch, &p->cfg->json, e->msg,
+                                                    e->msg_len, pl);
         } else if (mode == TEXT_AUTO) {
-            text_mode won = text_detect(&p->scratch, &p->cfg->json, e->msg, e->msg_len, &pl,
-                                        (text_mode)e->src->text_memo[si]);
-            if (won != TEXT_NONE)
+            saved = e->src->text_memo[si];
+            text_mode won = text_detect(&p->scratch, &p->cfg->json, e->msg, e->msg_len, pl,
+                                        (text_mode)saved);
+            if (won != TEXT_NONE) {
+                status->auto_hint = true;
                 e->src->text_memo[si] = (uint8_t)won;
-            text_matched = pl.matched;
+            }
+            status->text = pl->matched;
         } else if (mode != TEXT_NONE) {
-            text_parse(mode, &p->scratch, &p->cfg->json, e->msg, e->msg_len, &pl);
-            text_matched = pl.matched;
+            text_parse(mode, &p->scratch, &p->cfg->json, e->msg, e->msg_len, pl);
+            status->text = pl->matched;
         }
     }
 
-    bool     restamped = false;
-    uint64_t ts_ns     = believed_time(p, &pl, e, &restamped);
+    status->stamp = believed_time(p, pl, e, &status->restamped);
 
-    if (!e->made &&
-        ((pl.severity == LOG_SEV_UNKNOWN && multiline_go_evidence(e->msg, e->msg_len)) ||
-         (e->joined && pl.severity != LOG_SEV_FATAL &&
-          multiline_go_dump_within(e->msg, e->msg_len))))
-        pl.severity = LOG_SEV_FATAL;
-    if (e->joined && pl.severity == LOG_SEV_UNKNOWN &&
-        multiline_python_exception(e->msg, e->msg_len))
-        pl.severity = LOG_SEV_ERROR;
+    if (!prog || !format_infers(prog))
+        infer_default(e, pl);
 
-    if (pl.severity == LOG_SEV_UNKNOWN && pl.field_count && !e->made)
-        (void)parse_severity_from_fields(pl.fields, pl.field_count, &pl.severity);
-
-    bool msg_parsed = e->made || (pl.msg && !(pl.msg == e->msg && pl.msg_len == e->msg_len));
-    if (!pl.msg) {
-        pl.msg     = e->msg;
-        pl.msg_len = e->msg_len;
+    status->message = e->made || (pl->msg && !(pl->msg == e->msg && pl->msg_len == e->msg_len));
+    if (!pl->msg) {
+        pl->msg     = e->msg;
+        pl->msg_len = e->msg_len;
     }
 
+    status->hint = hint;
+    status->saved = saved;
+}
+
+uint64_t pipeline_preview(pipeline *p, const entry *e, parsed_line *out)
+{
+    parse_status status;
+    parse_event(p, e, out, &status);
+    return status.stamp;
+}
+
+bool pipeline_emit(void *ud, const entry *e)
+{
+    pipeline *p = ud;
+
+    parsed_line pl;
+    parse_status status;
+    parse_event(p, e, &pl, &status);
     uint32_t masked = 0;
     const redact_rule *rr = redact_for(p, e->src);
     if (redact_rule_active(rr))
@@ -1246,9 +1368,9 @@ bool pipeline_emit(void *ud, const entry *e)
     if (p->edits && p->edits->count) {
         pl.layout = RECORD_KEYS_DYNAMIC;
         uint16_t         steps;
-        const cond_insn *prog = edits_for(p, e->src, &steps);
+        const cond_insn *edit_plan = edits_for(p, e->src, &steps);
         if (steps > 1)
-            edited = edit_run(prog, &in, pl.fields, PARSE_MAX_FIELDS, &pl.keys_plain,
+            edited = edit_run(edit_plan, &in, pl.fields, PARSE_MAX_FIELDS, &pl.keys_plain,
                               &e->src->edit.trial);
         else if (steps == 0)
             edited = edit_apply(p->edits, &p->meta, &in, pl.fields, PARSE_MAX_FIELDS,
@@ -1297,6 +1419,7 @@ bool pipeline_emit(void *ud, const entry *e)
 
     for (unsigned i = 0; i < p->sink_count; i++) {
         if ((sinks & (1u << i)) && !sink_accepts(p->sinks[i])) {
+            restore_preference(&status, e);
             metric_inc(pm(p, e->src, PM_BP_SINK));
             stalled(p);
             return false;
@@ -1305,17 +1428,18 @@ bool pipeline_emit(void *ud, const entry *e)
 
     uint64_t seq;
     if (!source_track(e->src, e->safe_end, &seq)) {
+        restore_preference(&status, e);
         metric_inc(pm(p, e->src, PM_BP_INFLIGHT));
         stalled(p);
         return false;
     }
 
     count_matched(p, r);
-    if (restamped)
+    if (status.restamped)
         metric_inc(p->restamped);
-    if (json_matched)
+    if (status.json)
         metric_inc(pm(p, e->src, PM_JSON));
-    else if (text_matched)
+    else if (status.text)
         metric_inc(pm(p, e->src, PM_TEXT));
     if (pl.matched)
         metric_add(pm(p, e->src, PM_FIELDS), lifted);
@@ -1329,7 +1453,7 @@ bool pipeline_emit(void *ud, const entry *e)
         .src         = e->src,
         .seq         = seq,
         .end_offset  = needs_id ? e->end_offset : 0,
-        .ts_ns       = ts_ns,
+        .ts_ns       = status.stamp,
         .stamp_ns    = needs_id ? e->ts_ns : 0,
         .read_ms     = (uint32_t)(p->clock ? loop_now_ms(p->clock) : now_mono_ms()),
         .stream      = e->stream,
@@ -1339,7 +1463,7 @@ bool pipeline_emit(void *ud, const entry *e)
         .truncated   = e->truncated,
         .reassembled = e->reassembled,
         .joined      = e->joined,
-        .msg_parsed  = msg_parsed,
+        .msg_parsed  = status.message,
         .lift_incomplete = pl.lift_incomplete,
         .keys_plain  = pl.keys_plain,
         // Only a single Loki owner can expand the record on a sink replacement.

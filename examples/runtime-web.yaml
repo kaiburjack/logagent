@@ -1,0 +1,115 @@
+# Choose container names that identify the logging layouts in your cluster.
+parse:
+  # structlog's JSONRenderer uses event. This key list applies to all JSON.
+  json:
+    message_keys: [msg, message, log, event]
+  library:
+    version: 1
+    patterns:
+      python_logging:
+        scan:
+          - class: {as: level, chars: A-Z}
+          - literal: ':'
+          - until: {as: logger, delimiter: ':', min: 1}
+          - rest: {as: body}
+        require: is_severity(level)
+      loguru:
+        view: ansi
+        scan:
+          - choice:
+              - timestamp: {as: clock, layout: '%Y-%m-%d %H:%M:%S.%f %z'}
+              - timestamp: {as: local, layout: '%Y-%m-%d %H:%M:%S.%f'}
+          - literal: ' | '
+          - word: {as: level}
+          - space: {}
+          - literal: '| '
+          - until: {as: module, delimiter: ':', min: 1}
+          - until: {as: function, delimiter: ':', min: 1}
+          - unsigned: {as: line}
+          - literal: ' - '
+          - rest: {as: body}
+        require: 'is_severity(level) || equals(level, "SUCCESS")'
+      ruby_logger:
+        scan:
+          - class: {chars: DIWEF, max: 1}
+          - literal: ', ['
+          - timestamp: {as: local, layout: '%Y-%m-%dT%H:%M:%S.%f'}
+          - literal: ' #'
+          - unsigned: {as: pid}
+          - literal: ']'
+          - space: {}
+          - word: {as: level}
+          - literal: ' -- '
+          - until: {as: program, delimiter: ': '}
+          - rest: {as: body}
+        require: is_severity(level)
+      rails_request:
+        scan:
+          - literal: 'Started '
+          - class: {as: method, chars: A-Z}
+          - space: {}
+          - quoted: {as: path}
+          - literal: ' for '
+          - until: {as: client, delimiter: ' at ', min: 1}
+          - timestamp: {as: clock, layout: '%Y-%m-%d %H:%M:%S %z'}
+        require: 'is_ipv4(client) || is_ipv6(client)'
+      monolog:
+        scan:
+          - literal: '['
+          - choice:
+              - timestamp: {as: clock, layout: rfc3339}
+              - timestamp: {as: local, layout: '%Y-%m-%d %H:%M:%S'}
+          - literal: '] '
+          - until: {as: origin, delimiter: ': ', min: 1}
+          - rest: {as: body}
+        require: 'before_last(origin, ".") != ""'
+    formats:
+      python:
+        rules:
+          - pattern: python_logging
+            emit: {message: body, severity: level, fields: {logger: logger}}
+          - pattern: loguru
+            emit:
+              message: body
+              severity:
+                from: level
+                map: {TRACE: trace, DEBUG: debug, INFO: info, SUCCESS: info, WARNING: warn, ERROR: error, CRITICAL: fatal}
+                required: true
+              time: clock
+              fields: {module: module, function: function, line: line, local_time: local}
+        fallback: raw
+      ruby:
+        rules:
+          - pattern: ruby_logger
+            emit:
+              message: body
+              severity: level
+              fields: {pid: pid, program: program, local_time: local}
+          - pattern: rails_request
+            emit:
+              message: raw
+              severity: info
+              time: clock
+              fields: {method: method, path: path, client: client}
+        fallback: raw
+      php:
+        rules:
+          - pattern: monolog
+            emit:
+              message: body
+              severity: {call: after_last, from: origin, arg: '.', required: true}
+              time: clock
+              fields:
+                channel: {call: before_last, from: origin, arg: '.'}
+                local_time: local
+        fallback: raw
+  text:
+    rules:
+      - {match: {container: python}, use: python}
+      - {match: {container: node}, mode: node}
+      - {match: {container: ruby}, use: ruby}
+      - {match: {container: php}, use: php}
+  multiline:
+    rules:
+      - {match: {container: python}, mode: python}
+      - {match: {container: node}, mode: node}

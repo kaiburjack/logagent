@@ -23,6 +23,7 @@ bool pipeline_reserve(pipeline *p, uint32_t rules);
 bool pipeline_set_logconfig(pipeline *p, const config_logconfig *doc);
 
 bool pipeline_emit(void *ud, const entry *e);
+uint64_t pipeline_preview(pipeline *p, const entry *e, parsed_line *out);
 
 const route_rule *pipeline_route(pipeline *p, source *src, const route_input *in);
 

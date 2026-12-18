@@ -48,6 +48,8 @@ jobs:
               - *toolchain
               - src/**
               - tests/**
+              - examples/runtime-*.yaml
+              - docs/parser-design.md
               - third_party/**
               - Makefile
               - .clang-tidy

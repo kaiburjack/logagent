@@ -161,6 +161,17 @@ compare them only with each other.
   the three busy dev nodes, set `DELAY_MS=100` for the local receiver
   and add `--paced --lines 300000 --rounds 2`. This feeds 300 lines
   every 10 ms. Generating and feeding the file costs no agent CPU time.
+- `python3 tools/perf/drills/parser-cpu.py <old binary> <new binary>` runs
+  the same 24-field Istio workload in an isolated Linux container. It compares
+  both native parsers with the new binary running the proxy example from
+  [the parser design](../../docs/parser-design.md). It repeats all three cases
+  with 300 unrelated selectors in each of the text and multiline lists. Use
+  `--selectors` to change this count. Each of five rounds replays one file
+  of 200,000 lines in forward and reverse case order. Use `--rounds` and
+  `--lines` for shorter runs. The drill checks delivery and field counts.
+  It reports median agent CPU seconds, peak RSS, compressed bytes and idle
+  reload latency from SIGHUP to the success log over 20 reloads after one
+  warmup. Min and max columns show the spread.
 - `python3 tools/perf/drills/queued.py <old binary> <new binary>` holds
   65,536 records behind a local Loki listener that never replies. It prints
   live record bytes and process RSS in KiB for plain text and two JSON

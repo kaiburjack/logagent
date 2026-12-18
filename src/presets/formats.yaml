@@ -1,0 +1,428 @@
+# File-level mode names still select the native implementations. To modify
+# one, copy a program under your own name or include its rules by ID.
+builtin.none:
+  rules: []
+  fallback: raw
+builtin.logfmt:
+  rules:
+    - id: pairs
+      pattern: builtin.logfmt
+      emit:
+        message: {from: kv, keys: message_keys, consume: true}
+        time: {from: kv, keys: time_keys, consume: true}
+        severity: {from: kv, keys: severity_keys, consume: true}
+        fields: {from: kv, duplicates: first}
+    - {id: permissive, parser: logfmt}
+  fallback: raw
+builtin.istio:
+  rules:
+    - {id: envoy, parser: envoy, probe: true}
+    - id: diagnostic
+      pattern: builtin.istio
+      when: "body != '*\t*'"
+      emit:
+        message: body
+        time: {from: clock}
+        severity: {from: level}
+        detail: append
+    - {id: scoped, parser: istio, probe: true}
+    - {id: go, parser: go, probe: true}
+    - id: access
+      pattern: builtin.access
+      emit:
+        message: {from: kv, keys: message_keys, consume: true}
+        time: {from: kv, keys: time_keys, consume: true}
+        severity: {from: kv, keys: severity_keys, consume: true}
+        fields: {from: kv, duplicates: first}
+    - {id: other_pairs, parser: logfmt, probe: true}
+  fallback: raw
+builtin.auto:
+  prefer: last_match
+  rules:
+    - {id: spring, parser: spring, probe: true}
+    - {id: postgres, parser: postgres, probe: true}
+    - {id: klog, parser: klog, probe: true}
+    - {id: nats, parser: nats, probe: true}
+    # Native auto detection requires a digit until a Go header establishes the mode.
+    - {id: go, parser: go, probe: true, when: 'raw = "[0-9]*"', retry_when: raw}
+    - {id: haproxy, parser: haproxy, probe: true}
+    - {id: node, parser: node, probe: true}
+    - {id: envoy, parser: envoy, probe: true, remember: istio}
+    - {id: nginx, parser: nginx, probe: true, remember: {when: 'result.fields.router', rule: zerolog}}
+    - {id: redis, parser: redis, probe: true}
+    - id: varnish
+      parser: varnish
+      probe: true
+      when: 'raw = "[DISC]*" || raw = "Error: Child (?*" || raw = "Warning: Child (?*"'
+      retry_when: raw
+    - {id: nextjs, parser: nextjs, probe: true}
+    - {id: istio, parser: istio, probe: true}
+    - {id: zerolog, parser: zerolog, probe: true}
+    - {id: logfmt, parser: logfmt, probe: true}
+  fallback: raw
+builtin.go:
+  rules:
+    - {id: standard, parser: go, probe: true}
+    - {id: pairs, parser: logfmt, probe: true}
+  fallback: raw
+builtin.zerolog:
+  rules:
+    - {id: zerolog, parser: zerolog, probe: true}
+    - {id: nginx, parser: nginx}
+  fallback: raw
+builtin.envoy:
+  rules: [{id: envoy, parser: envoy}]
+  fallback: raw
+builtin.spring:
+  rules: [{id: spring, parser: spring}]
+  fallback: raw
+builtin.nginx:
+  rules: [{id: nginx, parser: nginx}]
+  fallback: raw
+builtin.nextjs:
+  rules: [{id: nextjs, parser: nextjs}]
+  fallback: raw
+builtin.varnish:
+  rules: [{id: varnish, parser: varnish}]
+  fallback: raw
+builtin.klog:
+  rules: [{id: klog, parser: klog}]
+  fallback: raw
+builtin.nats:
+  rules: [{id: nats, parser: nats}]
+  fallback: raw
+builtin.redis:
+  rules: [{id: redis, parser: redis}]
+  fallback: raw
+builtin.haproxy:
+  rules: [{id: haproxy, parser: haproxy}]
+  fallback: raw
+builtin.node:
+  rules: [{id: node, parser: node}]
+  fallback: raw
+builtin.postgres:
+  rules: [{id: postgres, parser: postgres}]
+  fallback: raw
+
+# These variants are entirely declarative. They target the common layouts,
+# and deliberately leave unusual inputs raw so a caller can add alternatives.
+builtin.spring_common:
+  rules:
+    - id: spring_header
+      pattern: builtin.spring_header
+      emit:
+        time: {from: clock}
+        severity: {from: level, required: true}
+        message: body
+        fields: {pid: pid, application: application, thread: thread, logger: logger}
+  fallback: raw
+builtin.envoy_common:
+  rules:
+    - id: extended
+      pattern: builtin.envoy_access
+      when: 'tail.count >= 13'
+      emit:
+        message: raw
+        time: {from: clock}
+        severity:
+          from: status
+          ranges: {"200..399": info, "400..499": warn, "500..599": error}
+        fields:
+          method: method
+          path: path
+          protocol: protocol
+          response_code: status
+          response_flags: tail.0
+          response_code_details: tail.1
+          bytes_received: tail.4
+          bytes_sent: tail.5
+          duration: tail.6
+          user_agent: tail.9
+          authority: tail.11
+          upstream_host: tail.12
+          upstream_cluster: tail.13
+    - id: standard
+      pattern: builtin.envoy_access
+      when: 'tail.count < 13'
+      emit:
+        message: raw
+        time: {from: clock}
+        severity:
+          from: status
+          ranges: {"200..399": info, "400..499": warn, "500..599": error}
+        fields:
+          method: method
+          path: path
+          protocol: protocol
+          response_code: status
+          response_flags: tail.0
+          bytes_received: tail.1
+          bytes_sent: tail.2
+          duration: tail.3
+          user_agent: tail.6
+          authority: tail.8
+          upstream_host: tail.9
+    - id: component
+      pattern: builtin.envoy_diagnostic
+      emit:
+        message: body
+        severity: {from: level, required: true}
+        time: {from: clock}
+        fields: {component: component}
+    - id: bracketed
+      pattern: builtin.bracket_level
+      emit:
+        message: body
+        severity: {from: level, required: true}
+  fallback: raw
+builtin.istio_common:
+  rules:
+    - id: http
+      pattern: builtin.access
+      when: 'kv.method && kv.path && kv.response_code = "[0-9][0-9][0-9]"'
+      emit:
+        message: raw
+        time: {from: kv.start_time, layout: rfc3339}
+        severity:
+          from: kv.response_code
+          ranges: {"200..399": info, "400..499": warn, "500..599": error}
+        fields: {from: kv}
+    - id: scoped
+      pattern: builtin.istio_scope
+      emit:
+        message: body
+        time: {from: clock}
+        severity: {from: level}
+        fields: {from: tags, scope: scope}
+    - id: diagnostic
+      pattern: builtin.istio
+      emit:
+        message: body
+        time: {from: clock}
+        severity: {from: level}
+    - include: builtin.envoy_common
+  fallback: raw
+
+builtin.logfmt_common:
+  rules: [{include: builtin.logfmt, except: [permissive]}]
+  fallback: raw
+builtin.go_common:
+  rules:
+    - id: go_console
+      pattern: builtin.go_console
+      emit:
+        severity: {from: level}
+        message: body
+        fields: {caller: caller, line: line}
+    - id: go_pairs
+      pattern: builtin.access
+      emit:
+        message: {from: kv, keys: message_keys, consume: true}
+        time: {from: kv, keys: time_keys, consume: true}
+        severity: {from: kv, keys: severity_keys, consume: true}
+        fields: {from: kv}
+  fallback: raw
+builtin.nats_common:
+  rules:
+    - id: nats_header
+      pattern: builtin.nats_header
+      emit:
+        message: body
+        severity:
+          from: level
+          map: {TRC: trace, DBG: debug, INF: info, WRN: warn, ERR: error, FTL: fatal}
+          required: true
+        fields: {pid: pid}
+  fallback: raw
+builtin.redis_common:
+  rules:
+    - id: redis_header
+      pattern: builtin.redis_header
+      emit:
+        message: body
+        severity:
+          from: marker
+          map: {'.': debug, '-': debug, '*': notice, '#': warn}
+          required: true
+        fields: {pid: pid, role: role}
+  fallback: raw
+builtin.varnish_common:
+  rules:
+    - id: varnish_header
+      pattern: builtin.varnish_header
+      emit:
+        message: body
+        severity:
+          from: [inner, level]
+          map: {Debug: debug, Info: info, Warning: warn, Error: error, Security: warn, Cli: info}
+          required: true
+        fields: {child: pid}
+  fallback: raw
+builtin.nextjs_common:
+  rules:
+    - id: next_banner
+      pattern: builtin.nextjs_banner
+      emit:
+        message: body
+        severity:
+          from: glyph
+          map: {"✓": info, "▲": info, "⚠": warn, "⨯": error, "✗": error, "○": debug}
+          required: true
+    - id: next_error
+      when: 'raw = "Error: *" || raw = "TypeError: *" || raw = "ReferenceError: *"'
+      emit: {message: raw, severity: error}
+  fallback: raw
+builtin.zerolog_common:
+  rules:
+    - id: zerolog_header
+      pattern: builtin.zerolog_header
+      emit:
+        message: body
+        time: {from: clock}
+        severity:
+          from: level
+          map: {TRC: trace, DBG: debug, INF: info, WRN: warn, ERR: error, FTL: fatal, PNC: fatal}
+          required: true
+    - include: builtin.nginx_common
+  fallback: raw
+builtin.node_common:
+  rules:
+    - id: pino
+      pattern: builtin.pino_pretty
+      emit:
+        message: body
+        severity: {from: level, required: true}
+        fields: {process: process}
+    - id: morgan
+      pattern: builtin.node_http
+      emit:
+        message: raw
+        severity:
+          from: status
+          ranges: {"400..499": warn, "500..599": error}
+          default: info
+        fields:
+          method: method
+          path: path
+          response_code: status
+          duration_ms: duration
+          bytes: {from: bytes, omit: '-'}
+  fallback: raw
+builtin.haproxy_common:
+  rules:
+    - id: haproxy_notice
+      pattern: builtin.haproxy_notice
+      emit:
+        message: body
+        severity: {from: level, required: true}
+        fields: {pid: pid}
+    - id: haproxy_http
+      pattern: builtin.haproxy_http
+      emit:
+        message: raw
+        severity:
+          from: cols.5
+          ranges: {"400..499": warn, "500..599": error}
+          default: info
+        fields:
+          client: cols.0
+          frontend: cols.2
+          backend: cols.3
+          request_time: timers.0
+          queue_time: timers.1
+          connect_time: timers.2
+          response_time: timers.3
+          total_time: timers.4
+          response_code: cols.5
+          bytes: cols.6
+          method: method
+          path: path
+          protocol: protocol
+  fallback: raw
+builtin.nginx_common:
+  rules:
+    - id: nginx_access
+      pattern: builtin.nginx_access
+      emit:
+        message: raw
+        time: {from: clock}
+        severity:
+          from: status
+          ranges: {"200..399": info, "400..499": warn, "500..599": error}
+        fields:
+          remote_addr: address
+          user: {from: user, omit: '-'}
+          method: method
+          path: path
+          protocol: protocol
+          response_code: status
+          bytes_sent: {from: tail.0, omit: '-'}
+          referer: {from: tail.1, omit: '-'}
+          user_agent: {from: tail.2, omit: '-'}
+          router: {from: tail.4, omit: '-'}
+    - id: nginx_error
+      pattern: builtin.nginx_error
+      emit:
+        message: {from: [summary, body]}
+        severity: {from: level, required: true}
+        fields: {pid: pid, thread: thread, client: client, server: server}
+  fallback: raw
+builtin.postgres_common:
+  rules:
+    - id: pg_record
+      pattern: builtin.pg_record
+      emit:
+        time: {from: clock}
+        severity:
+          from: tag
+          map: {LOG: info, ERROR: error, FATAL: fatal, WARNING: warn, DEBUG: debug, NOTICE: notice, INFO: info, PANIC: fatal}
+        message: body
+        fields: {pid: pid, duration: duration}
+        detail:
+          - pattern: builtin.pg_record
+            when: 'same(pid, head.pid) && (tag = DETAIL || tag = HINT || tag = STATEMENT || tag = CONTEXT || tag = QUERY || tag = LOCATION || tag = BACKTRACE)'
+            message: body
+  fallback: raw
+builtin.klog_common:
+  rules:
+    - id: klog_block
+      pattern: builtin.klog_block
+      subject: event
+      emit:
+        message: body
+        severity: {from: marker, map: {I: info, W: warn, E: error, F: fatal}}
+        fields: {err: {from: err, required: true}}
+    - id: klog_raw_block
+      pattern: builtin.klog_payload
+      when: 'payload = "* err=<"'
+      retry_when: '!joined && payload = "* err=<"'
+      emit:
+        message: payload
+        severity: {from: marker, map: {I: info, W: warn, E: error, F: fatal}}
+    - id: klog_header
+      pattern: builtin.klog_line
+      retry_when: '!joined && payload != "* err=<"'
+      emit:
+        message: {from: [body, tags.msg, payload]}
+        severity: {from: marker, map: {I: info, W: warn, E: error, F: fatal}}
+        fields: {from: tags, file: file, line: line}
+  fallback: raw
+builtin.auto_common:
+  prefer: last_match
+  rules:
+    - include: builtin.spring_common
+    - include: builtin.postgres_common
+    - include: builtin.klog_common
+    - include: builtin.nats_common
+    - {include: builtin.go_common, except: [go_pairs]}
+    - include: builtin.haproxy_common
+    - include: builtin.node_common
+    - include: builtin.envoy_common
+    - include: builtin.nginx_common
+    - include: builtin.redis_common
+    - include: builtin.varnish_common
+    - include: builtin.nextjs_common
+    - {include: builtin.istio_common, except: [extended, standard, component, bracketed]}
+    - {include: builtin.zerolog_common, except: [nginx_access, nginx_error]}
+    - {include: builtin.go_common, except: [go_console]}
+  fallback: raw

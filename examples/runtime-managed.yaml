@@ -1,0 +1,153 @@
+# Match the container to its console layout. Replace these four names locally.
+parse:
+  multiline:
+    rules:
+      - {match: {container: jvm}, mode: java}
+      - {match: {container: jul}, mode: timestamp}
+      - {match: {container: dotnet}, use: simple_console}
+      - {match: {container: serilog}, mode: timestamp}
+  text:
+    rules:
+      - {match: {container: jvm}, use: jvm}
+      - {match: {container: jul}, use: jul}
+      - {match: {container: dotnet}, use: dotnet}
+      - {match: {container: serilog}, use: serilog}
+  library:
+    version: 1
+    patterns:
+      jvm_console:
+        view: ansi
+        scan:
+          - choice:
+              - timestamp: {layout: '%H:%M:%S.%f'}
+              - timestamp: {layout: '%H:%M:%S,%f'}
+              - timestamp: {layout: '%Y-%m-%d %H:%M:%S,%f'}
+          - space: {}
+          - literal: '['
+          - until: {as: thread, delimiter: ']', min: 1}
+          - space: {}
+          - word: {as: level}
+          - space: {}
+          - until: {as: logger, delimiter: ' ', min: 1}
+          - space: {min: 0}
+          - choice:
+              - literal: '- '
+              - literal: '-- '
+              - [{literal: '-'}, {until: {as: context, delimiter: '- ', min: 1}}]
+          - rest: {as: body}
+      # English SimpleFormatter with a source line followed by LEVEL: message.
+      jul:
+        scan:
+          - timestamp: {layout: '%b'}
+          - space: {}
+          - unsigned: {max: 2}
+          - literal: ', '
+          - unsigned: {min: 4, max: 4}
+          - space: {}
+          - unsigned: {max: 2}
+          - literal: ':'
+          - unsigned: {min: 2, max: 2}
+          - literal: ':'
+          - unsigned: {min: 2, max: 2}
+          - optional: [{literal: '.'}, {unsigned: {max: 9}}]
+          - space: {}
+          - choice: [{literal: AM}, {literal: PM}]
+          - space: {}
+          - until: {as: origin, delimiter: "\n", min: 1}
+          - word: {as: level}
+          - literal: ': '
+          - rest: {as: body}
+      simple_console:
+        view: ansi
+        scan:
+          - optional: [{timestamp: {layout: '%H:%M:%S'}}, {space: {}}]
+          - word: {as: level}
+          - literal: ': '
+          - until: {as: category, delimiter: '[', min: 1}
+          - unsigned: {as: event_id}
+          - literal: ']'
+          - space: {min: 0}
+          - optional: [{optional: [{literal: "\r"}]}, {literal: "\n      "}]
+          - rest: {as: body}
+        require: 'level = trce || level = dbug || level = info || level = warn || level = fail || level = crit'
+      serilog:
+        view: ansi
+        scan:
+          - literal: '['
+          - timestamp: {layout: '%H:%M:%S'}
+          - space: {}
+          - word: {as: level}
+          - literal: '] '
+          - rest: {as: body}
+      structured:
+        scan: [{json: {as: obj}}]
+    joins:
+      simple_console:
+        rules:
+          - {pattern: simple_console, action: start}
+          - {when: 'open && indented', action: append}
+        fallback: single
+    formats:
+      jvm:
+        rules:
+          - {parser: spring}
+          - pattern: jvm_console
+            emit:
+              message: body
+              severity: {from: level, required: true}
+              fields: {thread: thread, logger: logger, context: context}
+        fallback: raw
+      jul:
+        rules:
+          - pattern: jul
+            subject: event
+            emit:
+              message: body
+              severity:
+                from: level
+                map: {SEVERE: error, WARNING: warn, INFO: info, CONFIG: debug, FINE: debug, FINER: trace, FINEST: trace}
+                required: true
+              fields: {source: {call: rtrim, from: origin}}
+        fallback: raw
+      dotnet:
+        json: explicit
+        rules:
+          - pattern: structured
+            subject: event
+            emit:
+              message: {from: obj.Message, consume: true}
+              severity: {from: obj.LogLevel, consume: true}
+              time: {from: obj.Timestamp, layout: rfc3339, consume: true}
+              fields: {from: obj}
+          - pattern: simple_console
+            subject: event
+            emit:
+              message: body
+              severity:
+                from: level
+                map: {trce: trace, dbug: debug, info: info, warn: warn, fail: error, crit: fatal}
+              fields: {category: category, event_id: event_id}
+        fallback: raw
+      serilog:
+        json: explicit
+        rules:
+          - pattern: structured
+            subject: event
+            emit:
+              message: {from: obj, keys: ['@m', '@mt'], consume: true, required: true}
+              severity:
+                from: obj
+                keys: ['@l']
+                consume: true
+                default: info
+                map: {Verbose: trace, Debug: debug, Information: info, Warning: warn, Error: error, Fatal: fatal}
+              time: {from: obj, keys: ['@t'], layout: rfc3339, consume: true}
+              fields: {from: obj}
+          - pattern: serilog
+            emit:
+              message: body
+              severity:
+                from: level
+                map: {VRB: trace, DBG: debug, INF: info, WRN: warn, ERR: error, FTL: fatal}
+                required: true
+        fallback: raw

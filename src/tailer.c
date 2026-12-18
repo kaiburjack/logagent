@@ -8,6 +8,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include "join.h"
 #include "log.h"
 #include "phase.h"
 #include "text.h"
@@ -19,6 +20,7 @@ bool tailer_init(tailer *t, size_t read_chunk, size_t max_line_bytes, size_t max
                  tailer_emit_fn emit, void *emit_ud)
 {
     memset(t, 0, sizeof(*t));
+    arena_init(&t->join_scratch, 16384);
     t->closing_pi       = -1;
     t->read_chunk       = read_chunk;
     t->max_line_bytes   = max_line_bytes;
@@ -144,12 +146,14 @@ void tailer_rest(tailer *t)
         t->chunk_rested = true;
         return;
     }
+    arena_free(&t->join_scratch);
     free(t->chunk);
     t->chunk = nullptr;
 }
 
 void tailer_free(tailer *t)
 {
+    arena_free(&t->join_scratch);
     workload_clear(t);
     free(t->chunk);
     t->chunk = nullptr;
@@ -172,6 +176,7 @@ static bool emit_entry(tailer *t, entry *e)
         e->msg_len   = t->max_record_bytes;
         e->truncated = true;
         e->logfmt    = nullptr;
+        e->captures  = nullptr;
     }
     if (e->line_count == 0)
         e->line_count = 1;
@@ -229,6 +234,7 @@ static bool flush_group(tailer *t, source *src)
         .msg_len     = src->joined.len,
         .truncated   = src->join_truncated,
         .reassembled = src->join_reassembled,
+        .malformed   = src->join_malformed,
         .joined      = src->join_lines > 1,
         .line_count  = src->join_lines,
     };
@@ -236,6 +242,8 @@ static bool flush_group(tailer *t, source *src)
         return false;
 
     src->join_active = false;
+    if (src->join_named)
+        join_closed(src);
     src->join_lines  = 0;
     buf_reset(&src->joined);
     buf_shrink(&src->joined, 2 * e.msg_len);
@@ -263,6 +271,7 @@ static bool group_open(source *src, const entry *e)
         return false;
 
     src->join_first_len    = e->msg_len;
+    src->join_panic        = ML_PANIC_UNCHECKED;
     src->join_start_offset = e->start_offset;
     src->join_ts_ns        = e->ts_ns;
     src->join_end_offset  = e->end_offset;
@@ -272,6 +281,8 @@ static bool group_open(source *src, const entry *e)
     src->join_reassembled = e->reassembled;
     src->join_mode        = (uint8_t)src->ml_rule->mode;
     src->join_pattern_hash = src->ml_rule->pattern_hash;
+    src->join_named       = src->ml_rule->program != nullptr;
+    src->join_malformed   = src->join_named && e->malformed;
     src->join_python      = src->join_mode == ML_AUTO && multiline_python_header(e->msg, e->msg_len);
     src->join_active      = true;
     src->join_deadline_ms = JOIN_DEADLINE_PENDING;
@@ -301,21 +312,34 @@ static bool group_at_caps(const tailer *t, const source *src, const multiline_ru
            src->joined.len >= t->max_record_bytes;
 }
 
-static bool same_boundaries(const source *src, const multiline_rule *r)
+static bool same_boundaries(source *src, const multiline_rule *r)
 {
-    return r && src->join_mode == r->mode &&
-           (r->mode != ML_PATTERN || src->join_pattern_hash == r->pattern_hash);
+    return r && src->join_mode == r->mode && src->join_named == (r->program != nullptr) &&
+           src->join_pattern_hash == r->pattern_hash && (!r->program || join_matches(src, r));
 }
 
 void tailer_refresh_group(tailer *t, source *src)
 {
-    // Rules can change while a file is idle. A rescan isn't new activity.
-    if (!src->join_active || !src->join_deadline_ms)
+    // The watcher's initial scan restores selections before installing the
+    // rule lookup. Defer validation until we can actually resolve a program.
+    if (!src->join_active && src->join && t->rule && !join_matches(src, rule_for(t, src)))
+        join_forget(src);
+    if (!src->join_active || (!src->join_deadline_ms && !src->join))
         return;
     const multiline_rule *r = rule_for(t, src);
-    src->join_deadline_ms = !same_boundaries(src, r) || group_at_caps(t, src, r)
-                                ? 0
-                                : src->join_last_ms + r->flush_timeout_ms;
+    // A group due immediately can wait on a full sink through many reloads.
+    // Refresh its program reference even then. If the boundaries changed,
+    // flushing needs only the buffered bytes.
+    if (!same_boundaries(src, r)) {
+        src->join_deadline_ms = 0;
+        if (src->join)
+            join_forget(src);
+    } else if (src->join_deadline_ms) {
+        // A rescan isn't new activity.
+        src->join_deadline_ms = group_at_caps(t, src, r)
+                                    ? 0
+                                    : src->join_last_ms + r->flush_timeout_ms;
+    }
 }
 
 static bool group_open_capped(tailer *t, source *src, entry *e, const multiline_rule *r)
@@ -330,6 +354,38 @@ static bool group_open_capped(tailer *t, source *src, entry *e, const multiline_
 static bool continue_group(tailer *t, source *src, entry *e, const multiline_rule *r,
                            multiline_action act);
 
+static bool deliver_program(tailer *t, source *src, entry *e, const multiline_rule *r)
+{
+    if (src->join_active && src->join_stream != e->stream && !flush_group(t, src))
+        return false;
+    src->ml_rule = r;
+    join_decision d;
+    size_t limit = r->max_bytes ? LA_MIN(r->max_bytes, t->max_record_bytes) : t->max_record_bytes;
+    if (!join_decide(r, e, &t->join_scratch, limit, &d))
+        return false;
+    bool had_group = src->join_active;
+    bool ok;
+    if (d.action == ML_SINGLE || d.action == ML_START) {
+        if (!flush_group(t, src))
+            return false;
+        if (d.action == ML_SINGLE) {
+            e->captures = d.captures;
+            ok = emit_entry(t, e);
+        } else {
+            ok = group_open_capped(t, src, e, r);
+        }
+    } else if (had_group) {
+        ok = continue_group(t, src, e, r, d.action);
+    } else {
+        ok = group_open_capped(t, src, e, r);
+    }
+    if (ok)
+        join_accept(r, e, &d, had_group);
+    else if (had_group && !src->join_active)
+        join_retry(e, &d);
+    return ok;
+}
+
 static bool deliver(tailer *t, source *src, entry *e)
 {
     const multiline_rule *r = rule_for(t, src);
@@ -337,6 +393,13 @@ static bool deliver(tailer *t, source *src, entry *e)
     // because more input was already waiting or the sink was full.
     if (src->join_active && !same_boundaries(src, r) && !flush_group(t, src))
         return false;
+
+    if (src->join && (!r || !r->program || (r->single && !join_matches(src, r))))
+        join_forget(src);
+    if (r && (r->mode == ML_AUTO || r->program) && multiline_single(r, e->msg, e->msg_len))
+        return flush_group(t, src) && emit_entry(t, e);
+    if (r && r->program)
+        return deliver_program(t, src, e, r);
 
     multiline_mode mode = r ? r->mode : ML_NONE;
     if (mode == ML_AUTO) {
@@ -352,25 +415,11 @@ static bool deliver(tailer *t, source *src, entry *e)
         }
         uint8_t *lock = &src->ml_auto[e->stream == LOG_STREAM_STDERR ? 1 : 0];
         if (*lock == 0 && !e->malformed && !(e->msg_len && e->msg[0] == '{')) {
-            if (multiline_node_evidence(e->msg, e->msg_len))
-                *lock = 2;
-            else if (multiline_postgres_evidence(e->msg, e->msg_len))
-                *lock = 5;
-            else if (multiline_leads_timestamp(e->msg, e->msg_len))
-                *lock = 1;
-            else if (multiline_klog_evidence(e->msg, e->msg_len))
-                *lock = 3;
-            else if (multiline_go_evidence(e->msg, e->msg_len))
-                *lock = 4;
+            *lock = multiline_detect(e->msg, e->msg_len);
             if (*lock)
                 src->ml_auto_at[e->stream == LOG_STREAM_STDERR ? 1 : 0] = e->start_offset;
         }
-        mode = *lock == 1   ? ML_TIMESTAMP
-               : *lock == 2 ? ML_NODE
-               : *lock == 3 ? ML_INDENTED
-               : *lock == 4 ? ML_GO
-               : *lock == 5 ? ML_POSTGRES
-                            : ML_NONE;
+        mode = multiline_detected_mode(*lock);
         if (mode == ML_NONE && !e->malformed && e->msg_len &&
             (e->msg[0] == 'T' || e->msg[0] == ' ') && multiline_python_header(e->msg, e->msg_len))
             mode = ML_PYTHON;
@@ -410,8 +459,9 @@ static bool deliver(tailer *t, source *src, entry *e)
     const char *first = src->join_active ? (src->joined.len ? src->joined.p : "") : nullptr;
     size_t first_len = mode == ML_PYTHON ? src->joined.len : src->join_first_len;
     multiline_action act = r->mode == ML_AUTO
-        ? multiline_classify_auto(mode, first, first_len, src->joined.len, e->msg, e->msg_len)
-        : multiline_classify(r, first, first_len, e->msg, e->msg_len);
+        ? multiline_classify_auto_cached(mode, first, first_len, src->joined.len, e->msg,
+                                         e->msg_len, &src->join_panic)
+        : multiline_classify_cached(r, first, first_len, e->msg, e->msg_len, &src->join_panic);
     if (act == ML_START || act == ML_SINGLE) {
         if (!flush_group(t, src))
             return false;
@@ -478,7 +528,7 @@ bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms)
         return true;
     if (now_ms < src->join_deadline_ms)
         return true;
-    if (src->pending.len && mem_find(src->pending.p, '\n', src->pending.len))
+    if (src->pending.len && !src->pending_open && mem_find(src->pending.p, '\n', src->pending.len))
         return true;
     if (src->fd >= 0 && !src->excluded && (src->maybe_more || !src->eof))
         return true;
@@ -772,12 +822,18 @@ static bool split_lines(tailer *t, source *src, const char *base, size_t len, ui
 
 static bool process_pending(tailer *t, source *src)
 {
+    // A successful split leaves only an unterminated line. A blocked one
+    // can leave complete lines too, and must retry them before the next read.
+    if (src->pending.len && src->pending_open && !src->skipping &&
+        src->pending.len <= t->max_line_bytes)
+        return true;
     size_t done;
     bool   ok = split_lines(t, src, src->pending.p, src->pending.len,
                             src->read_offset - src->pending.len, &done);
     if (done > 0)
         buf_consume(&src->pending, done);
 
+    src->pending_open = ok && src->pending.len != 0;
     buf_shrink(&src->pending, PENDING_KEEP);
 
     return ok;
@@ -940,6 +996,8 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
                 src->maybe_more = false;
                 return consumed;
             }
+            // Only the newly read bytes can introduce a newline.
+            src->pending_open = !nl;
         }
 
         uint64_t at = src->read_offset;
@@ -969,11 +1027,14 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
         size_t done;
         bool   ok   = split_lines(t, src, t->chunk + pos, (size_t)n - pos, at + pos, &done);
         size_t rest = (size_t)n - pos - done;
-        if (rest > 0 && buf_append(&src->pending, t->chunk + pos + done, rest) != 0) {
-            log_error("out of memory buffering %s", src->path);
-            unread(src, rest);
-            src->maybe_more = false;
-            return consumed;
+        if (rest > 0) {
+            if (buf_append(&src->pending, t->chunk + pos + done, rest) != 0) {
+                log_error("out of memory buffering %s", src->path);
+                unread(src, rest);
+                src->maybe_more = false;
+                return consumed;
+            }
+            src->pending_open = ok;
         }
         if (!ok) {
             *blocked = true;
@@ -1048,6 +1109,7 @@ static bool finish_file(tailer *t, source *src)
             arm_group_timer(src);
             metric_inc(tm(t, src, TM_LINES));
             buf_reset(&src->pending);
+            src->pending_open = false;
         }
     }
     if (src->skipping && !paused(src)) {
@@ -1067,6 +1129,7 @@ bool tailer_flush(tailer *t, source *src)
     settle(src);
     if (paused(src)) {
         buf_reset(&src->pending);
+        src->pending_open = false;
         src->skipping = false;
         for (int pi = 0; pi < 2; pi++) {
             src->partial_active[pi]    = false;

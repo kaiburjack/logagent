@@ -1027,6 +1027,126 @@ static void test_logconfig_rebinds_multiline_limits(void)
     config_logconfig_free(doc);
 }
 
+static void test_custom_selector_precedence(void)
+{
+    rig r;
+    fake_cache cache = { .label_key = "type", .label_value = "web" };
+    if (!rig_up(&r,
+        "parse:\n"
+        "  text:\n"
+        "    format: 'DEFAULT {message}'\n"
+        "    rules:\n"
+        "      - {match: {label: 'type=web'}, format: 'APP {level} {message}'}\n"
+        "      - {match: {container: app}, format: 'APP {message}'}\n"
+        "  multiline:\n"
+        "    rules: [{match: {container: app}, start: 'APP *', single: 'AUDIT *'}]\n", &cache))
+        return;
+    source src = { .pod = ID };
+    entry e = { .src = &src, .msg = "APP warn low", .msg_len = 12 };
+    parsed_line pl;
+    CHECK(pipeline_accept_file(r.pipe, &ID) == FILTER_UNKNOWN);
+    cache.known = true;
+    cache.generation++;
+    CHECK(pipeline_accept_file(r.pipe, &ID) == FILTER_ACCEPT);
+    (void)pipeline_preview(r.pipe, &e, &pl);
+    CHECK_MEM(pl.msg, pl.msg_len, "low");
+    CHECK(pl.severity == LOG_SEV_WARN);
+    cache.label_value = "database";
+    cache.generation++;
+    (void)pipeline_preview(r.pipe, &e, &pl);
+    CHECK_MEM(pl.msg, pl.msg_len, "warn low");
+    CHECK(pl.severity == LOG_SEV_UNKNOWN);
+
+    char err[CONFIG_ERROR_MAX] = "";
+    static const char *const modes[] = { "none", "auto" };
+    for (size_t i = 0; i < _Countof(modes); i++) {
+        char doc[320];
+        snprintf(doc, sizeof(doc),
+                 "version: 1\ntext: [{match: {container: app}, mode: %s}]\n"
+                 "multiline: [{match: {container: app}, mode: %s}]\n", modes[i], modes[i]);
+        config_logconfig *lc = config_logconfig_parse(r.cfg, doc, strlen(doc), err, sizeof(err));
+        CHECK(lc && pipeline_set_logconfig(r.pipe, lc));
+        if (!lc)
+            continue;
+        (void)pipeline_preview(r.pipe, &e, &pl);
+        CHECK_MEM(pl.msg, pl.msg_len, i ? "warn low" : "APP warn low");
+        const multiline_rule *ml = pipeline_multiline(r.pipe, &src);
+        CHECK(ml && ml->mode == (i ? ML_PATTERN : ML_NONE));
+        CHECK(ml && !!ml->single == !!i);
+        cache.known = false;
+        cache.generation++;
+        CHECK(pipeline_accept_file(r.pipe, &ID) == (i ? FILTER_UNKNOWN : FILTER_ACCEPT));
+        cache.known = true;
+        cache.generation++;
+        CHECK(pipeline_set_logconfig(r.pipe, nullptr));
+        config_logconfig_free(lc);
+    }
+    const char *invalid[] = {
+        "text: [{match: {container: app}, mode: none, format: '{message}'}]",
+        "text: [{match: {container: app}, use: builtin.none}]",
+        "multiline: [{match: {container: app}, mode: java, single: '*'}]",
+        "multiline: [{match: {container: app}, use: builtin.none}]",
+        "library: {version: 1}"
+    };
+    for (size_t i = 0; i < _Countof(invalid); i++) {
+        char doc[256];
+        snprintf(doc, sizeof(doc), "version: 1\n%s\n", invalid[i]);
+        config_logconfig *lc = config_logconfig_parse(r.cfg, doc, strlen(doc), err, sizeof(err));
+        CHECK(!lc);
+        config_logconfig_free(lc);
+    }
+    rig_down(&r);
+}
+
+static void test_rejected_entries_keep_parser_preference(void)
+{
+    static const char *const modes[] = {
+        "parse: {text: {default: auto}}\n",
+        "parse: {text: {use: builtin.auto}}\n",
+    };
+    for (size_t i = 0; i < _Countof(modes); i++) {
+        rig r;
+        if (!rig_up(&r, modes[i], nullptr))
+            continue;
+        source *src = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 8);
+        CHECK(src != nullptr);
+        if (src) {
+            uint64_t seq[8] = { 0 };
+            for (unsigned j = 0; j < _Countof(seq); j++)
+                CHECK(source_track(src, j + 1, &seq[j]));
+            CHECK(source_ring_full(src));
+            const char *line = "[14:31:09.123] TRACE (7 on edge): receiving";
+            CHECK(!emit_line(r.pipe, src, 20, line));
+            CHECK_U64(src->text_memo[0], TEXT_NONE);
+            CHECK_U64(src->format_hint[0], 0);
+            for (unsigned j = 0; j < _Countof(seq); j++)
+                source_ack(src, seq[j]);
+            CHECK(emit_line(r.pipe, src, 20, line));
+            CHECK(i ? src->format_hint[0] != 0 : src->text_memo[0] == TEXT_NODE);
+            CHECK_U64(src->safe_offset, 20);
+            // Repeat with a full sink and a nonempty preference.
+            sink out = { 0 };
+            CHECK(sink_init(&out, "stdout", &keeps, 8, 1));
+            sink *sinks[] = { &out };
+            pipeline_configure(r.pipe, r.cfg, sinks, 1);
+            CHECK(emit_line(r.pipe, src, 30, line));
+            CHECK(!sink_accepts(&out));
+            uint16_t before = src->format_hint[0];
+            CHECK(!emit_line(r.pipe, src, 40, "msg=hello level=info"));
+            CHECK_U64(src->format_hint[0], before);
+            CHECK_U64(src->text_memo[0], i ? TEXT_NONE : TEXT_NODE);
+            record_release(rqueue_pop(&out.q));
+            CHECK(emit_line(r.pipe, src, 40, "msg=hello level=info"));
+            CHECK(i ? src->format_hint[0] != before : src->text_memo[0] == TEXT_LOGFMT);
+            record_release(rqueue_pop(&out.q));
+            CHECK_U64(src->safe_offset, 40);
+            sink_destroy(&out);
+            source_release(src);
+        }
+        rig_down(&r);
+    }
+}
+
 static void test_only_effective_parser_waits_for_metadata(void)
 {
     rig r;
@@ -1394,6 +1514,9 @@ void suite_matching(void)
 {
     arena_init(&g_arena, 32 * 1024);
     test_run("matching/logconfig-rebinds-multiline-limits", test_logconfig_rebinds_multiline_limits);
+    test_run("matching/custom-selector-precedence", test_custom_selector_precedence);
+    test_run("matching/rejected-entries-keep-preference",
+             test_rejected_entries_keep_parser_preference);
     test_run("matching/text-for-meta-honors-labels", test_text_for_meta_honors_labels);
     test_run("matching/only-effective-parser-waits-for-metadata",
              test_only_effective_parser_waits_for_metadata);

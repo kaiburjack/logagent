@@ -61,7 +61,7 @@ typedef struct {
     uint8_t     count;
 } parse_role_slot;
 
-typedef struct {
+typedef struct json_parse_config {
     bool enabled;
 
     const char *severity_keys[PARSE_MAX_KEYS];

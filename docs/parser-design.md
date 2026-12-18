@@ -1,13 +1,18 @@
 # Configurable log parsing and multiline joining
 
-**Design proposal for review.** The examples describe a proposed configuration language.
-The agent at `21c0eb4` still uses the [existing configuration](config.md#parsing-lines-that-are-not-json).
+**Implementation status.** Version 1 is opt-in through the agent's local configuration.
+All seven YAML examples below run in the event tests. See [configuration](config.md),
+[scanners](scan.md), [formats](format.md) and [joins](join.md) for the operator reference.
+The compiler strategy and acceptance tests below include remaining migration targets.
 
-## Recommendation
+## Overview
 
-Ship the current formats as editable definitions. Let an operator copy a definition, change
-a field, add a boundary or replace the whole detection order. Keep the existing names and
-defaults so a cluster can upgrade without changing its configuration.
+Existing modes keep their native implementation and defaults. An operator can copy a
+definition, change a field, add a boundary or replace the detection order. The compatibility
+definitions still call native parsers and probes for some cases. The editable
+`*_common` formats cover a narrower set of layouts using only scanner and projection
+operations. Replacing the remaining native policies depends on parity and performance
+measurements for each preset.
 
 Use one library of **patterns** and two ordered programs. A **join** program decides which
 application lines form an event. A **format** program emits the message, timestamp, severity
@@ -17,13 +22,13 @@ can consume those same pairs.
 
 The engine owns CRI framing, file order, stream isolation, memory limits, timeout handling,
 backpressure, acknowledgements and checkpoints. Rules choose event boundaries within those
-constraints. The implementation target is a bounded instruction interpreter in C with
+constraints. The compiler builds bounded instruction sequences in C with
 specialized scanners. There is no runtime code generation.
 
 ## Start with one pattern
 
 Most users should never have to declare a library. Keep `mode: istio` for a standard
-Istio sidecar. For a service that writes `[WARN] upstream slow`, the proposed configuration
+Istio sidecar. For a service that writes `[WARN] upstream slow`, the configuration
 for extracting a level and a message is one line under `parse`.
 
 ```yaml
@@ -72,20 +77,19 @@ parse:
   both and over a named join program, before any mode selection. It leaves remembered
   state unchanged. A lone `single` augments the inherited policy.
 - Lower the templates into literal, delimiter and remainder scans, conversion tests
-  and projections. Lower boundary globs into ordered actions. Intern each result as
-  an anonymous program. For the Java rule above, the expansion is the
-  [named Java example](#what-an-operator-can-change). Both spellings must produce
-  identical decisions and cost the same per record.
+  and projections. Identical templates and boundary globs share compiled plans.
+  The [named Java example](#what-an-operator-can-change) illustrates how to express
+  the same boundary using an ordered rule.
 
-The proposed validation tool can print a short form's expanded YAML. To add alternatives,
-change quoting or introduce state, copy that output and edit only the relevant rules.
-There is a single compiler and runtime for both forms.
+Use `--explain-parse` to inspect the compiled program and `--parser-presets` to get
+editable YAML. Use `--trace-parse` on sanitized CRI fixtures to inspect boundaries and
+events before redaction.
 
 ## Named programs
 
-Each YAML block is an independent proposal using the current YAML subset. `parse.library`
-holds definitions. A file rule selects a named program with `use`. The current `mode` field
-selects a shipped definition and remains supported. Use at most one of `mode`, `use` and
+Each YAML block is an independent configuration. `parse.library` holds definitions.
+A file rule selects a named program with `use` or a native mode with `mode`.
+Use at most one of `mode`, `use` and
 `format` in a file rule. At the top level, `default` takes the place of `mode`.
 
 ### Istio startup, access logs and stack traces
@@ -223,10 +227,9 @@ The full preset also needs alternatives for the other prefixes and pgpool.
 ## What an operator can change
 
 A library has three namespaces, `patterns`, `joins` and `formats`. Version 1 reserves
-`builtin.*` in each. Ship the source YAML for every preset with the release. Generate
-read-only tables at build time with the same binder and compiler that load custom YAML.
-Check in CI that compiling the published YAML at runtime produces the same canonical plans.
-No special dispatch based on the spelling of a preset is allowed.
+`builtin.*` in each. The binary embeds the [preset YAML](../src/presets/formats.yaml)
+at build time. References to presets use the same binder and compiler as local
+definitions at configuration load. Unmodified configurations skip this work.
 
 For a small change, include a shipped pattern by name or splice a program's ordered rules
 with `include`. The latter expands at its position, without the included program's fallback.
@@ -427,7 +430,7 @@ Require an expansion with no opaque parser callbacks for each preset before reti
 C implementation. If a case cannot yet be expressed, add the missing reusable operation
 and differential tests first.
 
-## Compiler and runtime
+## Compiler and runtime targets
 
 1. **Bind at load or reload.** Extend [config.c](../src/config.c) to accept the library
    and program references. Resolve names by kind, expand includes, compile globs with
@@ -477,12 +480,10 @@ rescan with the same semantics. Cache failure as well as success for the current
 Store only stable offsets into owned group bytes across calls. Recompute any decoded value
 whose scratch storage has expired.
 
-Start with limits of 4,096 instructions per expanded program, 128 live capture slots,
-64 states, 16 nested references and 1 MiB of compiled custom tables per configuration.
-These are proposed ceilings, subject to measuring the largest shipped preset. Reject a
-definition that exceeds the hard budget with its path, location and cost. An optional
-optimization that does not fit can fall back to the bounded unfused plan. A bad reload
-leaves the previous generation active.
+Limits include 4,096 steps per expanded program, 128 capture slots per pattern,
+64 states, 16 nested references and 1 MiB of compiled parser tables per configuration.
+The table budget excludes the YAML tree and per-record scratch space. Failed alternatives
+release their temporary captures. A bad reload leaves the previous generation active.
 
 ### Reload, retries and recovery
 
@@ -501,9 +502,9 @@ and counters together, or roll them back together. If the preceding group has al
 been accepted, retry only the new line. Never advance the checkpoint past the earliest
 unacknowledged group or CRI fragment.
 
-Preserve the five saved auto codes, their evidence offsets and the current
-[`.voices` reader](../src/checkpoint.c). Store custom remembered modes in a separate,
-versioned sidecar keyed by the same file identity, stream, effective plan fingerprint
+The five saved auto codes, their evidence offsets and the existing
+[`.voices` reader](../src/checkpoint.c) remain in use. Custom remembered modes use
+a separate, versioned `.joins` file keyed by file identity, stream, effective plan fingerprint
 and evidence offset. Ignore stale or incompatible hints. Never persist pointers, compiled
 instruction numbers or captured log text. Reconstruct open groups by replay as today.
 
@@ -514,8 +515,10 @@ before activation. Do not silently substitute `auto`.
 
 ## Performance targets and acceptance tests
 
-These are **measurements of the existing C implementation**, taken on Linux arm64 with
-the dev toolchain. The proposed compiler has no measured results yet. Each cell below
+Run [parser-cpu.py](../tools/perf/drills/parser-cpu.py) to compare a previous binary
+with the current build using native modes, the custom Istio example above and 300
+additional selectors. The following **historical native measurements** were taken on
+Linux arm64 with the dev toolchain. Each cell below
 is a median of 12 runs per binary, one file of 200,000 proxy lines per run, in six
 A/B/B/A rounds using the `istio` and `logfmt` rows of
 [loki-cpu.py](../tools/perf/drills/loki-cpu.py). CPU includes user and system time

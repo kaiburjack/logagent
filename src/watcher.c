@@ -771,6 +771,7 @@ static void adopt_identity_of_the_log_it_was(source *src, const char *path);
 
 static void recall_voices(watcher *w, source *src, uint64_t offset)
 {
+    checkpoint_recall_join(w->cp, src);
     uint8_t  lock[2];
     uint64_t at[2];
     if (!checkpoint_voices(w->cp, src->dev, src->ino, src->birth_ns, lock, at))
@@ -2995,6 +2996,10 @@ void watcher_set_room(watcher *w, tailer_room_fn fn, void *ud)
 void watcher_set_multiline(watcher *w, tailer_rule_fn fn, void *ud)
 {
     tailer_set_multiline(&w->t, fn, ud);
+    // Validate selections restored in watcher_new before the first checkpoint.
+    for (uint32_t i = 0; i < w->count; i++)
+        if (w->sources[i]->join && !w->sources[i]->awaiting_rules)
+            tailer_refresh_group(&w->t, w->sources[i]);
 }
 
 void watcher_free(watcher *w)

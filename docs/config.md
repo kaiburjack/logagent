@@ -66,6 +66,7 @@ enrich:
   # namespaces: true                    # the namespaces' labels as well as the pods'
 
 parse:
+  # library: {version: 1}      # optional local patterns, joins and formats
   json:
     enabled: true
     lift_fields: true
@@ -159,8 +160,8 @@ differently from how it looks is worse than an error.
 
 ## Parsing lines that are not JSON
 
-Many workloads do not log JSON. `parse.text` names a container's line format, so the agent can
-lift a message, timestamp, severity and fields from it as it does from JSON:
+`parse.text` selects how to extract a message, timestamp, severity and fields from a
+container's logs. For a known format, select a built-in mode.
 
 ```yaml
 parse:
@@ -170,12 +171,31 @@ parse:
       - { match: { container: istio-proxy }, mode: istio }
 ```
 
-Rules are checked in order, and the first match wins. `default` covers the rest. A rule picks
-the parser for a whole file before any line is read. It can test the path and the pod's labels
+Rules are checked in order, and the first match wins. The top-level selection covers the
+remaining files. A rule picks the parser for a whole file. It can test the path and the pod's labels
 and annotations (from the pod cache), but not stream, severity or fields. With a pod cache,
 the file waits if a missing label could affect the choice. Without a pod cache, the agent
 skips label-dependent text rules and uses the next matching rule or the default. An explicit
-LogConfig parser other than `auto` takes precedence over these rules.
+LogConfig parser other than `auto` takes precedence over these rules. See
+[parser precedence](#parser-precedence) for the complete order.
+
+In the agent configuration, a file rule chooses one of `mode`, `format` or `use`.
+The top level takes `default` in place of `mode`. Use a [template](scan.md#templates)
+for a fixed header or `use` for a [named format](format.md). For example, an
+`app` line reading `APP WARN checkout | queue full` becomes a warning with
+`service=checkout` and message `queue full`.
+
+```yaml
+parse:
+  text:
+    rules:
+      - {match: {container: app}, format: 'APP {level} {service} | {message}'}
+      - {match: {container: istio-proxy}, use: builtin.istio_common}
+```
+
+The table below describes the native modes. The editable
+[`_common` programs](format.md#edit-and-verify-the-shipped-formats) implement
+common layouts with scan steps and can have narrower recognition rules.
 
 | mode | for | lifts |
 |---|---|---|
@@ -210,22 +230,26 @@ can name that field, and one rejects the whole request containing it.
 writes one. `5xx` becomes `ERROR`, `4xx` becomes `WARNING`, `2xx` and `3xx` become `INFO`.
 Otherwise every access line would show as "unknown".
 
-This mapping runs again at the end, for any record with lifted fields and no severity. A
-`level` or `severity` field that spells a level wins. Otherwise a `status` or `response_code`
+With default inference this mapping runs again for any application record with lifted fields
+and no severity. A `level` or `severity` field that spells a level wins. Otherwise a
+`status` or `response_code`
 of exactly three digits is mapped. So a JSON access log, such as Envoy's
 `accessLogEncoding: JSON` with `response_code` and no level, gets the same severity as its text
 form. Requiring three digits keeps durations and gRPC codes out.
 
 **A crash is fatal.** A record that starts like a Go runtime dump (`panic:`, `fatal error:`,
 `SIGQUIT:`) ships as `FATAL` if no parser read a level. With `go` joining, which `auto` locks
-onto at the first such head, the whole dump is one fatal record. Status codes and dump heads
-are the only cases where the agent infers a severity the application did not name. An
-[edit rule](#editing-fields) can set a missing severity, by stream or anything a match block
+onto at the first such head, the whole dump is one fatal record. A complete joined Python
+traceback can also supply a missing `ERROR` level. A named format's
+[`infer` list](format.md#detail-and-inference) replaces the default inference rules.
+Use `infer: []` to disable them. An [edit rule](#editing-fields) can set a
+missing severity, by stream or anything a match block
 tests, or replace one.
 
-**Nothing is ever dropped for failing to parse.** JSON is tried first, then the container's
-text mode. If neither recognises the line, it becomes the message. A parser that declines
-leaves the record untouched for the next one.
+**A parse failure keeps the raw message.** By default the agent tries a whole-event JSON
+object first, then the selected text parser. A named format can put JSON in its own
+rule order with [`json: explicit`](#json-lifting). A failed rule leaves no partial
+fields for the next rule. If none matches, the entire event stays intact.
 
 ## Match blocks
 
@@ -262,8 +286,11 @@ Where a block is evaluated decides what it may test:
 - **`routes`** run per record and can test everything.
 - **`input.include` / `input.exclude`** decide whether to open a file. A file has no `stream`,
   `min_severity`, `field` or `message`, so these are rejected at load time.
-- **`parse.multiline.rules`** run per line in the tailer, which cannot wait. They test only
-  path components.
+- **`parse.text.rules`** select a parser for a file and accept the same file-scoped
+  selectors as `input.include`. A program's conditions can then test each event.
+- **`parse.multiline.rules`** in the local file test only path components.
+  A pushed LogConfig's multiline selector may also use pod metadata. The
+  [join rules](join.md) themselves inspect each application line.
 
 ### Matching a workload
 
@@ -3270,19 +3297,37 @@ spec:
   routes:    [{sinks: [loki]}]
 ```
 
-Parser detection is per stream: lines are tried against the parsers, most specific first, and the
-winner is remembered. When it rejects a line, detection runs again, so a container that changes
-format is followed. Joining starts once a file shows a known shape: a timestamp-led line, a Node
-stack, a klog header, a PostgreSQL or pgpool line, or a Go runtime dump's `panic:` head. An explicit
-rule anywhere (a team's resource, the ConfigMap's `rules:`) beats `auto`. The ConfigMap's default
-does not, because a cluster-wide `auto` exists to replace it. A file nothing recognises ships plain
-messages, as with no configuration.
+### Parser precedence
 
-LogConfig multiline rules inherit the agent's `flush_timeout`, `max_lines` and `max_bytes`.
+Text parsing and multiline joining choose their rules independently. The agent
+checks the pushed LogConfig rules in priority order, then the local file rules.
+
+| First matching pushed rule | Effective parser or join |
+|---|---|
+| An explicit mode, including `none` | That pushed rule |
+| `auto` | The first matching local file rule, or pushed `auto` if none matches |
+| No matching pushed rule | The first matching local file rule, or the local top-level selection |
+
+A cluster-wide `auto` therefore supersedes a ConfigMap default. To retain a
+local template or named program for a container, select it in a matching
+`parse.text.rules` or `parse.multiline.rules` entry. The library, `format`,
+`use` and `single` are local configuration features. A LogConfig selects a
+mode and can supply its own pattern globs for multiline joining.
+
+In `auto` mode the agent tries parsers in order and remembers the winner per stream.
+When that parser rejects a line, detection runs again. Automatic joining starts once
+a file shows a known shape, such as a timestamp-led line, a Node stack, a klog header,
+a PostgreSQL or pgpool line, or a Go runtime dump's `panic:` head. Unrecognised
+lines ship as plain messages.
+
+LogConfig multiline rules inherit only the agent's default `flush_timeout`, `max_lines`
+and `max_bytes`. The local default's globs, `single` and named program stay local.
 When a LogConfig selects `auto`, a matching ConfigMap rule can set limits for just that
 container, even if it also selects `auto`.
 
-The control plane's side is configured under `control_plane.logconfigs`:
+### Watching LogConfigs
+
+Configure the control plane under `control_plane.logconfigs`.
 
 ```yaml
 control_plane:
@@ -3325,11 +3370,39 @@ sink the agent lacks or has edit rules a record has no room for.
 
 ## Parsing
 
+### Local parser library
+
+`parse.library.version: 1` enables three independent namespaces. A
+[pattern](scan.md) scans bytes into captures. A [join program](join.md)
+decides event boundaries after CRI fragment reassembly. A [format program](format.md)
+projects the finished event into a message, severity, time and fields. A join
+and a format can reuse the same pattern. Select them separately with
+`parse.multiline.use` and `parse.text.use`.
+
+The [runtime examples](runtime-formats.md) show how to select a format per
+container. See [parser coverage](parser-coverage.md) for native callbacks
+and [parser functions](parser-api.md) for conditions and projections that
+can inspect individual captures.
+
+Names starting with `builtin.` refer to shipped definitions. Use
+`logagent --parser-presets` to export editable copies under `preset.` names.
+The loader checks even unused local definitions, rejects cycles and unknown
+references and limits compiled parser tables to 1 MiB. See
+[testing a parser locally](#testing-a-parser-locally) before deploying a change.
+
 ### JSON lifting
 
-From a line that parses as a JSON object, the agent takes a timestamp, a severity and a message;
-everything else becomes a field. The timestamp overrides the CRI one: the application knows better
-than the runtime.
+With `parse.json.enabled: true` (the default), a complete event that parses as
+a JSON object normally goes through JSON lifting before text rules. This also
+applies to templates and `mode: none`. The agent takes a timestamp, a severity
+and a message, then lifts the remaining members as fields.
+
+To match JSON at a specific point in a named format, set `json: explicit`
+on that format and add a [JSON scan](scan.md#map-and-token-steps) to a rule.
+Use `subject: event` when the object can span multiple lines. Only that
+program's own rules then decide which members to project or consume. Turning
+off `parse.json.enabled` disables both automatic object lifting and explicit
+JSON scans. The key selection rules below describe automatic lifting.
 
 ```
 {"time":"2026-08-21T10:11:12Z","level":"error","msg":"disk full","disk":"/dev/sda","pct":97}
@@ -3396,6 +3469,12 @@ carries and which became labels, so the mask covers a field at any position.
 A stack trace is one event the runtime wrote as forty lines. As forty records it is forty rows in
 Loki, unreadable in both backends.
 
+The agent starts with `default: none`. Choose a built-in mode below, set
+boundary globs, or select a [named join program](join.md#group-a-report) with
+`use`. Local file rules inherit the default settings. A rule that selects a
+different mode or supplies its own boundaries replaces the inherited join
+program. [Pushed rules](#parser-precedence) have separate precedence.
+
 | mode | joins |
 |---|---|
 | `none` | nothing (default) |
@@ -3430,7 +3509,12 @@ other level was parsed. A second independent traceback starts a new record.
 Single-line JSON objects normally ship on their own, even when indented. A tabbed value
 inside a klog block in `auto` mode and a dictionary shown as source code in a Python
 traceback stay with their record. In `pattern` mode your globs decide the boundaries.
+A named join program applies its own ordered rules, including to JSON lines.
+Without an explicit mode, either `start` or `continuation` selects `pattern`.
 Setting either glob in a rule replaces the inherited pair. If both are set, `start` wins.
+An optional local `single` glob takes priority over all of these rules. A
+matching line closes any open group and ships separately without changing
+the stream's remembered mode.
 
 There is no regex engine, on purpose: a lot of code with pathological backtracking, run once per
 line on every node. A glob that would cost more than a few line reads to backtrack (`*aaa…ab`
@@ -3441,8 +3525,8 @@ that matters:
 ```yaml
 parse:
   multiline:
-    default: pattern
     start: "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*"
+    single: 'AUDIT *'
 ```
 
 A group closes at the next line that starts one, or by `flush_timeout` when the container falls
@@ -4427,6 +4511,12 @@ A reload is all-or-nothing. The new file is parsed and validated separately firs
 the running configuration stays as it is, and the error names the line. File positions and open
 descriptors are never disturbed.
 
+Local parser definitions and their selectors can change on reload. A changed
+join boundary closes the old group before the next line. A timeout-only
+change recalculates the deadline from the group's last activity. The pipeline
+selects the format when it emits the event, so an open group can receive
+new formatting rules. See [join recovery](join.md#reload-and-recovery).
+
 `logagent_config_reloads_total{outcome}` counts `applied` and `rejected` attempts.
 `logagent_config_last_reload_successful` is 1 at start and after an applied reload, and 0 from a
 refused reload until the next applied one. At 0, the process runs an older configuration than its
@@ -4908,6 +4998,60 @@ are loaded into the Prometheus the dashboard reads.
 panel's description says what it means and what to do. The two link to each other and keep the
 time range and the selected node.
 
+## Testing a parser locally
+
+Start with a small local configuration saved as `example.yaml`.
+
+```yaml
+parse:
+  multiline:
+    rules:
+      - {match: {container: app}, start: 'APP *', single: 'AUDIT *'}
+  text:
+    rules:
+      - {match: {container: app}, format: 'APP {level} {message}'}
+```
+
+The following commands validate the file, inspect the compiled plans and replay
+three physical CRI records. Use sanitized fixtures. **Trace output contains the
+message and fields before redaction.**
+
+```sh
+logagent -t -c example.yaml
+logagent --explain-parse -c example.yaml
+printf '%s\n' \
+  '2026-12-18T14:31:06Z stdout F APP WARN queue full' \
+  '2026-12-18T14:31:07Z stdout F   at checkout' \
+  '2026-12-18T14:31:08Z stdout F AUDIT done' > sample.log
+logagent --trace-parse sample.log \
+  --trace-source /var/log/pods/demo_orders_uid/app/0.log -c example.yaml
+```
+
+Expect a two-line warning with the message `queue full\n  at checkout`,
+then an independent `AUDIT done` event. A line can trigger emission of the
+preceding group before its own action appears in the trace.
+
+- `--parser-presets` prints an editable version 1 library and exits. It
+  renames the reserved `builtin.` prefix to `preset.` throughout. Select the
+  copied programs with `use` after adding them to the agent configuration.
+- `--explain-parse` lists compiled parser tables, boundary globs, captures,
+  rule IDs, guard branches and step counts. Native modes need no custom
+  plans. Combine it with `--trace-parse` to print the plans before the trace.
+- `--trace-parse FILE` reads a regular file from the beginning with fresh
+  stream state. It exercises CRI reassembly, joining, formatting and the
+  end-of-file flush. It reports actions and emitted events with byte offsets,
+  timestamps, levels, messages and fields. It does not simulate elapsed time
+  between writes, live rotation, retries, or recovery from a checkpoint.
+- `--trace-source PATH` supplies the Kubernetes log path for file selectors.
+  It requires `--trace-parse`. If omitted, the agent uses the fixture path
+  when it has the pod log layout, otherwise
+  `/var/log/pods/default_preview_uid/app/0.log`.
+
+The trace runs offline with local rules only. It has no pod cache or pushed
+LogConfigs, so label-dependent selections can differ from a live cluster.
+It bypasses file discovery, filtering, edits, routing and sink delivery.
+It reads no checkpoints and advances no live file positions.
+
 ## Command-line overrides
 
 Flags override the file and survive reloads, as someone debugging with `-l debug` expects.
@@ -4916,6 +5060,10 @@ Flags override the file and survive reloads, as someone debugging with `-l debug
 |---|---|
 | `-c PATH` | which file to read |
 | `-t` | check the configuration and exit |
+| `--parser-presets` | print the [editable parser library](#local-parser-library) and exit |
+| `--explain-parse` | inspect the compiled parser plans and exit |
+| `--trace-parse FILE` | [trace local CRI records](#testing-a-parser-locally) before redaction and exit |
+| `--trace-source PATH` | the Kubernetes path used to match rules during a trace |
 | `-d PATH` | `input.pods_dir` |
 | `-p PATH` | `checkpoint.path` |
 | `-o PATH` | the first stdout sink's `path` |

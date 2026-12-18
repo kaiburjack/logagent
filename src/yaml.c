@@ -15,12 +15,22 @@ typedef struct {
 
 typedef struct {
     arena      *a;
+    arena      *storage;
+    const char *keep_key;
     yline      *lines;
     size_t      count;
     size_t      pos;
     yaml_error *err;
     bool        failed;
 } yparser;
+
+static arena *begin_value(yparser *p, const char *key)
+{
+    arena *outer = p->a;
+    if (p->keep_key && p->a != p->storage && !strcmp(key, p->keep_key))
+        p->a = p->storage;
+    return outer;
+}
 
 LA_PRINTF(3, 4) static void fail(yparser *p, int line, const char *fmt, ...);
 
@@ -218,7 +228,7 @@ static yaml_node *flow_dquote(flow *f)
             k++;
             n++;
         } else if (f->s[k] == '"') {
-            char *out = arena_alloc(p->a, n + 1);
+            char *out = arena_alloc(p->storage, n + 1);
             if (!out) {
                 fail(p, f->line, "out of memory");
                 return nullptr;
@@ -274,7 +284,7 @@ static yaml_node *flow_squote(flow *f)
             n++;
             continue;
         }
-        char *out = arena_alloc(p->a, n + 1);
+        char *out = arena_alloc(p->storage, n + 1);
         if (!out) {
             fail(p, f->line, "out of memory");
             return nullptr;
@@ -314,7 +324,7 @@ static yaml_node *flow_plain(flow *f)
              "anchors, aliases and tags are not supported; quote the value if it is literal");
         return nullptr;
     }
-    char *s = arena_strndup(f->p->a, f->s + start, end - start);
+    char *s = arena_strndup(f->p->storage, f->s + start, end - start);
     if (!s) {
         fail(f->p, f->line, "out of memory");
         return nullptr;
@@ -341,7 +351,7 @@ static const char *flow_key(flow *f)
             fail(f->p, f->line, "empty key in a flow map");
             return nullptr;
         }
-        char *s = arena_strndup(f->p->a, f->s + start, end - start);
+        char *s = arena_strndup(f->p->storage, f->s + start, end - start);
         if (!s) {
             fail(f->p, f->line, "out of memory");
             return nullptr;
@@ -376,7 +386,9 @@ static yaml_node *flow_map(flow *f, int depth)
         f->i++;
         flow_skip_space(f);
 
+        arena *outer = begin_value(f->p, key);
         yaml_node *v = flow_value(f, depth + 1);
+        f->p->a = outer;
         if (!v)
             return nullptr;
         if (!map_put(f->p, m, key, v, f->line))
@@ -484,7 +496,7 @@ static yaml_node *parse_inline(yparser *p, const char *s, size_t len, int line, 
                  "anchors, aliases and tags are not supported; quote the value if it is literal");
             return nullptr;
         }
-        char *v = arena_strndup(p->a, f.s + f.i, end - f.i);
+        char *v = arena_strndup(p->storage, f.s + f.i, end - f.i);
         if (!v) {
             fail(p, line, "out of memory");
             return nullptr;
@@ -600,7 +612,7 @@ static yaml_node *parse_map(yparser *p, int indent, int depth)
             kstart++;
             klen -= 2;
         }
-        char *key = arena_strndup(p->a, kstart, klen);
+        char *key = arena_strndup(p->storage, kstart, klen);
         if (!key) {
             fail(p, l->line, "out of memory");
             return nullptr;
@@ -615,7 +627,9 @@ static yaml_node *parse_map(yparser *p, int indent, int depth)
         int line = l->line;
         p->pos++;
 
+        arena *outer = begin_value(p, key);
         yaml_node *v = parse_value_after(p, rest, rest_len, line, indent, depth);
+        p->a = outer;
         if (!v || !map_put(p, m, key, v, line))
             return nullptr;
     }
@@ -689,6 +703,12 @@ static yaml_node *parse_block(yparser *p, int indent, int depth)
 
 yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err)
 {
+    return yaml_parse_split(a, a, nullptr, text, len, err);
+}
+
+yaml_node *yaml_parse_split(arena *scratch, arena *storage, const char *keep_key,
+                            const char *text, size_t len, yaml_error *err)
+{
     yaml_error local;
     if (!err)
         err = &local;
@@ -711,7 +731,7 @@ yaml_node *yaml_parse(arena *a, const char *text, size_t len, yaml_error *err)
         return nullptr;
     }
 
-    yparser p = { .a = a, .err = err };
+    yparser p = { .a = scratch, .storage = storage, .keep_key = keep_key, .err = err };
     if (!split_lines(&p, text, len))
         return nullptr;
 
