@@ -5,10 +5,9 @@ import http.client
 import json
 import time
 import urllib.parse
-import urllib.request
 import uuid
 
-LOKI = "http://loki.loki-dev:3100/loki/api/v1/query_range"
+LOKI = "loki.loki-dev:3100"
 TARGET = "logdemo.demo:8080"
 AGENT = r'istio-check "demo client" \ test'
 CASES = {"/ok": (200, "INFO"), "/missing": (404, "WARNING"), "/boom": (500, "ERROR")}
@@ -28,15 +27,25 @@ def send_requests(suffix):
         conn.close()
 
 
+def query_loki(params):
+    conn = http.client.HTTPConnection(LOKI, timeout=3)
+    try:
+        conn.request("GET", "/loki/api/v1/query_range?" + params)
+        with conn.getresponse() as response:
+            if response.status != 200:
+                raise SystemExit(f"Loki query returned HTTP {response.status} {response.reason}")
+            return json.load(response)["data"]["result"]
+    finally:
+        conn.close()
+
+
 def read_entries(suffix, start):
     query = '{app="logdemo",container="istio-proxy"} |= "' + suffix + '"'
     params = urllib.parse.urlencode({"query": query, "start": start, "limit": 4})
     deadline = time.monotonic() + 15
     while True:
-        with urllib.request.urlopen(f"{LOKI}?{params}", timeout=3) as response:
-            streams = json.load(response)["data"]["result"]
         rows = []
-        for stream in streams:
+        for stream in query_loki(params):
             for entry in stream["values"]:
                 fields = dict(stream["stream"])
                 if len(entry) > 2:
