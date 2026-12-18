@@ -9403,13 +9403,13 @@ static void scenario_otlp_outage_behind_lanes(void)
 
 static void scenario_killed_with_batches_in_flight(void)
 {
-    enum { LINES = 9000 };
+    enum { BATCH = 1000, LINES = 9000 };
     env e;
     env_init(&e);
 
     gcp_stubs g;
     gcp_stubs_start_parallel(&g, &e, 200, 80);
-    it_stub_first_takes(&g.api, 5000);
+    it_stub_first_takes(&g.api, 30000);
     it_stub_keep(&g.api);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
@@ -9417,10 +9417,17 @@ static void scenario_killed_with_batches_in_flight(void)
         char msg[48];
         snprintf(msg, sizeof(msg), "kill-line-%05d", i);
         it_append_cri(log, TS, "stdout", "F", msg);
+        if (i == BATCH) {
+            // The stub delays the first complete request. Concurrent HTTP
+            // requests can finish arriving out of order, so let it hold
+            // the batch with offset zero before filling the other lanes.
+            gcp_lanes_config(&e, &g, 4, "    batch_timeout: 10s\ncheckpoint: { interval: 100ms }\n");
+            env_start_config(&e);
+            for (int tries = 0; tries < 400 && !it_stub_most_at_once(&g.api); tries++)
+                it_sleep_ms(10);
+            CHECK_U64(it_stub_most_at_once(&g.api), 1);
+        }
     }
-
-    gcp_lanes_config(&e, &g, 4, "    batch_timeout: 10s\ncheckpoint: { interval: 100ms }\n");
-    env_start_config(&e);
 
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 3000, 4000));
     it_sleep_ms(400);
