@@ -8746,8 +8746,13 @@ static void scenario_pods_that_come_and_go(void)
                e.out);
     char *steady = it_make_container_dir(e.root, "prod", "steady-0", UID_A, "app", "0.log");
     write_lines(steady, 2, "steady");
+    // A file closed before its pod disappears keeps its checkpoint path until GC.
+    // Run that same housekeeping at each checkpoint so samples can await it.
+    setenv("LOGAGENT_TEST_HOUSEKEEPING_MS", "200", 1);
     env_start_measured(&e);
+    unsetenv("LOGAGENT_TEST_HOUSEKEEPING_MS");
     CHECK(expect_lines(&e, 2, 8000));
+    CHECK(it_wait_metric(e.port, "logagent_checkpoint_positions", 1, 8000));
 
     churn ch;
     churn_init(&ch, "pods", 4, 12);
@@ -8772,10 +8777,15 @@ static void scenario_pods_that_come_and_go(void)
         write_lines(restarted, 3, "restarted");
         ok = ok && expect_lines(&e, sent += 3, 8000);
 
+        // Exercise deletion after the old files have closed, too.
+        if (c == ch.warm + 1)
+            ok = ok && it_wait_metric_below(e.port, "logagent_files_open", 3, 8000);
         char dir[PATH_MAX];
         snprintf(dir, sizeof(dir), "%s/pods/prod_%s_%s", e.root, pod, uid);
         it_rmtree(dir);
         ok = ok && it_wait_metric_below(e.port, "logagent_files_open", 2, 8000);
+        ok = ok && it_wait_metric_below(e.port, "logagent_checkpoint_positions", 2, 8000);
+        CHECK_U64(metric_now(e.port, "logagent_checkpoint_positions"), 1);
         free(log);
         CHECK(ok);
         churn_read(&ch, c, e.port, e.proc.pid);
@@ -29806,10 +29816,15 @@ static void scenario_grpc_gcp_behind_lanes(void)
     grpc_gcp_config(&e, &gg, "    batches_in_flight: 4\n");
     env_start_config(&e);
 
-    write_lines(log, 40, "over grpc, behind lanes");
+    // The gRPC stub serves one persistent connection at a time. Append each
+    // burst in one write so a slow producer cannot cross the batch timeout
+    // halfway through and open another lane while the first is still busy.
+    write_lines_at_once(log, 40, "over grpc, behind lanes");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 40, 10000));
-    write_lines(log, 1000, "a whole batch");
+    CHECK_U64(it_stub_requests(&gg.api), 1);
+    write_lines_at_once(log, 1000, "a whole batch");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1040, 10000));
+    CHECK_U64(it_stub_requests(&gg.api), 2);
 
     CHECK(grpc_last_request(&gg.api));
     pb_field entry;
@@ -29824,7 +29839,7 @@ static void scenario_grpc_gcp_behind_lanes(void)
     CHECK(out <= 1);
 
     unsigned before = it_stub_requests(&gg.api);
-    write_lines(log, 7, "left when it stops");
+    write_lines_at_once(log, 7, "left when it stops");
     CHECK(it_wait_metric(e.port, "logagent_lines_read_total", 1047, 5000));
     env_stop(&e);
     CHECK(it_stub_requests(&gg.api) > before);
