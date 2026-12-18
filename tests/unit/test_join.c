@@ -438,7 +438,7 @@ static void test_previous_and_include(void)
     config *c = parse(PROGRAM
         "        rules:\n"
         "          - { when: 'malformed', action: single }\n"
-        "          - { when: 'open && previous = AGAIN', action: end }\n"
+        "          - { when: 'open && previous = AGAIN && same(last, previous)', action: end }\n"
         "          - { include: base, except: [ignore] }\n"
         "        fallback: start\n"
         "      base:\n"

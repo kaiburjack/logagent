@@ -272,7 +272,8 @@ static bool open_found(const redact_plan *pl, const char *s, size_t len, size_t 
 }
 
 static constexpr int BEARER_MIN_TOKEN = 16;
-static constexpr int BASIC_MIN_TOKEN  = 8;
+// One Base64 quartet can encode a one-byte user, colon and one-byte password.
+static constexpr int BASIC_MIN_TOKEN  = 4;
 static constexpr int SHORTEST_SHAPE   = sizeof("Basic ") - 1 + BASIC_MIN_TOKEN;
 
 void redact_plan_init(redact_plan *plan, const redact_rule *r)
@@ -621,8 +622,47 @@ static bool lit_ci(const char *s, size_t len, size_t i, const char *lit, size_t 
     return true;
 }
 
+// The scanner and the short Basic check must accept the same JSON escapes.
+static size_t bearer_escape(const char *s, size_t n, char *out)
+{
+    if (n >= 2 && s[1] == '/') {
+        *out = '/';
+        return 2;
+    }
+    if (n < 6 || s[1] != 'u' || s[2] != '0' || s[3] != '0')
+        return 0;
+    int lo = s[5] | 0x20;
+    if (s[4] == '2' && (lo == 'b' || lo == 'f'))
+        *out = lo == 'b' ? '+' : '/';
+    else if (s[4] == '3' && lo == 'd')
+        *out = '=';
+    else
+        return 0;
+    return 6;
+}
+
 static bool basic_is_user_and_password(const char *tok, size_t n)
 {
+    // Decode only the validation copy. The mask covers the original token.
+    char normalized[BEARER_MIN_TOKEN];
+    if (n > sizeof(normalized))
+        return false;
+    if (memchr(tok, '\\', n)) {
+        size_t used = 0;
+        for (size_t i = 0; i < n;) {
+            if (tok[i] != '\\') {
+                normalized[used++] = tok[i++];
+                continue;
+            }
+            size_t width = bearer_escape(tok + i, n - i, &normalized[used]);
+            if (!width)
+                return false;
+            i += width;
+            used++;
+        }
+        tok = normalized;
+        n = used;
+    }
     if (n % 4 != 0)
         return false;
     unsigned char plain[BEARER_MIN_TOKEN];
@@ -650,13 +690,12 @@ static size_t bearer_token_end(const char *s, size_t len, size_t j)
     while (j < len) {
         if (bearer_char(s[j])) {
             j++;
-        } else if (s[j] == '\\' && j + 1 < len && s[j + 1] == '/') {
-            j += 2;
-        } else if (s[j] == '\\' && j + 6 <= len && s[j + 1] == 'u' && s[j + 2] == '0' &&
-                   s[j + 3] == '0' &&
-                   ((s[j + 4] == '2' && ((s[j + 5] | 0x20) == 'b' || (s[j + 5] | 0x20) == 'f')) ||
-                    (s[j + 4] == '3' && (s[j + 5] | 0x20) == 'd'))) {
-            j += 6;
+        } else if (s[j] == '\\') {
+            char ignored;
+            size_t width = bearer_escape(s + j, len - j, &ignored);
+            if (!width)
+                break;
+            j += width;
         } else {
             break;
         }
@@ -1118,36 +1157,21 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
     bool   quoted_key = s[i] == '"';
     size_t esc = quoted_key ? quote_depth(backslashes_before(s, i)) : 0;
 
-    size_t stop = LA_MIN(len, k0 + REDACT_MAX_KEY_LEN + 1);
+    // The configured suffix is bounded, but a property's prefix is not.
+    // Walk the whole key once and remember where shape checks must resume.
     size_t j    = k0;
     size_t gate = 0;
-    if (j < stop && (class_of(s[j]) & C_KEY)) {
-        j = token_next(s, stop, k0 + 1, r->shapes != 0);
-        if (j < stop && (class_of(s[j]) & C_KEY)) {
+    if (j < len && key_char(s[j])) {
+        j = token_next(s, len, k0 + 1, r->shapes != 0);
+        if (j < len && key_char(s[j])) {
             gate = j;
             do
                 j++;
-            while (j < stop && (class_of(s[j]) & C_KEY));
+            while (j < len && key_char(s[j]));
         }
     }
     size_t klen = j - k0;
     *resume     = quoted_key ? i + 1 : gate ? gate : j;
-
-    if (j < len && key_char(s[j])) {
-        size_t end = j, far = LA_MIN(len, k0 + 4 * (size_t)REDACT_MAX_KEY_LEN);
-        while (end < far && key_char(s[end]))
-            end++;
-        if (end < len && key_char(s[end]))
-            return false;
-        size_t t0 = end - REDACT_MAX_KEY_LEN;
-        while (t0 < end && !(class_of(s[t0 - 1]) & C_SEG))
-            t0++;
-        if (t0 == end)
-            return false;
-        k0   = t0;
-        klen = end - t0;
-        j    = end;
-    }
 
     if (quoted_key) {
         if (klen == 0 || len - j <= esc || s[j + esc] != '"')
@@ -1537,7 +1561,15 @@ uint32_t redact_apply_plan(const redact_plan *plan, arena *scratch, buf *out, co
     uint32_t    total = 0;
 
     if (*msg && *msg_len) {
-        uint32_t n = scan_masked(plan, *msg, *msg_len, spans, REDACT_MAX_SPANS);
+        bool possible = may_mask(plan, *msg, *msg_len, plan->scan_min);
+        if (!possible && *msg_len >= plan->scan_min && field_count && fields[0].key == *msg) {
+            uint32_t i = 0;
+            while (i < field_count && log_field_in_message(&fields[i], *msg, *msg_len))
+                i++;
+            if (i == field_count)
+                return 0;
+        }
+        uint32_t n = possible ? scan_all(plan, *msg, *msg_len, spans, REDACT_MAX_SPANS) : 0;
         if (n) {
             if (rebuild_buf(out, *msg, *msg_len, spans, n) == 0) {
                 *msg     = out->p;

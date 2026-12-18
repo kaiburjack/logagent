@@ -7,7 +7,7 @@
 #include "parser_api.h"
 
 typedef enum {
-    CAPTURE, HEAD_CAPTURE, RAW, FIRST, PREVIOUS, EVENT, STREAM, OPEN, INDENTED,
+    CAPTURE, HEAD_CAPTURE, RAW, FIRST, PREVIOUS, LAST, EVENT, STREAM, OPEN, INDENTED,
     MALFORMED, STATE, MODE, JOINED, LEVEL, MESSAGE, FIELD, CONSTANT
 } part;
 
@@ -67,7 +67,7 @@ static char *copy_text(pat_builder *b, const char *s)
 }
 
 static const struct { const char *name; part kind; } facts[] = {
-    { "raw", RAW }, { "head", FIRST }, { "previous", PREVIOUS }, { "last", PREVIOUS },
+    { "raw", RAW }, { "head", FIRST }, { "previous", PREVIOUS }, { "last", LAST },
     { "event", EVENT }, { "stream", STREAM }, { "open", OPEN }, { "indented", INDENTED },
     { "malformed", MALFORMED }, { "state", STATE }, { "mode", MODE }, { "joined", JOINED },
     { "result.level", LEVEL }, { "result.severity", LEVEL }, { "result.message", MESSAGE }
@@ -533,6 +533,10 @@ static pat_value read_part(const operand *src, const pat_context *ctx, const pat
     case RAW: return span(ctx->raw, ctx->len);
     case CONSTANT: return span(src->key, src->len);
     case FIRST: return span(ctx->first, ctx->first_len);
+    case LAST:
+        if (ctx->detail_parent)
+            ctx = ctx->detail_parent;
+        [[fallthrough]];
     case PREVIOUS: return span(ctx->previous, ctx->previous_len);
     case EVENT: return span(ctx->event, ctx->event_len);
     case STREAM: s = log_stream_name(ctx->stream); break;
@@ -654,7 +658,8 @@ static bool test_value(const predicate *p, const pat_context *ctx, const pat_mat
         // A CRLF terminator is not part of a line glob. Byte operations
         // (same, len, raw-view scans) still see the exact application bytes.
         if (p->fn == VALUE && (p->left.kind == RAW || p->left.kind == FIRST ||
-                               p->left.kind == PREVIOUS) && v.len && v.s[v.len - 1] == '\r')
+                               p->left.kind == PREVIOUS || p->left.kind == LAST) &&
+            v.len && v.s[v.len - 1] == '\r')
             v.len--;
         if (p->digits) {
             if (v.len != p->digits)

@@ -175,7 +175,12 @@ compare them only with each other.
 - `python3 tools/perf/drills/queued.py <old binary> <new binary>` holds
   65,536 records behind a local Loki listener that never replies. It prints
   live record bytes and process RSS in KiB for plain text and two JSON
-  shapes. Both binaries run in turn for three rounds per shape. Use
+  shapes. With `--proxy`, the drill holds the 24-field Istio logfmt
+  workload from `loki-cpu.py` and checks the lifted field count. It raises
+  the buffer and queue limits to 128 MB to fit the larger records.
+  Use `--short-logfmt` to hold 24 fields with changing six-digit values
+  and measure the choice between packed values and offsets.
+  Both binaries run in turn for three rounds per shape. Use
   `--files 512 --lines 4` for many lightly loaded files or
   `--files 8 --lines 8192` to fill eight files to their limits. Compare
   builds with the same allocator. Allocator size classes can hide a saving
@@ -744,6 +749,194 @@ CPU time changed from 167.8 to 164.3 ms and peak RSS from 4,520 to
 4,460 KiB. In separate comparisons of 50,000 lines for each of the four
 proxy inputs, Spring and JSON access logs, the decoded Loki labels and
 ordered entries matched within every stream.
+
+On `e8bf0dc`, field iteration took 4.1% of 12,624 user-space samples on
+the Istio logfmt drill. Four-byte offsets for short key/value pairs let
+the Loki encoder size the entire entry before writing it. A repeated
+short label such as `response_code` can also reuse the previous stream.
+The following arm64 glibc medians cover eight runs per binary with
+`drills/loki-cpu.py --proxy --lines 150000 --rounds 4`.
+
+| Input and text mode | CPU on `e8bf0dc` | CPU after | Peak RSS before | Peak RSS after |
+|---|---:|---:|---:|---:|
+| Logfmt in `istio` | 185.9 ms | 171.5 ms | 10,664 KiB | 10,016 KiB |
+| Logfmt in `logfmt` | 182.1 ms | 167.9 ms | 10,672 KiB | 10,034 KiB |
+| Logfmt with `msg` in `istio` | 160.7 ms | 154.0 ms | 7,338 KiB | 7,466 KiB |
+| Default Istio access log in `istio` | 113.5 ms | 106.8 ms | 10,796 KiB | 10,804 KiB |
+
+Running the configured proxy example from `drills/parser-cpu.py` on both
+builds took 249.8 and 229.5 ms respectively for 200,000 records. With
+300 unrelated selectors, CPU time fell from 248.0 to 230.3 ms. Peak RSS
+fell by 624 and 638 KiB respectively across eight runs per case.
+
+With `drills/queued.py --proxy --rounds 3`, the 65,536 queued records
+occupied 61,322,760 bytes before and 55,094,280 bytes after. Median RSS
+fell from 64,956 KiB to 58,900 KiB. Each eligible 24-field record saves
+96 bytes. Records with unescaped values outside the message still use
+separate storage. Plain text and the two JSON workloads kept the same
+live record sizes.
+
+Single-file replays of 480,000 lines of plain text and the three JSON
+inputs changed median CPU time by at most 0.6%. Spring with 1.2 million
+lines changed from 326.9 to 328.3 ms. In a separate comparison, all
+883 compressed pushes matched byte for byte over 14 single-file inputs,
+including changing labels and pairs crossing the compact size limits.
+
+With the compact fields and label cache above, `key_names_secret` accounted
+for 5.1% of 11,691 user-space samples on Istio logfmt. A message scan can
+also clear its fields when it finds no possible secret and every key and
+value is still a slice of the message. In a repeat profile with 10,419
+samples, `key_names_secret` fell below 0.5%. Snappy's `stream_run` and
+`scan_logfmt` accounted for 22.6% and 21.2% respectively.
+
+The same arm64 glibc proxy drill with 150,000 lines and four rounds gave
+these medians over eight runs per binary. Both builds used the compact
+fields and label cache. The second build also includes the parser fixes.
+
+| Input and text mode | CPU before | CPU after | Peak RSS before | Peak RSS after |
+|---|---:|---:|---:|---:|
+| Logfmt in `istio` | 171.2 ms | 155.9 ms | 10,036 KiB | 10,036 KiB |
+| Logfmt in `logfmt` | 167.1 ms | 153.0 ms | 10,036 KiB | 10,036 KiB |
+| Logfmt with `msg` in `istio` | 153.4 ms | 153.6 ms | 7,462 KiB | 7,346 KiB |
+| Default Istio access log in `istio` | 108.4 ms | 107.6 ms | 10,804 KiB | 10,804 KiB |
+
+With the same configured proxy example on each build, median CPU time
+for 200,000 lines fell from 228.4 to 205.3 ms. With 300 unrelated
+selectors it fell from 227.3 to 208.2 ms. Peak RSS increased by 2 KiB
+in both cases. The single-file plain text and JSON comparisons stayed
+within 0.9% of the previous CPU times. Ten runs of 1.2 million Spring
+lines per build gave medians of 320.2 and 319.7 ms. All 883 compressed
+requests matched again across the 14 single-file inputs.
+
+The next comparison used the redaction optimization above on both sides.
+Reusing a bounded copy of the previous logfmt keys lowered `scan_logfmt`
+from 21.2% to 16.0% of user-space samples on Istio logfmt. Each line
+still has to match every key and separator. Values are parsed afresh.
+The same arm64 glibc drills gave these medians over eight runs per binary.
+
+| Input and text mode | Lines | CPU before | CPU after |
+|---|---:|---:|---:|
+| Logfmt in `istio` | 150,000 | 160.2 ms | 148.2 ms |
+| Logfmt in `logfmt` | 150,000 | 162.1 ms | 157.6 ms |
+| Logfmt with `msg` in `istio` | 150,000 | 161.1 ms | 148.4 ms |
+| Default Istio access log in `istio` | 150,000 | 111.8 ms | 113.5 ms |
+| Configured proxy | 200,000 | 216.5 ms | 205.6 ms |
+| Configured proxy with 300 unrelated selectors | 200,000 | 217.0 ms | 204.9 ms |
+
+Peak RSS changed by at most 4 KiB in these cases. On the 480,000-line
+single-file replays, plain text took 1.7% more CPU time and the three JSON
+inputs stayed within 1.1%. Ten runs per build on 1.2 million Spring lines
+gave medians of 346.7 and 348.6 ms. Across 16 single-file inputs, including
+short values and changing keys, all 893 compressed Loki pushes matched
+byte for byte.
+
+With a different first or last key on every line, median CPU time fell by
+2.6% and 1.2% respectively over six runs of 105,000 lines per build.
+Changing one key every 31 lines saved 8.7%. With 24 short fields, CPU
+time fell from 164.7 to 150.5 ms.
+
+Accounting for the four-byte offsets when choosing how to store those
+short fields also saved 68 bytes per record and removed a shared table.
+With `drills/queued.py --short-logfmt --rounds 3`, live bytes for 65,536
+records fell from 37,555,736 to 33,095,680 and median process RSS fell
+from 42,436 to 38,316 KiB. The same backlog with `--proxy` still held
+55,094,280 live record bytes.
+
+### Short logfmt spans and direct field extraction
+
+The following arm64 comparison starts with the key layout and four-byte
+offsets above. Short, consecutive fields can now use two bytes each.
+The native parser writes directly into the result when all keys are
+distinct and the current configuration rules out message, timestamp
+and severity keys. It falls back for escaped or oversized values.
+
+With `drills/queued.py --rounds 3` and 65,536 records waiting for Loki,
+each eligible 24-field record saved 48 bytes. The Istio drill includes
+escaped user agents that still require separate storage.
+
+| Input | Live bytes before | Live bytes after | glibc RSS before | glibc RSS after |
+|---|---:|---:|---:|---:|
+| `--proxy` | 55,094,280 | 51,980,040 | 58,884 KiB | 55,896 KiB |
+| `--short-logfmt` | 33,095,680 | 29,949,952 | 38,320 KiB | 35,308 KiB |
+
+With `drills/loki-cpu.py --proxy --lines 150000 --rounds 4`, the glibc
+medians over eight runs per binary were as follows.
+
+| Input and text mode | CPU before | CPU after | Peak RSS before | Peak RSS after |
+|---|---:|---:|---:|---:|
+| Logfmt in `istio` | 149.3 ms | 142.7 ms | 10,034 KiB | 9,650 KiB |
+| Logfmt in `logfmt` | 151.1 ms | 139.9 ms | 10,036 KiB | 9,652 KiB |
+| Logfmt with `msg` in `istio` | 144.3 ms | 147.9 ms | 7,348 KiB | 7,348 KiB |
+| Default Istio access log in `istio` | 105.7 ms | 107.2 ms | 10,794 KiB | 10,792 KiB |
+
+On the configured proxy example with 200,000 lines, median CPU time rose
+from 198.1 to 200.2 ms. With 300 unrelated selectors it rose from 197.4
+to 199.8 ms. Peak RSS fell by 114 and 242 KiB respectively. All 893
+compressed Loki requests across the same 16 inputs matched byte for byte.
+
+For six runs of 105,000 lines per glibc build, short logfmt values used
+11.4% less CPU time. Changing one key every 31 lines saved 3.6%. Changing
+the first or last key on every line cost 2.9% and 2.2% respectively.
+The 480,000-line plain text and JSON comparisons used 0.4–1.8% more CPU
+time. On 1.2 million Spring lines the ten-run medians rose from 323.4
+to 326.3 ms.
+
+Repeating the queue drill with the container's static arm64 musl build
+gave the same live byte counts. The smaller records crossed allocator
+size classes. In all three runs, Istio RSS fell from 68,724 to 55,888 KiB
+and short-value RSS fell from 40,604 to 35,908 KiB. With an accepting
+receiver, `--proxy --lines 150000 --rounds 3` gave these medians over
+six runs per musl binary.
+
+| Input and text mode | CPU before | CPU after | Peak RSS before | Peak RSS after |
+|---|---:|---:|---:|---:|
+| Logfmt in `istio` | 179.9 ms | 171.5 ms | 9,652 KiB | 8,308 KiB |
+| Logfmt in `logfmt` | 188.5 ms | 172.9 ms | 9,716 KiB | 8,308 KiB |
+| Logfmt with `msg` in `istio` | 165.7 ms | 167.3 ms | 5,876 KiB | 5,876 KiB |
+| Default Istio access log in `istio` | 133.9 ms | 135.1 ms | 9,588 KiB | 9,588 KiB |
+
+### Logfmt with a leading message
+
+The next comparison used the preceding static arm64 musl build as the
+baseline. With `istio-msg`, three replays of 400,000 records gave 9,730
+user-space task-clock samples. Scanning logfmt took 16.9%, assigning
+roles took 7.9% and field iteration took 7.6%. The native parser now
+allows a leading message when projecting a learned layout directly.
+Loki also reads shared field names and values with an inline iterator.
+
+With `drills/loki-cpu.py --proxy --lines 150000 --rounds 4`, the medians
+over eight alternating runs per binary were as follows.
+
+| Input and text mode | CPU before | CPU after | Peak RSS before | Peak RSS after |
+|---|---:|---:|---:|---:|
+| Logfmt in `istio` | 174.2 ms | 172.5 ms | 8,308 KiB | 8,308 KiB |
+| Logfmt in `logfmt` | 172.4 ms | 174.4 ms | 8,308 KiB | 8,308 KiB |
+| Logfmt with `msg` in `istio` | 169.1 ms | 156.2 ms | 5,834 KiB | 5,876 KiB |
+| Default Istio access log in `istio` | 137.6 ms | 135.6 ms | 9,588 KiB | 9,588 KiB |
+
+The configured proxy example took 255.1 and 255.4 ms per 200,000 lines.
+With 300 unrelated selectors it took 255.0 and 253.3 ms. In three runs
+of the 65,536-record queue drill, live bytes and RSS were unchanged for
+both `--proxy` and `--short-logfmt`.
+
+The four 480,000-line single-file comparisons stayed within 0.9% of
+the previous median CPU times. Ten runs of 1.2 million Spring lines
+per build gave 320.5 and 321.7 ms. In six runs of 105,000 lines per
+build, changing the first key on every line cost 1.3%. Changing the last
+key, changing a key every 31 lines and using short values stayed within
+0.4% of the earlier times.
+
+An initial Spring replay differed at the compressed request level.
+A repeat matched all 902 pushes across 18 inputs, including mixed
+leading messages and shared final values. Ten more Spring replays with
+batch limits of 10,000 and 9,100 records produced identical ordered
+labels and entries after decompression, including runs where the batch
+boundaries differed.
+
+Repeating the task-clock profile gave 8,762 `istio-msg` samples.
+The three functions above each fell outside the top 15. The direct
+parser accounted for 5.3% and the value scanner for 8.1%. Snappy
+accounted for 15.7% here and 25.1% on Istio logfmt without `msg`.
 
 ## experiments/
 

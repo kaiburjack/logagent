@@ -170,10 +170,10 @@ static void put_field(parsed_line *out, const char *key, size_t key_len, bool pl
     return true;
 }
 
-[[gnu::noinline]] static bool add_field_bit(arena *scratch, parsed_line *out,
-                                            const json_parse_config *cfg, const char *key,
-                                            size_t key_len, bool plain, const char *val,
-                                            size_t val_len, uint64_t bit)
+[[gnu::always_inline]] static inline bool lift_field(arena *scratch, parsed_line *out,
+                                                     const json_parse_config *cfg, const char *key,
+                                                     size_t key_len, bool plain, const char *val,
+                                                     size_t val_len, uint64_t bit)
 {
     if (out->field_count >= PARSE_MAX_FIELDS || out->field_count >= cfg->max_fields ||
         !cfg->lift_fields || key_len == 0) {
@@ -189,6 +189,14 @@ static void put_field(parsed_line *out, const char *key, size_t key_len, bool pl
         return add_field_rest(scratch, out, cfg, key, key_len, plain, val, val_len, bit);
     put_field(out, key, key_len, plain, val, val_len, bit);
     return true;
+}
+
+[[gnu::noinline]] static bool add_field_bit(arena *scratch, parsed_line *out,
+                                            const json_parse_config *cfg, const char *key,
+                                            size_t key_len, bool plain, const char *val,
+                                            size_t val_len, uint64_t bit)
+{
+    return lift_field(scratch, out, cfg, key, key_len, plain, val, val_len, bit);
 }
 
 [[gnu::always_inline]] static inline bool add_field(arena *scratch, parsed_line *out,
@@ -347,6 +355,10 @@ static void unescape_pair(arena *scratch, logfmt_pair *pair)
         pair->key   = (token){ s + ks, i - ks };
         pair->plain = plain_key(s[ks], i - ks, classes);
         *at         = pair_value(s, i + 1, len, true, &pair->val, &pair->esc);
+        if (skipped && pair->val.s[-1] == '"' &&
+            (pair->val.s + pair->val.len == s + len ||
+             (*at < len && s[*at] != ' ' && s[*at] != '\t')))
+            *skipped = true;
         return true;
     }
     return false;
@@ -487,8 +499,10 @@ static void append_detail(arena *scratch, parsed_line *out, const char *line, si
         }
 
     lift:
-        if (cfg->lift_fields)
-            add_field_bit(scratch, out, cfg, k.s, k.len, pair.plain, v.s, v.len, bit);
+        // Native logfmt has always exposed long keys. Retain the raw body
+        // too, since destinations with a shorter name limit may clip them.
+        skipped |= k.len > PARSE_MAX_KEY_BYTES;
+        lift_field(scratch, out, cfg, k.s, k.len, pair.plain, v.s, v.len, bit);
     }
 
     if (pairs == 0)
@@ -548,17 +562,18 @@ static bool parse_logfmt_line(arena *scratch, const json_parse_config *cfg, cons
     return logfmt_event(scratch, cfg, line, len, out, false);
 }
 
-static bool looks_like_pairs(const char *s, size_t len)
+static bool looks_like_pairs(const char *s, size_t len, bool *multiword)
 {
-    if (len == 0)
-        return false;
-    for (size_t i = skip_byte(s, 0, len, ' '); i < len; i = skip_byte(s, i, len, ' ')) {
-        size_t start = i;
-        i            = find_byte(s, i, len, ' ');
-        if (!mem_find(s + start, '=', i - start) || mem_find(s + start, '\t', i - start))
+    bool        seen = false, skipped = false;
+    logfmt_pair pair;
+    for (size_t i = 0; next_pair(s, len, &i, &pair, &skipped);) {
+        if (skipped || (i < len && s[i] != ' '))
             return false;
+        if (pair.val.s[-1] == '"' && mem_find(pair.val.s, ' ', pair.val.len))
+            *multiword = true;
+        seen = true;
     }
-    return true;
+    return seen && !skipped;
 }
 
 static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const char *line,
@@ -597,34 +612,36 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
     const char *body     = t2 + 1;
     size_t      body_len = rest_len - lvl_len - 1;
 
-    token chunk[4];
-    uint32_t n = 0;
-    for (size_t i = 0; i <= body_len && n < _Countof(chunk);) {
-        bool        last = n + 1 == _Countof(chunk);
-        const char *tab  = last ? nullptr : mem_find(body + i, '\t', body_len - i);
-        size_t      end  = tab ? (size_t)(tab - body) : body_len;
-        chunk[n++]       = (token){ body + i, end - i };
-        if (!tab)
-            break;
-        i = end + 1;
+    if (body_len && body[body_len - 1] == '\t')
+        body_len--;
+    const char *end   = body + body_len;
+    const char *first = mem_find(body, '\t', body_len);
+    if (first) {
+        const char *last = first;
+        for (;;) {
+            const char *next = mem_find(last + 1, '\t', (size_t)(end - (last + 1)));
+            if (!next)
+                break;
+            last = next;
+        }
+        size_t tag_len = (size_t)(end - (last + 1));
+        bool multiword = false;
+        bool tags = looks_like_pairs(last + 1, tag_len, &multiword);
+        if (tags) {
+            // Explicit tags precede the implicit scope for duplicates and limits.
+            lift_logfmt(scratch, out, cfg, last + 1, tag_len);
+            // A quoted phrase may also be part of the message. Keep it
+            // intact when the tags could not be represented in full.
+            if (!multiword || !out->lift_incomplete)
+                end = last;
+        }
+        if (!tags || first < last) {
+            add_named(scratch, out, cfg, "scope", body, (size_t)(first - body));
+            body = first + 1;
+        }
     }
-    if (n == 0)
-        return false;
-    if (n > 1 && chunk[n - 1].len == 0)
-        n--;
-
-    if (n > 1 && looks_like_pairs(chunk[n - 1].s, chunk[n - 1].len)) {
-        lift_logfmt(scratch, out, cfg, chunk[n - 1].s, chunk[n - 1].len);
-        n--;
-    }
-
-    uint32_t first = 0;
-    if (n >= 2) {
-        add_named(scratch, out, cfg, "scope", chunk[0].s, chunk[0].len);
-        first = 1;
-    }
-    out->msg     = chunk[first].s;
-    out->msg_len = (size_t)((chunk[n - 1].s + chunk[n - 1].len) - chunk[first].s);
+    out->msg     = body;
+    out->msg_len = (size_t)(end - body);
     if (head < len)
         append_detail(scratch, out, line, head, len);
     else if (final_cr && out->msg + out->msg_len == rest + rest_len)
@@ -711,10 +728,26 @@ static bool parse_go_std_line(arena *scratch, const json_parse_config *cfg, cons
 
 static constexpr int ENVOY_MAX_TOKENS = 32;
 
-static uint32_t tokenize(const char *line, size_t len, token *out, uint32_t cap)
+// Some access logs escape quotes, others write raw strings. Prefer the
+// escaped interpretation if it ends on a field boundary. Otherwise a final
+// backslash can be literal, just before the delimiter of the next field.
+static size_t access_quoted(const char *line, size_t i, size_t len, token *out)
 {
-    // Both the access probe and the parser must see the same last token.
-    len = without_cr(line, len);
+    bool esc;
+    size_t next = pair_value(line, i, len, false, out, &esc);
+    if (esc && (out->s + out->len == line + len || (next < len && line[next] != ' '))) {
+        size_t close = find_byte(line, i + 1, len, '"');
+        if (close < len && (close + 1 == len || line[close + 1] == ' ')) {
+            out->len = close - i - 1;
+            return close + 1;
+        }
+    }
+    return next;
+}
+
+static uint32_t tokenize(const char *line, size_t len, token *out, uint32_t cap, bool *unfinished)
+{
+    *unfinished = false;
     uint32_t n = 0;
     for (size_t i = 0; i < len && n < cap;) {
         while (i < len && line[i] == ' ')
@@ -722,22 +755,25 @@ static uint32_t tokenize(const char *line, size_t len, token *out, uint32_t cap)
         if (i >= len)
             break;
 
-        char close = 0;
-        if (line[i] == '[')
-            close = ']';
-        else if (line[i] == '"')
-            close = '"';
-
-        if (close) {
-            i++;
-            size_t start = i;
-            const char *q = mem_find(line + i, close, len - i);
-            i             = q ? (size_t)(q - line) : len;
-            out[n].s      = line + start;
-            out[n].len    = i - start;
+        if (line[i] == '"') {
+            i = access_quoted(line, i, len, &out[n]);
+            if (out[n].s + out[n].len == line + len) {
+                *unfinished = true;
+                break;
+            }
             n++;
-            if (i < len)
-                i++;
+            continue;
+        }
+        if (line[i] == '[') {
+            size_t start = ++i;
+            const char *q = mem_find(line + i, ']', len - i);
+            if (!q) {
+                *unfinished = true;
+                break;
+            }
+            i = (size_t)(q - line);
+            out[n++] = (token){ line + start, i - start };
+            i++;
             continue;
         }
 
@@ -816,11 +852,11 @@ static bool envoy_request_head(const token *tok, uint32_t n)
 
 bool text_envoy_access(const char *line, size_t len)
 {
-    // A bracketed date alone also matches Envoy's own diagnostics.
-    if (len < 27 || line[0] != '[' || line[11] != 'T')
+    // Keep the cheap gate in sync with rfc3339_parse's date separators.
+    if (len < 27 || line[0] != '[' || ((line[11] | 0x20) != 't' && line[11] != ' '))
         return false;
     token    tok[3];
-    uint32_t n = tokenize(line, len, tok, _Countof(tok));
+    uint32_t n = tokenize(line, without_cr(line, len), tok, _Countof(tok), &(bool){0});
     uint64_t ts;
     return envoy_request_head(tok, n) && rfc3339_parse(tok[0].s, tok[0].len, &ts);
 }
@@ -835,8 +871,11 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
     // frame belongs to the message and must not change that choice.
     token    tok[ENVOY_MAX_TOKENS];
     size_t   head = first_line(line, len);
-    uint32_t n    = tokenize(line, head, tok, ENVOY_MAX_TOKENS);
-    if (n == 0 || (n < 2 && head == len))
+    // first_line already removes the CR of a CRLF before joined details.
+    size_t   end_head = head < len ? head : without_cr(line, head);
+    bool     unfinished;
+    uint32_t n = tokenize(line, end_head, tok, ENVOY_MAX_TOKENS, &unfinished);
+    if (n == 0 || (n < 2 && !unfinished && head == len))
         return false;
 
     const char *end = line + len;
@@ -883,10 +922,11 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
         out->lift_incomplete = true;
     }
 
-    const envoy_field *table = n >= 16 ? ENVOY_FIELDS : ENVOY_FIELDS_VANILLA;
-    uint32_t table_len = n >= 16 ? (uint32_t)_Countof(ENVOY_FIELDS)
-                                 : (uint32_t)_Countof(ENVOY_FIELDS_VANILLA);
-    out->lift_incomplete |= n == ENVOY_MAX_TOKENS || head < len;
+    bool istio = n + unfinished >= 16;
+    const envoy_field *table = istio ? ENVOY_FIELDS : ENVOY_FIELDS_VANILLA;
+    uint32_t table_len = istio ? (uint32_t)_Countof(ENVOY_FIELDS)
+                               : (uint32_t)_Countof(ENVOY_FIELDS_VANILLA);
+    out->lift_incomplete |= unfinished || n == ENVOY_MAX_TOKENS || head < len;
     for (uint32_t i = 2; i < n; i++) {
         if (!tok[i].len || is_dash(tok[i].s, tok[i].len))
             continue;
@@ -897,7 +937,7 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
         add_envoy_field(scratch, out, cfg, table[i], tok[i]);
     }
 
-    sev = http_status_severity(tok[2].s[0]);
+    sev = tok[2].len == 3 ? http_status_severity(tok[2].s[0]) : LOG_SEV_UNKNOWN;
     return accept(out, sev ? sev : out->severity, line, len);
 }
 
@@ -939,13 +979,12 @@ static bool ngx_quoted(const char *line, size_t len, size_t *i, token *out)
 {
     if (*i >= len || line[*i] != '"')
         return false;
-    size_t start = *i + 1;
-    const char *close = mem_find(line + start, '"', len - start);
-    if (!close)
+    token value;
+    size_t next = access_quoted(line, *i, len, &value);
+    if (value.s + value.len == line + len || (next < len && line[next] != ' '))
         return false;
-    out->s   = line + start;
-    out->len = (size_t)(close - (line + start));
-    *i       = (size_t)(close - line) + 1;
+    *out = value;
+    *i   = next;
     return true;
 }
 
@@ -959,11 +998,10 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
     if (addr_len + 3 >= len || memcmp(sp, " - ", 3) != 0)
         return false;
     size_t full = len;
-    if (out) {
-        len = without_cr(line, first_line(line, len));
-        if (addr_len + 3 >= len)
-            return false;
-    }
+    size_t head = out ? first_line(line, len) : len;
+    len = head < full ? head : without_cr(line, head);
+    if (addr_len + 3 >= len)
+        return false;
     size_t user = addr_len + 3;
     size_t i    = find_byte(line, user, len, ' ');
     if (i >= len || i == user)
@@ -993,24 +1031,23 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
     if (st_len != 3 || i >= len || line[i] != ' ')
         return false;
     size_t by = ++i;
-    while (i < len && (is_digit(line[i]) || line[i] == '-'))
-        i++;
+    i = i < len && line[i] == '-' ? i + 1 : skip_digits(line, i, len);
     size_t by_len = i - by;
-    if (by_len == 0)
+    if (!by_len || (i < len && line[i] != ' '))
         return false;
     if (!out)
-        return i == len || line[i] == ' ' || (i + 1 == len && line[i] == '\r');
+        return true;
 
     token ref = { nullptr, 0 }, ua = { nullptr, 0 };
-    if (i < len && line[i] == ' ') {
+    if (i < len) {
         i++;
-        if (ngx_quoted(line, len, &i, &ref) && i < len && line[i] == ' ') {
+        if (ngx_quoted(line, len, &i, &ref) && i < len) {
             i++;
             (void)ngx_quoted(line, len, &i, &ua);
         }
     }
 
-    if (i < len && line[i] == ' ') {
+    if (i < len && ua.s) {
         size_t rc     = i + 1;
         size_t t      = skip_digits(line, rc, len);
         size_t rc_len = t - rc;
@@ -1022,10 +1059,13 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
         }
         if (ok && t < len && line[t] == ' ') {
             t++;
-            if (!ngx_quoted(line, len, &t, &svc)) {
+            if (t < len && line[t] == '"') {
+                ok = ngx_quoted(line, len, &t, &svc);
+            } else {
                 svc.s   = line + t;
                 t       = find_byte(line, t, len, ' ');
                 svc.len = (size_t)(line + t - svc.s);
+                ok      = svc.len != 0;
             }
         } else {
             ok = false;
@@ -1046,9 +1086,11 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
             if (!is_dash(svc.s, svc.len))
                 add_named(scratch, out, cfg, "service_url", svc.s, svc.len);
             add_named(scratch, out, cfg, "duration_ms", line + dur, dur_len);
+            i = len;
         }
     }
 
+    out->lift_incomplete |= i < len || head < full;
     out->ts_ns  = ts_ns;
     out->has_ts = true;
     add_named(scratch, out, cfg, "remote_addr", line, addr_len);
@@ -1061,7 +1103,8 @@ static bool parse_nginx_access(arena *scratch, const json_parse_config *cfg, con
         if (proto.s)
             add_named(scratch, out, cfg, "protocol", proto.s, proto.len);
         add_named(scratch, out, cfg, "path", path.s, path.len);
-    }
+    } else if (req.len && !is_dash(req.s, req.len))
+        out->lift_incomplete = true;
     add_named(scratch, out, cfg, "response_code", line + st, st_len);
     if (!is_dash(line + by, by_len))
         add_named(scratch, out, cfg, "bytes", line + by, by_len);
@@ -1120,7 +1163,8 @@ static bool parse_nginx_error(arena *scratch, const json_parse_config *cfg, cons
     const char       *ctx      = memmem(line + i, len - i, CLIENT, sizeof(CLIENT) - 1);
     size_t full = len;
     if (ctx) {
-        len = i + first_line(line + i, len - i);
+        size_t head = i + first_line(line + i, len - i);
+        len = head < full ? head : without_cr(line, head);
         if (ctx >= line + len ||
             memmem(ctx + 1, (size_t)(line + len - ctx - 1), CLIENT, sizeof(CLIENT) - 1))
             ctx = nullptr;
@@ -1139,10 +1183,18 @@ static bool parse_nginx_error(arena *scratch, const json_parse_config *cfg, cons
             size_t vs = at + 4 + klen;
             size_t ve = vs;
             if (line[vs] == '"') {
+                // NGINX writes raw %V values into its error context. A
+                // backslash can be the last byte before the closing quote.
                 vs++;
-                const char *q = mem_find(line + vs, '"', len - vs);
-                ve            = q ? (size_t)(q - line) : len;
-                at            = ve;
+                ve = find_byte(line, vs, len, '"');
+                while (ve < len && ve + 1 != len &&
+                       (len - ve < 3 || line[ve + 1] != ',' || line[ve + 2] != ' '))
+                    ve = find_byte(line, ve + 1, len, '"');
+                at = ve;
+                if (ve == len) {
+                    out->lift_incomplete = true;
+                    break;
+                }
             } else {
                 ve = find_byte(line, ve, len, ',');
                 at = ve - 1;
@@ -1227,20 +1279,24 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
         i = lvl;
         while (i < len && line[i] >= 'A' && line[i] <= 'Z')
             i++;
-        if (i == lvl || !log_severity_parse(line + lvl, i - lvl, &sev))
+        if (i == lvl || i == len || line[i] != ' ' ||
+            !log_severity_parse(line + lvl, i - lvl, &sev))
             return false;
     }
-    i          = skip_byte(line, i, len, ' ');
-    size_t pid = i;
-    i          = skip_digits(line, i, len);
-    if (i == pid)
-        return false;
-    size_t pid_end = i;
-
     i = skip_byte(line, i, len, ' ');
-    if (i + 3 > len || memcmp(line + i, "---", 3) != 0)
-        return false;
-    i += 3;
+    size_t pid = i, pid_end;
+    if (len - i >= 5 && is_digit(line[i]) && !memcmp(line + i + 1, " ---", 4)) {
+        pid_end = i + 1;
+        i += 5;
+    } else {
+        pid_end = skip_digits(line, i, len);
+        if (pid_end == pid || pid_end == len || line[pid_end] != ' ')
+            return false;
+        i = skip_byte(line, pid_end + 1, len, ' ');
+        if (len - i < 3 || memcmp(line + i, "---", 3) != 0)
+            return false;
+        i += 3;
+    }
 
     token braced[2];
     uint32_t nb = 0;
@@ -1248,9 +1304,9 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
         size_t at = skip_byte(line, i, len, ' ');
         if (at >= len || line[at] != '[')
             break;
-        size_t close_at = swar_find_byte(line, at + 1, len, ']');
-        if (close_at == len)
-            break;
+        size_t close_at = pair_stop(line, at + 1, len, ']', '\n');
+        if (close_at == len || line[close_at] != ']')
+            return false;
         const char *close = line + close_at;
         const char *b     = line + at + 1;
         size_t      n = (size_t)(close - b);
@@ -1269,8 +1325,8 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
         return false;
 
     size_t logger = skip_byte(line, i, len, ' ');
-    i             = swar_find_byte(line, logger, len, ' ');
-    if (i == logger)
+    i             = pair_stop(line, logger, len, ' ', '\n');
+    if (i == logger || i == len || line[i] != ' ')
         return false;
     size_t logger_end = i;
 
@@ -1832,22 +1888,10 @@ static bool haproxy_diag(arena *scratch, const json_parse_config *cfg, const cha
 
 static bool haproxy_clock(const char *s, size_t n)
 {
-    return n == 24 && shaped(s, "NN/MMM/NNNN:NN:NN:NN.NNN") && text_month(s + 3);
-}
-
-static bool haproxy_timers(const char *s, size_t n, unsigned *slashes)
-{
-    *slashes = 0;
-    if (n == 0)
+    if (n != 24 || !shaped(s, "NN/MMM/NNNN:NN:NN:NN.NNN") || !clock_ok(s + 12))
         return false;
-    for (size_t k = 0; k < n; k++) {
-        char c = s[k];
-        if (c == '/')
-            (*slashes)++;
-        else if (c != '-' && c != '+' && !is_digit(c))
-            return false;
-    }
-    return true;
+    int day = two(s), mon = text_month(s + 3), year = two(s + 7) * 100 + two(s + 9);
+    return mon && day && day <= days_in_month(year, mon);
 }
 
 static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const char *line,
@@ -1875,7 +1919,8 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
     if (!close || !haproxy_clock(line + i + 1, (size_t)(close - (line + i + 1))))
         return false;
     size_t full = len;
-    len = out ? first_line(line, len) : without_cr(line, len);
+    size_t head = out ? first_line(line, len) : len;
+    len = head < full ? head : without_cr(line, head);
     i = (size_t)(close - line) + 1;
     if (i >= len || line[i] != ' ')
         return false;
@@ -1894,37 +1939,43 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
         return false;
     i++;
 
-    size_t tm        = i;
-    i                = find_byte(line, i, len, ' ');
-    unsigned slashes = 0;
-    if (!haproxy_timers(line + tm, i - tm, &slashes) || (slashes != 4 && slashes != 2))
+    unsigned timers = 0;
+    for (;;) {
+        if (i < len && (line[i] == '-' || line[i] == '+'))
+            i++;
+        size_t start = i;
+        i = skip_digits(line, i, len);
+        if (i == start || i == len || ++timers > 5)
+            return false;
+        if (line[i] == ' ')
+            break;
+        if (line[i++] != '/')
+            return false;
+    }
+    if (timers != 5 && timers != 3)
         return false;
-    bool http = slashes == 4;
+    bool http = timers == 5;
 
     size_t st = 0;
     if (http) {
-        if (i >= len)
-            return false;
         st = ++i;
         if (i < len && line[i] == '-')
             i++;
-        i             = skip_digits(line, i, len);
-        size_t st_len = i - st;
-        if (st_len == 0 || st_len > 4 || i >= len || line[i] != ' ')
+        size_t start = i;
+        i = skip_digits(line, i, len);
+        if (i == start || i - st > 4 || i >= len || line[i] != ' ')
             return false;
     }
 
-    // Both traffic formats put the byte count here. A single physical
-    // line needs no field extraction or request scan for the joiner.
-    if (!out) {
-        if (i >= len)
-            return false;
-        size_t by = i + 1;
-        if (by < len && line[by] == '+')
-            by++;
-        size_t end = skip_digits(line, by, len);
-        return end > by && (end == len || line[end] == ' ');
-    }
+    // Validate the same prefix for joining and extraction. With logasap,
+    // both the final timer and the byte count can carry a leading plus.
+    size_t by = i + 1;
+    size_t digits = by + (by < len && line[by] == '+');
+    size_t end = skip_digits(line, digits, len);
+    if (end == digits || (end < len && line[end] != ' '))
+        return false;
+    if (!out)
+        return true;
 
     log_severity sev = LOG_SEV_INFO;
     if (http) {
@@ -1936,8 +1987,7 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
               : status >= 400            ? LOG_SEV_WARN
                                          : LOG_SEV_INFO;
         add_named(scratch, out, cfg, "response_code", line + st, i - st);
-        size_t by = ++i;
-        i         = find_byte(line, i, len, ' ');
+        i = end;
         add_named(scratch, out, cfg, "bytes", line + by, i - by);
 
         if (i + 2 < len && line[len - 1] == '"') {
@@ -1970,13 +2020,30 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
     size_t sv_len = be + be_len - sv;
     if (sv_len)
         add_named(scratch, out, cfg, "server", line + sv, sv_len);
-    out->lift_incomplete |= len < full;
+    // The client address, local clock and timers are only in the message.
+    out->lift_incomplete = true;
     return accept(out, sev, line + client, full - client);
+}
+
+static inline bool haproxy_lead(const char *line, size_t len)
+{
+    if (is_digit(line[0]) || line[0] == 'h')
+        return true;
+    // An unprefixed IPv6 client can begin with :: or a hex letter.
+    if (line[0] == ':')
+        return len > 1 && line[1] == ':';
+    for (size_t i = 0; i < len && i <= 4; i++) {
+        if (line[i] == ':')
+            return true;
+        if (!is_digit(line[i]) && (unsigned)((line[i] | 0x20) - 'a') > 5)
+            break;
+    }
+    return false;
 }
 
 bool text_haproxy_access(const char *line, size_t len)
 {
-    return len >= 40 && (is_digit(line[0]) || line[0] == 'h') &&
+    return len >= 40 && haproxy_lead(line, len) &&
            haproxy_traffic(nullptr, nullptr, line, len, nullptr);
 }
 
@@ -2009,14 +2076,9 @@ static bool parse_haproxy_line(arena *scratch, const json_parse_config *cfg, con
         return false;
     if (line[0] == '[')
         return haproxy_diag(scratch, cfg, line, len, out);
-    if (is_digit(line[0])) {
-        if (haproxy_controller(scratch, cfg, line, len, out))
-            return true;
-        return haproxy_traffic(scratch, cfg, line, len, out);
-    }
-    if (line[0] == 'h')
-        return haproxy_traffic(scratch, cfg, line, len, out);
-    return false;
+    if (is_digit(line[0]) && haproxy_controller(scratch, cfg, line, len, out))
+        return true;
+    return haproxy_lead(line, len) && haproxy_traffic(scratch, cfg, line, len, out);
 }
 
 static bool parse_nats_line(arena *scratch, const json_parse_config *cfg, const char *line,
@@ -2698,10 +2760,125 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
     return accept(out, h.sev, m, mn);
 }
 
+static constexpr unsigned PAIR_LAYOUT_MIN = 6;
+static constexpr unsigned PAIR_LAYOUT_RETRY = 16;
+
+typedef struct {
+    uint64_t   unique_bloom;
+    uint64_t   tail_bloom;
+    uint64_t   tail_shapes[2];
+    uint8_t    first_shape;
+    uint16_t   min_len;
+    uint8_t    count;
+    uint8_t    misses;
+    uint8_t    skip;
+    uint8_t    widths[_Countof(((logfmt_scan *)nullptr)->pairs)];
+    char       names[512];
+} pair_layout;
+
+static_assert(_Countof(((pair_layout *)nullptr)->widths) <= PARSE_MAX_FIELDS);
+
+static pair_layout g_pairs;
+
+static void pair_miss(void)
+{
+    if (++g_pairs.misses == 2) {
+        g_pairs.count = 0;
+        g_pairs.misses = 0;
+        g_pairs.skip = PAIR_LAYOUT_RETRY;
+    }
+}
+
+static void remember_pairs(const logfmt_pair *pairs, const log_field *fields, unsigned n)
+{
+    if (g_pairs.skip) {
+        g_pairs.skip--;
+        return;
+    }
+    size_t off = 0;
+    uint64_t bloom = 0;
+    g_pairs.tail_bloom = 0;
+    memset(g_pairs.tail_shapes, 0, sizeof(g_pairs.tail_shapes));
+    for (unsigned j = 0; j < n; j++) {
+        const char *key = pairs ? pairs[j].key.s : fields[j].key;
+        size_t len = pairs ? pairs[j].key.len : fields[j].key_len;
+        if ((pairs && !pairs[j].plain) || len + 1 > sizeof(g_pairs.names) - off) {
+            g_pairs.skip = PAIR_LAYOUT_RETRY;
+            return;
+        }
+        uint64_t bit = key_bloom_bit(key, len);
+        if (bloom & bit) {
+            size_t pos = 0;
+            for (unsigned k = 0; k < j; k++) {
+                if (g_pairs.widths[k] == len + 1 && mem_eq(g_pairs.names + pos, key, len)) {
+                    g_pairs.skip = PAIR_LAYOUT_RETRY;
+                    return;
+                }
+                pos += g_pairs.widths[k];
+            }
+        }
+        bloom |= bit;
+        if (j) {
+            g_pairs.tail_bloom |= bit;
+            parse_note_key_shape(g_pairs.tail_shapes, key[0], len);
+        } else
+            g_pairs.first_shape = (uint8_t)parse_key_shape(key[0], len);
+        g_pairs.widths[j] = (uint8_t)(len + 1);
+        mem_copy(g_pairs.names + off, key, len + 1);
+        off += len + 1;
+    }
+    g_pairs.unique_bloom = bloom;
+    g_pairs.min_len = (uint16_t)(off + n - 1);
+    g_pairs.count = (uint8_t)n;
+}
+
+[[gnu::always_inline]] static inline bool match_pairs(const char *s, size_t len,
+                                                      logfmt_pair *pairs, log_field *fields,
+                                                      const json_parse_config *direct,
+                                                      bool skip_first)
+{
+    size_t i = 0, off = skip_first ? g_pairs.widths[0] : 0;
+    for (unsigned j = skip_first; j < g_pairs.count; j++) {
+        size_t width = g_pairs.widths[j];
+        const char *key = s + i;
+        if (len - i < width || !mem_eq(key, g_pairs.names + off, width))
+            return false;
+        i += width;
+        off += width;
+        token value;
+        bool esc;
+        bool quoted = i < len && s[i] == '"';
+        i = pair_value(s, i, len, pairs || direct, &value, &esc);
+        if ((quoted && (value.s + value.len == s + len || (!pairs && esc))) ||
+            (direct && value.len > direct->max_field_bytes))
+            return false;
+        if (pairs)
+            pairs[j] = (logfmt_pair){ { key, width - 1 }, value, true, esc };
+        else
+            *fields++ = (log_field){ key, (uint32_t)(width - 1), value.s, (uint32_t)value.len };
+        if (i < len) {
+            if (s[i] != ' ')
+                return false;
+            i++;
+        }
+    }
+    if (i != len)
+        return false;
+    g_pairs.misses = 0;
+    return true;
+}
+
 // Require at least two complete pairs before committing any fields.
 static bool scan_logfmt(const char *s, size_t len, logfmt_scan *scan, bool standalone)
 {
-    len          = without_cr(s, len);
+    len = without_cr(s, len);
+    if (g_pairs.count) {
+        if (len >= g_pairs.min_len && match_pairs(s, len, scan->pairs, nullptr, nullptr, false)) {
+            scan->count = g_pairs.count;
+            return true;
+        }
+        pair_miss();
+    }
     size_t pairs = 0;
     bool   reuse = true;
     for (size_t i = skip_byte(s, 0, len, ' '); i < len; i = skip_byte(s, i, len, ' ')) {
@@ -2715,7 +2892,7 @@ static bool scan_logfmt(const char *s, size_t len, logfmt_scan *scan, bool stand
         pair.plain  = plain_key(s[key], i - key, classes);
         bool quoted = i + 1 < len && s[i + 1] == '"';
         i = pair_value(s, i + 1, len, true, &pair.val, &pair.esc);
-        if (quoted && pair.val.s + pair.val.len == s + len)
+        if (quoted && (pair.val.s + pair.val.len == s + len || (i < len && s[i] != ' ')))
             return false;
         if (standalone && (!(classes & KEY_ALNUM) || (i < len && s[i] != ' ')))
             return false;
@@ -2732,6 +2909,8 @@ static bool scan_logfmt(const char *s, size_t len, logfmt_scan *scan, bool stand
         pairs++;
     }
     scan->count = reuse ? pairs : 0;
+    if (scan->count >= PAIR_LAYOUT_MIN && !g_pairs.count)
+        remember_pairs(scan->pairs, nullptr, (unsigned)scan->count);
     return pairs >= 2;
 }
 
@@ -2750,6 +2929,14 @@ unsigned text_scan_fields(const char *s, size_t len, log_field *fields, unsigned
 {
     if (!g_keyclass_ready)
         keyclass_init();
+    if (g_pairs.count) {
+        if (g_pairs.count <= cap && len >= g_pairs.min_len &&
+            match_pairs(s, len, nullptr, fields, nullptr, false)) {
+            *plain = true;
+            return g_pairs.count;
+        }
+        pair_miss();
+    }
     unsigned n = 0;
     bool simple = true;
     for (size_t i = skip_byte(s, 0, len, ' '); i < len; i = skip_byte(s, i, len, ' ')) {
@@ -2769,19 +2956,74 @@ unsigned text_scan_fields(const char *s, size_t len, log_field *fields, unsigned
             return 0;
         fields[n++] = (log_field){ s + key, (uint32_t)width, value.s, (uint32_t)value.len };
     }
+    if (simple && n >= PAIR_LAYOUT_MIN && n <= _Countof(g_pairs.widths) && !g_pairs.count)
+        remember_pairs(nullptr, fields, n);
     *plain = simple;
     return n;
+}
+
+// A distinct set of plain fields, optionally preceded by a message, can
+// be decoded straight into the result. Check roles against the current
+// configuration even on the first record after a reload.
+static bool direct_logfmt(const json_parse_config *cfg, const char *line, size_t len,
+                          parsed_line *out)
+{
+    if (!g_pairs.count || !cfg->indexed || !cfg->lift_fields || out->field_count ||
+        (g_pairs.tail_shapes[0] & cfg->role_shapes[0]) ||
+        (g_pairs.tail_shapes[1] & cfg->role_shapes[1]))
+        return false;
+    size_t n = without_cr(line, len);
+    if (n < g_pairs.min_len)
+        return false;
+    unsigned bit = g_pairs.first_shape;
+    bool message = (cfg->role_shapes[bit >> 6] >> (bit & 63u)) & 1u;
+    unsigned count = g_pairs.count - (unsigned)message;
+    if (count > cfg->max_fields)
+        return false;
+    token msg = { line, len };
+    size_t start = 0;
+    if (message) {
+        size_t k = g_pairs.widths[0] - 1u;
+        if (!mem_eq(line, g_pairs.names, k + 1) ||
+            parse_key_rank(cfg->message_keys, cfg->message_key_count, line, k) == UINT32_MAX ||
+            parse_key_rank(cfg->time_keys, cfg->time_key_count, line, k) != UINT32_MAX ||
+            parse_key_rank(cfg->severity_keys, cfg->severity_key_count, line, k) != UINT32_MAX)
+            return false;
+        bool esc;
+        start = pair_value(line, k + 1, n, true, &msg, &esc);
+        if (esc || start == n || line[start] != ' ')
+            return false;
+        start++;
+    }
+    if (!match_pairs(line + start, n - start, nullptr, out->fields, cfg, message))
+        return false;
+    out->field_count = count;
+    out->key_bloom = message ? g_pairs.tail_bloom : g_pairs.unique_bloom;
+    out->keys_plain = true;
+    if (!message)
+        out->layout = RECORD_KEYS_LOGFMT;
+    return accept(out, out->severity, msg.s, msg.len);
 }
 
 bool text_parse_logfmt_scan(arena *scratch, const json_parse_config *cfg, const char *line,
                             size_t len, parsed_line *out, const logfmt_scan *scan)
 {
-    if (!scan) {
-        if (!g_keyclass_ready)
-            keyclass_init();
-        return parse_pairs(scratch, cfg, line, len, out, nullptr, 0);
-    }
-    return parse_pairs(scratch, cfg, line, len, out, scan->count ? scan->pairs : nullptr, scan->count);
+    if (scan)
+        return parse_pairs(scratch, cfg, line, len, out, scan->count ? scan->pairs : nullptr,
+                           scan->count);
+    if (!g_keyclass_ready)
+        keyclass_init();
+    if (direct_logfmt(cfg, line, len, out))
+        return true;
+    if (g_pairs.count)
+        pair_miss();
+    bool learn = !g_pairs.count && !out->field_count && cfg->indexed;
+    bool ok = parse_pairs(scratch, cfg, line, len, out, nullptr, 0);
+    if (learn && ok && out->layout == RECORD_KEYS_LOGFMT && out->keys_plain &&
+        !out->lift_incomplete && out->field_count >= PAIR_LAYOUT_MIN &&
+        out->field_count <= _Countof(g_pairs.widths))
+        remember_pairs(nullptr, out->fields, out->field_count);
+    return ok;
 }
 
 bool text_probe_logfmt_single(arena *scratch, const json_parse_config *cfg, const char *line,
@@ -2789,6 +3031,8 @@ bool text_probe_logfmt_single(arena *scratch, const json_parse_config *cfg, cons
 {
     if (!g_keyclass_ready)
         keyclass_init();
+    if (direct_logfmt(cfg, line, len, out))
+        return true;
     logfmt_scan scan;
     return scan_logfmt(line, len, &scan, false) &&
            text_parse_logfmt_scan(scratch, cfg, line, len, out, &scan);
@@ -2925,8 +3169,7 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
         return TEXT_NATS;
     if (digit0 && parse_go_std_line(scratch, cfg, line, len, out))
         return TEXT_GO;
-    if ((c0 == '[' || digit0 || c0 == 'h') &&
-        parse_haproxy_line(scratch, cfg, line, len, out))
+    if (parse_haproxy_line(scratch, cfg, line, len, out))
         return TEXT_HAPROXY;
     if ((c0 == '[' || c0 == 0x1b || (c0 >= 'A' && c0 <= 'Z')) &&
         parse_node_probe(scratch, cfg, line, len, out))

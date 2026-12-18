@@ -398,6 +398,93 @@ static void test_duplicates_and_caps(void)
     teardown(&f);
 }
 
+static void test_raw_field_coverage(void)
+{
+    fixture f;
+    compile(&f, "version: 1\n"
+        "patterns:\n"
+        "  pairs: {scan: [{optional: [{literal: 'WARN '}]}, {pairs: {as: kv}}]}\n"
+        "  prefix: {scan: [{pairs: {as: kv, complete: false}}, {literal: ' tail'}]}\n"
+        "formats:\n"
+        "  custom:\n"
+        "    rules:\n"
+        "      - {pattern: pairs, emit: {fields: {from: kv}}}\n"
+        "      - {pattern: prefix, emit: {fields: {from: kv}}}\n"
+        "    fallback: raw\n"
+        "  plain: {rules: [{pattern: pairs, emit: {message: kv.msg, fields: {from: kv}}}], fallback: raw}\n"
+        "  roles:\n"
+        "    rules:\n"
+        "      - pattern: pairs\n"
+        "        emit:\n"
+        "          message: {from: kv, keys: message_keys, consume: true}\n"
+        "          severity: {from: kv, keys: severity_keys, consume: true}\n"
+        "          time: {from: kv, keys: time_keys, consume: true}\n"
+        "          fields: {from: kv}\n"
+        "    fallback: raw\n"
+        "  subset: {rules: [{pattern: pairs, emit: {fields: {id: kv.id}}}], fallback: raw}\n"
+        "  copy: {rules: [{emit: {fields: {line: raw}}}], fallback: raw}\n");
+    const char *profiles[] = { "custom", "plain", "roles" };
+    for (unsigned i = 0; i < _Countof(profiles); i++) {
+        select_format(&f, profiles[i]);
+        CHECK(run(&f, "id=3 path=/") && !f.out.lift_incomplete);
+        CHECK(run(&f, "id=3 path=/\r") && !f.out.lift_incomplete);
+        CHECK_U64(f.out.field_count, 2);
+        CHECK(f.out.layout == RECORD_KEYS_LOGFMT);
+        CHECK(run(&f, "WARN id=3 path=/") && f.out.lift_incomplete);
+        CHECK_MEM(f.out.msg, f.out.msg_len, "WARN id=3 path=/");
+        CHECK_U64(f.out.field_count, 2);
+        field(&f, 0, "id", "3");
+        field(&f, 1, "path", "/");
+        if (i) {
+            CHECK(run(&f, "WARN id=3 msg=ready") && !f.out.lift_incomplete);
+            CHECK_MEM(f.out.msg, f.out.msg_len, "ready");
+        }
+    }
+    select_format(&f, "custom");
+    CHECK(run(&f, "id=3 path=/ tail") && f.out.lift_incomplete);
+    CHECK_MEM(f.out.msg, f.out.msg_len, "id=3 path=/ tail");
+    CHECK_U64(f.out.field_count, 2);
+    select_format(&f, "subset");
+    CHECK(run(&f, "id=3 path=/") && f.out.lift_incomplete);
+    CHECK_U64(f.out.field_count, 1);
+    field(&f, 0, "id", "3");
+    select_format(&f, "copy");
+    CHECK(run(&f, "id=3 path=/") && !f.out.lift_incomplete);
+    field(&f, 0, "line", "id=3 path=/");
+    teardown(&f);
+}
+
+static void test_detail_last_line(void)
+{
+    fixture f;
+    compile(&f, "version: 1\n"
+        "patterns:\n"
+        "  body: {scan: [{literal: body}], require: 'last = END && previous = BEGIN'}\n"
+        "formats:\n"
+        "  custom:\n"
+        "    rules:\n"
+        "      - emit:\n"
+        "          detail:\n"
+        "            - {when: 'matches(body, raw)', message: {literal: rewritten}}\n"
+        "            - {when: 'previous = body && same(raw, last)', message: {literal: done}}\n"
+        "    infer:\n"
+        "      - {when: 'last = END', severity: info}\n"
+        "      - {subject: event, when: 'last && len(last) = 0', severity: debug}\n"
+        "    fallback: raw\n");
+    CHECK(run(&f, "BEGIN\nbody\nEND"));
+    CHECK_MEM(f.out.msg, f.out.msg_len, "BEGIN\nrewritten\ndone");
+    CHECK(f.out.severity == LOG_SEV_INFO);
+    CHECK(run(&f, "BEGIN\r\nbody\r\nEND\r"));
+    CHECK_MEM(f.out.msg, f.out.msg_len, "BEGIN\r\nrewritten\r\ndone");
+    CHECK(f.out.severity == LOG_SEV_INFO);
+    CHECK(run(&f, "BEGIN\nbody\nEND\n"));
+    CHECK_MEM(f.out.msg, f.out.msg_len, "BEGIN\nbody\nEND\n");
+    CHECK(f.out.severity == LOG_SEV_DEBUG);
+    CHECK(run(&f, "END"));
+    CHECK(f.out.severity == LOG_SEV_INFO);
+    teardown(&f);
+}
+
 static void test_copied_crlf(void)
 {
     fixture f;
@@ -1120,9 +1207,11 @@ void suite_format(void)
     test_run("format/preference-and-includes", test_preference_and_includes);
     test_run("format/lists-and-required-values", test_lists_and_required_values);
     test_run("format/duplicates-and-caps", test_duplicates_and_caps);
+    test_run("format/raw-field-coverage", test_raw_field_coverage);
     test_run("format/detail-scratch", test_detail_scratch);
     test_run("format/lifting-disabled", test_lifting_disabled);
     test_run("format/bounded-detail", test_bounded_detail);
+    test_run("format/detail-last-line", test_detail_last_line);
     test_run("format/copied-crlf", test_copied_crlf);
     test_run("format/configured-role-crlf", test_configured_role_crlf);
     test_run("format/unzoned-numeric-date", test_unzoned_numeric_date);

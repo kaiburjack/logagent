@@ -282,7 +282,7 @@ static bool group_open(source *src, const entry *e)
     src->join_mode        = (uint8_t)src->ml_rule->mode;
     src->join_pattern_hash = src->ml_rule->pattern_hash;
     src->join_named       = src->ml_rule->program != nullptr;
-    src->join_malformed   = src->join_named && e->malformed;
+    src->join_malformed   = e->malformed;
     src->join_python      = src->join_mode == ML_AUTO && multiline_python_header(e->msg, e->msg_len);
     src->join_active      = true;
     src->join_deadline_ms = JOIN_DEADLINE_PENDING;

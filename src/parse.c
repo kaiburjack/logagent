@@ -150,6 +150,7 @@ static void file_roles(json_parse_config *cfg, const char *const *keys, uint32_t
         size_t n = strlen(keys[i]);
         if (n == 0 || parse_key_rank(keys, i, keys[i], n) != UINT32_MAX)
             continue;
+        parse_note_key_shape(cfg->role_shapes, keys[i][0], n);
         unsigned         h    = role_slot_of(keys[i], n);
         parse_role_slot *slot = &cfg->role_slot[h];
         if (slot->count == PARSE_SLOT_WALK)
@@ -172,6 +173,7 @@ void parse_config_index(json_parse_config *cfg)
     cfg->time_first     = first_bytes(cfg->time_keys, cfg->time_key_count);
     cfg->message_first  = first_bytes(cfg->message_keys, cfg->message_key_count);
     memset(cfg->role_slot, 0, sizeof(cfg->role_slot));
+    memset(cfg->role_shapes, 0, sizeof(cfg->role_shapes));
     file_roles(cfg, cfg->message_keys, cfg->message_key_count, PARSE_ROLE_MESSAGE);
     file_roles(cfg, cfg->time_keys, cfg->time_key_count, PARSE_ROLE_TIME);
     file_roles(cfg, cfg->severity_keys, cfg->severity_key_count, PARSE_ROLE_SEVERITY);

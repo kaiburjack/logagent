@@ -99,7 +99,8 @@ then the selected text program. A format with `json: explicit` chooses the
 position of a JSON scan itself. Disabling JSON turns off both mechanisms.
 The first successful rule supplies the message and fields. A miss preserves
 the original event. Inference, timestamp checks, redaction, edits and
-routing work on the resulting record. Synthetic events bypass application
+routing work on the resulting record. Each attempt resets the scratch
+arena, including retries of synthetic events that bypass application
 parsing.
 
 Each decision follows the same [selector precedence](config.md#parser-precedence).
@@ -123,6 +124,40 @@ retain their priority. The pipeline can also borrow slices from a raw access
 log. The record writer verifies field offsets before storing them relative
 to the retained message. Decoding, clipping or editing a value can require
 an owned copy instead.
+
+The native and configurable logfmt scanners share one fixed table of up to
+64 plain field names. The names and their equals signs must fit in 512 bytes.
+The scanner learns layouts with at least six fields, verifies the exact bytes
+of each name and delimiter on the next line, and reads all values afresh.
+The table holds no values or configuration references. Any difference in
+the layout sends the whole line through the usual scanner. After two misses
+in a row, the scanner pauses learning for 16 eligible scans.
+
+For distinct names the table also remembers a Bloom filter of all keys
+and one for the keys after the first. The native parser can write fields
+directly into the result when a 128-bit mask of initials and lengths modulo
+four rules out message, time and severity roles. It checks the first key
+separately so a leading message such as `msg="GET /items"` can be selected
+without using a field slot. The key must match a configured message name
+exactly and have no time or severity role. The second Bloom filter preserves
+other names that share a bit with the message. Any possible role in a later
+field, duplicate, escape or exceeded limit uses normal role assignment.
+Reindexing the configuration rebuilds the role mask.
+
+For logfmt records that keep the original message, the writer compares the
+cost of copying values with storing offsets. A short pair has at most 123
+bytes in total and at most 63 bytes in either key or value. When all pairs
+are short and each span follows the previous one by at most three bytes,
+each field takes two bytes. Each byte stores a two-bit gap and a six-bit
+length. The first gap starts at the beginning of the message. Larger gaps
+and reordered spans can use four bytes per short field when the message
+fits in 1,023 bytes. Other layouts can use eight bytes per field with
+16-bit offsets and lengths. All three forms add a four-byte header with
+the total key and value byte count for sizing outgoing requests.
+
+Rows that fit the 95-byte value table still get a chance to share their
+values. When only the shorter offsets would save space, the writer also
+allows for sharing a last value of at least 16 bytes before choosing offsets.
 
 **Recovery keeps only acknowledged decisions.** Native automatic joining
 uses the checkpoint's `.voices` file. Custom remembered join modes use
@@ -149,9 +184,15 @@ During that wait the scanner can still match the leading keys shared by successi
 Reloading the configuration discards the layout.
 
 **Redaction can skip short strings.** A key in a message needs room for a separator
-and at least one byte of value. The shortest token shape is `Basic ` followed by eight
-encoded bytes. The redactor computes a minimum length from the configured rules. It checks
-a structured field's name separately, so a secret field with a one-byte value is still masked.
+and at least one byte of value. The shortest token shape is `Basic ` followed by four
+encoded bytes. The redactor computes a minimum length from the configured rules. Even
+when the message is too short to scan, the redactor checks structured field names
+so a secret field with a one-byte value is still masked.
+
+For logfmt messages starting with the first field's key, the redactor can check the
+message and fields together. It must have searched the whole message and found no
+possible secret key or token prefix. Each key and value must also lie entirely inside
+those bytes. A possible match or a separately decoded field requires individual checks.
 
 **Queued records keep only the origin data their destinations need.** On a 64-bit build the
 header occupies 32 bytes. The field count and reference count each fit in one byte. The pipeline
@@ -161,9 +202,16 @@ takes the original reference. Each additional sink needs one more reference.
 
 Cloud Logging and Elasticsearch with document IDs need the original end offset and a hash
 of the input timestamp to distinguish entries across restarts. The pipeline checks the selected
-destinations on each record. If any needs an ID, or the record spans multiple lines, a 16-byte
-block after the fields holds the offset, hash and line count. Loki and OTLP estimate request
+destinations on each record. If any needs an ID, a 16-byte block after the fields holds
+the offset, hash and line count. Records spanning multiple lines also use this block
+for their line count, even when the offset is absent. Loki and OTLP estimate request
 sizes independently of the optional block.
+
+On reload, a replacement sink may need IDs for records queued without file positions.
+The offset in the acknowledgement ring marks a safe checkpoint and can be the same
+for several records. Instead, the replacement uses the full source sequence and a
+process-local timestamp mixed with the record's read time. A leading `q` distinguishes
+these IDs from file positions. They survive retries within the process.
 
 The header reserves 24 bits for the source sequence number. From sequence 16,777,215
 onwards, the record stores the full 64-bit number at the end. Acknowledgements use the
@@ -221,17 +269,27 @@ record for its own storage. Loki and OTLP include the full names and values when
 The table also records which key lengths occur, modulo 16. Loki can skip a search for label
 fields when no length matches. Any overlap still requires comparing the names.
 
+When a Loki sink promotes a single field such as `response_code`, it can keep up
+to 16 bytes of its raw value alongside the last stream index. A repeated value
+can reuse that stream within the batch if the source, source serial and output
+stream still match. Loki checks the first eligible field in each record before
+reusing the index. Changes to pod metadata advance the source serial.
+
 The Spring parser reuses the last timestamp with a time zone when every byte matches and the
-next byte is a space. It can copy the four standard fields together when they fit the configured
-limits. Shorter layouts and fields that need truncation take the ordinary path.
+next byte is a space. It recognises a single-digit PID and the usual ` ---` separator together.
+It can copy the four standard fields together when they fit the configured
+limits. Shorter layouts and fields that need truncation take the ordinary path. Searches
+for closing brackets and the logger separator stop at the first newline so that a joined
+stack frame cannot complete a malformed header.
 
 When a sink queue drains, its read and write positions return to the start of the pointer
 array. Repeated short bursts reuse the same pages even if the configured queue is much deeper.
 While any record remains queued the positions still wrap around the array in order.
 
 **Loki can size a short entry before writing it.** A metadata pair with at most 123 bytes of
-key and value needs six bytes of protobuf framing. When all fields together fit that bound,
-their names need no changes and none can be omitted, the record already gives their total size.
+key and value needs six bytes of protobuf framing. The two- and four-byte offset forms guarantee
+that bound for every pair. Other records qualify when all fields together fit that bound.
+If names need no changes and no fields can be omitted, the record already gives their total size.
 With identity and severity available in the sink cache and no extra record markers, the encoder
 can reserve the entire entry once and write the final length up front. It can do the same when
 structured metadata is off. Other entries still have their length filled in after encoding.
@@ -309,9 +367,9 @@ Kubernetes permissions to edit that ConfigMap.
 the GCE metadata server. Its own timer refreshes the token at 80% of its lifetime, so an idle node
 does not wake up an hour later with expired credentials. Without a token, the sink holds its
 records instead of dropping them: a cluster without Workload Identity set up yet backs up and logs
-it, but loses nothing. Every entry carries an `insertId` built from the node, the file's inode and
-the record's byte offset. So the server deduplicates a record replayed after a restart instead of
-billing it twice.
+it, but loses nothing. Entries read for this sink carry an `insertId` based on the node,
+the file and the record's position. This lets the server deduplicate a record replayed
+after a restart. [Records moved on reload](config.md#sinks-1) can have temporary IDs.
 
 **"I don't know yet" is a real answer.** A filter on a pod label cannot be evaluated before the
 apiserver watch has seen the pod. The watcher does not guess: it defers the file and records the

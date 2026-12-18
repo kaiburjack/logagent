@@ -82,6 +82,10 @@ static_assert(GCP_MAX_REQUEST > GCP_MAX_ENTRY + 64u * 1024,
 
 static constexpr int GCP_TOKEN_WAIT_MS = 250;
 
+static constexpr size_t INSERT_ID_NODE_MAX   = 48;
+static constexpr size_t INSERT_ID_PREFIX_MAX = INSERT_ID_NODE_MAX + 3 + 2 * 16;
+static constexpr size_t INSERT_ID_MAX        = INSERT_ID_PREFIX_MAX + RECORD_ID_SUFFIX_MAX;
+
 #define GCP_NODE_LABEL "compute.googleapis.com/resource_name"
 
 static constexpr unsigned LEAD_SLOTS  = 128;
@@ -138,7 +142,7 @@ typedef struct {
     bool             lead_stderr;
     size_t           said_once_labels;
     size_t           unsaid;
-    char             iid_prefix[128];
+    char             iid_prefix[INSERT_ID_PREFIX_MAX];
     size_t           iid_prefix_len;
     const source    *iid_src;
     ino_t            iid_ino;
@@ -816,17 +820,15 @@ static int encode_payload(gcp_sink *gs, buf *b, const record *r, field_mask cons
     return buf_puts_lit(b, "}");
 }
 
-static size_t build_insert_id(gcp_sink *gs, char *id, size_t cap, const record *r)
+static size_t build_insert_id(gcp_sink *gs, char id[static INSERT_ID_MAX], const record *r)
 {
-    (void)cap;
-
     const gce_facts *f = gcemeta_facts(gs->meta);
     if (gs->iid_src != r->src || gs->iid_ino != r->src->ino ||
         gs->iid_birth != r->src->birth_ns || gs->iid_facts != f) {
         const char *node = node_of(gs);
         size_t      n    = strlen(node);
-        if (n > 48)
-            n = 48;
+        if (n > INSERT_ID_NODE_MAX)
+            n = INSERT_ID_NODE_MAX;
         memcpy(gs->iid_prefix, node, n);
         gs->iid_prefix[n++] = '-';
         n += hex64_put(gs->iid_prefix + n, (uint64_t)r->src->ino);
@@ -843,16 +845,13 @@ static size_t build_insert_id(gcp_sink *gs, char *id, size_t cap, const record *
 
     size_t n = gs->iid_prefix_len;
     memcpy(id, gs->iid_prefix, n);
-    record_origin origin = record_origin_of(r);
-    n += hex64_put(id + n, origin.stamp);
-    id[n++] = '-';
-    return n + u64_decimal(id + n, origin.end_offset);
+    return n + record_write_id_suffix(id + n, r);
 }
 
 static int encode_insert_id(gcp_sink *gs, buf *b, const record *r)
 {
-    char   id[128];
-    size_t n = build_insert_id(gs, id, sizeof(id), r);
+    char   id[INSERT_ID_MAX];
+    size_t n = build_insert_id(gs, id, r);
 
     if (buf_puts_lit(b, "\"insertId\":") != 0)
         return -1;
@@ -1145,8 +1144,8 @@ static int encode_payload_pb(gcp_sink *gs, buf *b, const record *r, field_mask c
 
 static int encode_insert_id_pb(gcp_sink *gs, buf *b, const record *r)
 {
-    char   id[128];
-    size_t n = build_insert_id(gs, id, sizeof(id), r);
+    char   id[INSERT_ID_MAX];
+    size_t n = build_insert_id(gs, id, r);
     return put_text_pb(b, PB_ENTRY_INSERT_ID, id, (uint32_t)n);
 }
 

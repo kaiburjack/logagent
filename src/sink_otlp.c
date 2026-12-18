@@ -78,7 +78,7 @@ typedef struct {
 
     int       *next;
     bool      *repair;
-    size_t    *keep;
+    size_t     keep;
     uint8_t   *fcut;
     uint32_t   enc_cuts;
     uint64_t   est_bytes;
@@ -378,71 +378,39 @@ static bool body_sent(const otlp_sink *os, const record *r)
         r->lift_incomplete)
         return true;
 
-    if (record_field_data_bytes(r) > OTLP_ATTR_MAX) {
+    if (os->lift_nulls || record_field_data_bytes(r) > OTLP_ATTR_MAX) {
         record_field_iter it;
         log_field         f;
         record_fields_begin(r, &it);
         while (record_field_next(&it, &f))
-            if (f.key_len > OTLP_ATTR_MAX || f.val_len > OTLP_ATTR_MAX)
+            if (f.key_len > OTLP_ATTR_MAX || f.val_len > OTLP_ATTR_MAX ||
+                (os->lift_nulls && log_field_is_null(f.val, f.val_len)))
                 return true;
     }
     return false;
 }
 
-static uint64_t weight_without_body(const record *r)
+static size_t body_that_fits(const record *r, size_t room, bool repair)
 {
-    uint64_t          w = 1024 + 2 * (24 + 6 * (uint64_t)OTLP_ATTR_MAX);
-    record_field_iter it;
-    log_field         f;
-    record_fields_begin(r, &it);
-    while (record_field_next(&it, &f)) {
-        size_t k = f.key_len < OTLP_ATTR_MAX ? f.key_len : OTLP_ATTR_MAX;
-        size_t v = f.val_len < OTLP_ATTR_MAX ? f.val_len : OTLP_ATTR_MAX;
-        w += 24 + 3 * (uint64_t)(k + v);
+    if (!repair)
+        return room >= r->msg_len ? SIZE_MAX : utf8_cut(r->msg, r->msg_len, room);
+
+    // Match buf_append_utf8_fixed. Only malformed bytes expand to U+FFFD.
+    const unsigned char *p = (const unsigned char *)r->msg;
+    size_t               keep = 0;
+    while (keep < r->msg_len && room) {
+        size_t seq  = p[keep] < 0x80 ? 1 : utf8_seq_len(p + keep, r->msg_len - keep);
+        size_t cost = seq ? seq : 3;
+        if (cost > room)
+            break;
+        room -= cost;
+        keep += seq ? seq : 1;
     }
-    return w;
+    return keep;
 }
 
-static size_t body_that_fits(const otlp_sink *os, const record *r, bool repair)
+static bool encode_tail(otlp_sink *os, buf *b, const record *r, bool cut)
 {
-    if (!body_sent(os, r))
-        return SIZE_MAX;
-    uint64_t rest = weight_without_body(r);
-    uint64_t room = rest < OTLP_MAX_REQUEST ? (OTLP_MAX_REQUEST - rest) / (repair ? 3 : 1) : 0;
-    if (room >= r->msg_len)
-        return SIZE_MAX;
-    return utf8_cut(r->msg, r->msg_len, (size_t)room);
-}
-
-static bool encode_record(otlp_sink *os, buf *b, const record *r, bool repair, size_t keep)
-{
-    size_t m;
-    if (pb_begin_big(b, OTLP_F_LOG_RECORDS, &m) != 0)
-        return false;
-
-    if (pb_fixed64(b, OTLP_F_TIME_UNIX_NANO, r->ts_ns) != 0)
-        return false;
-    if (r->severity != LOG_SEV_UNKNOWN) {
-        if (pb_uint64(b, OTLP_F_SEVERITY_NUMBER, otlp_severity_number(r->severity)) != 0)
-            return false;
-        if (pb_string(b, OTLP_F_SEVERITY_TEXT, log_severity_name(r->severity)) != 0)
-            return false;
-    }
-
-    bool cut = keep < r->msg_len;
-    if (body_sent(os, r) && (!cut || keep)) {
-        const char *msg  = r->msg;
-        size_t      mlen = cut ? keep : r->msg_len;
-        if (repair) {
-            if (!text_repair(&os->fixup_val, msg, mlen))
-                return false;
-            msg  = os->fixup_val.p;
-            mlen = os->fixup_val.len;
-        }
-        if (otlp_put_any_string(b, OTLP_F_BODY, msg, mlen) != 0)
-            return false;
-    }
-
     if (!put_marks(b, r, cut))
         return false;
     if (!file_attrs(os, r) || buf_append(b, os->attrs.p, os->attrs.len) != 0)
@@ -484,6 +452,70 @@ static bool encode_record(otlp_sink *os, buf *b, const record *r, bool repair, s
     if (have_span && pb_bytes(b, OTLP_F_SPAN_ID, span, sizeof(span)) != 0)
         return false;
 
+    return true;
+}
+
+// Only a single large record can require a body cut. Measure its actual
+// attributes in the existing output buffer, then rewind before encoding.
+// Keep the original attribute order and count each attribute cut only once.
+static bool fit_single_body(otlp_sink *os, buf *b, size_t start, const record *r, bool repair)
+{
+    size_t saved = b->len;
+    uint32_t cuts = os->enc_cuts;
+    // At the request limit the LogRecord, Body and StringValue each have
+    // a single-byte tag followed by a four-byte length.
+    size_t framing = otlp_group_head_size(os->scope.len, os->resource.len, OTLP_MAX_REQUEST) +
+                     3 * (1 + pb_varint_size(OTLP_MAX_REQUEST));
+    for (bool cut = false;; cut = true) {
+        if (!encode_tail(os, b, r, cut))
+            return false;
+        size_t used = framing + (b->len - start);
+        b->len = saved;
+        os->enc_cuts = cuts;
+        if (used >= OTLP_MAX_REQUEST)
+            return false;
+        os->keep = body_that_fits(r, OTLP_MAX_REQUEST - used, repair);
+        // Add the truncation marker only if the complete body did not fit.
+        if (cut || r->truncated || os->keep >= r->msg_len)
+            return true;
+    }
+}
+
+static bool encode_record(otlp_sink *os, buf *b, const record *r, bool repair)
+{
+    size_t m;
+    if (pb_begin_big(b, OTLP_F_LOG_RECORDS, &m) != 0)
+        return false;
+
+    size_t start = b->len;
+    if (pb_fixed64(b, OTLP_F_TIME_UNIX_NANO, r->ts_ns) != 0)
+        return false;
+    if (r->severity != LOG_SEV_UNKNOWN) {
+        if (pb_uint64(b, OTLP_F_SEVERITY_NUMBER, otlp_severity_number(r->severity)) != 0)
+            return false;
+        if (pb_string(b, OTLP_F_SEVERITY_TEXT, log_severity_name(r->severity)) != 0)
+            return false;
+    }
+
+    if (body_sent(os, r)) {
+        if (os->ns.rec_count == 1 && os->est_bytes >= OTLP_MAX_REQUEST / 2 &&
+            !fit_single_body(os, b, start, r, repair))
+            return false;
+        size_t mlen = LA_MIN(os->keep, (size_t)r->msg_len);
+        if (repair) {
+            buf *fixed = &os->fixup_val;
+            bool ok = text_repair(fixed, r->msg, mlen) &&
+                      otlp_put_any_string(b, OTLP_F_BODY, fixed->p, fixed->len) == 0;
+            buf_reset(fixed);
+            buf_shrink(fixed, os->piece);
+            if (!ok)
+                return false;
+        } else if (otlp_put_any_string(b, OTLP_F_BODY, r->msg, mlen) != 0)
+            return false;
+    }
+
+    if (!encode_tail(os, b, r, os->keep < r->msg_len))
+        return false;
     return pb_end_big(b, m) == 0;
 }
 
@@ -553,7 +585,7 @@ static bool encode_batch(otlp_sink *os)
             return false;
         for (int i = g->head; i >= 0; i = os->next[i]) {
             os->enc_cuts = resource_cuts;
-            if (!encode_record(os, w, os->ns.recs[i], os->repair[i], os->keep[i]))
+            if (!encode_record(os, w, os->ns.recs[i], os->repair[i]))
                 return false;
             os->fcut[i] = os->enc_cuts < UINT8_MAX ? (uint8_t)os->enc_cuts : UINT8_MAX;
             size_t written = w->len - start - room;
@@ -606,8 +638,7 @@ static int group_index_for(otlp_sink *os, const record *r)
     return (int)os->group_count++;
 }
 
-static void batch_append(otlp_sink *os, record *r, int gi, bool repair, size_t keep,
-                         uint64_t est)
+static void batch_append(otlp_sink *os, record *r, int gi, bool repair, uint64_t est)
 {
     otlp_group *g = &os->groups[gi];
     uint32_t    i = os->ns.rec_count++;
@@ -616,7 +647,6 @@ static void batch_append(otlp_sink *os, record *r, int gi, bool repair, size_t k
     os->ns.recs[i] = r;
     os->next[i]    = -1;
     os->repair[i]  = repair;
-    os->keep[i]    = keep;
     if (g->tail < 0)
         g->head = (int)i;
     else
@@ -626,8 +656,7 @@ static void batch_append(otlp_sink *os, record *r, int gi, bool repair, size_t k
 
 static uint64_t record_estimate(const record *r, bool *repair)
 {
-    size_t fields = r->field_width == FIELD_IN_MESSAGE ? record_field_data_bytes(r)
-                                                      : record_blob_len(r);
+    size_t fields = record_fields_in_message(r) ? record_field_data_bytes(r) : record_blob_len(r);
     uint64_t est = (uint64_t)r->msg_len + fields + (uint64_t)r->field_count * 24 + 312;
     if (r->shared_keys)
         est += record_shared_bytes(r) + r->field_count;
@@ -759,15 +788,14 @@ static void settle_unread(otlp_sink *os, const char *how)
 
 static void batch_delivered(otlp_sink *os, uint64_t now_ms)
 {
-    for (uint32_t i = 0; i < os->ns.rec_count; i++) {
-        if (os->keep[i] >= os->ns.recs[i]->msg_len)
-            continue;
+    if (os->ns.rec_count == 1 && os->keep < os->ns.recs[0]->msg_len) {
+        const record *r = os->ns.recs[0];
         char who[SOURCE_DESCRIBE_MAX];
         metric_inc(os->m_cut);
         log_warn("sink %s: a record from %s went with %zu of its %zu bytes of body, cut to fit "
                  "the %u bytes a request may weigh",
-                 os->ns.base.name, source_describe(os->ns.recs[i]->src, who, sizeof who),
-                 os->keep[i], (size_t)os->ns.recs[i]->msg_len, OTLP_MAX_REQUEST);
+                 os->ns.base.name, source_describe(r->src, who, sizeof who),
+                 os->keep, (size_t)r->msg_len, OTLP_MAX_REQUEST);
     }
     cuts_settled(os);
     sink_ceiling_taken(&os->ceiling, os->ns.base.name, now_ms);
@@ -801,11 +829,13 @@ static bool batch_halved(otlp_sink *os, const char *why)
 
     uint64_t was = os->est_bytes;
     sink_ceiling_refused(&os->ceiling, was, now_mono_ms());
-    metric_inc(os->ns.base.m.split);
-    log_warn("sink %s: a request of %u record(s), about %llu bytes, was refused as too large "
-             "(%s); they go again in requests of about %llu bytes at most",
-             os->ns.base.name, n, (unsigned long long)was, why,
-             (unsigned long long)os->ceiling.bytes);
+    if (why) {
+        metric_inc(os->ns.base.m.split);
+        log_warn("sink %s: a request of %u record(s), about %llu bytes, was refused as too large "
+                 "(%s); they go again in requests of about %llu bytes at most",
+                 os->ns.base.name, n, (unsigned long long)was, why,
+                 (unsigned long long)os->ceiling.bytes);
+    }
 
     os->ns.rec_count = 0;
     os->ns.rec_bytes = 0;
@@ -975,12 +1005,7 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
             break;
 
         bool     repair;
-        uint64_t est  = record_estimate(r, &repair);
-        size_t   keep = SIZE_MAX;
-        if (est > OTLP_MAX_REQUEST) {
-            keep = body_that_fits(os, r, repair);
-            est  = OTLP_MAX_REQUEST;
-        }
+        uint64_t est = record_estimate(r, &repair);
         if (os->ns.rec_count && os->est_bytes + est > os->ceiling.bytes) {
             os->est_full = true;
             break;
@@ -990,16 +1015,20 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
         if (gi == GROUP_BATCH_FULL)
             break;
 
-        if (os->ns.rec_count == 0)
+        if (os->ns.rec_count == 0) {
             os->ns.first_added_ms = now_ms;
+            os->keep = SIZE_MAX;
+            if (est > OTLP_MAX_REQUEST)
+                est = OTLP_MAX_REQUEST;
+        }
         os->ns.rec_bytes += record_footprint(r);
         os->est_bytes    += est;
         if (waited) {
             if (++os->back_at == os->back_count)
                 os->back_at = os->back_count = 0;
-            batch_append(os, r, gi, repair, keep, est);
+            batch_append(os, r, gi, repair, est);
         } else {
-            batch_append(os, rqueue_pop(&s->q), gi, repair, keep, est);
+            batch_append(os, rqueue_pop(&s->q), gi, repair, est);
         }
     }
 
@@ -1014,7 +1043,15 @@ static bool otlp_tick(sink *s, uint64_t now_ms)
                      UINT64_MAX))
         return false;
 
-    if (!encode_batch(os)) {
+    bool encoded = encode_batch(os);
+    if (encoded && os->wire.raw_len > OTLP_MAX_REQUEST) {
+        // Group headers can repeat large resource attributes. Split locally
+        // before sending a batch whose estimate omitted that overhead.
+        if (batch_halved(os, nullptr))
+            return false;
+        encoded = false;
+    }
+    if (!encoded) {
         log_error("sink %s: could not encode %u record(s); dropping them", s->name,
                   os->ns.rec_count);
         sink_failed(s, SINK_ERR_LOCAL);
@@ -1043,7 +1080,6 @@ static void otlp_free(otlp_sink *os)
     netsink_free(&os->ns);
     free(os->next);
     free(os->repair);
-    free(os->keep);
     free(os->fcut);
     free(os->cluster);
     free(os->header_file);
@@ -1239,9 +1275,8 @@ sink *sink_otlp_new(const sink_config *sc, evloop *l, const char *node)
     os->ns.recs = calloc(sc->batch_entries, sizeof(*os->ns.recs));
     os->next    = calloc(sc->batch_entries, sizeof(*os->next));
     os->repair  = calloc(sc->batch_entries, sizeof(*os->repair));
-    os->keep    = calloc(sc->batch_entries, sizeof(*os->keep));
     os->fcut    = calloc(sc->batch_entries, sizeof(*os->fcut));
-    if (!os->ns.recs || !os->next || !os->repair || !os->keep || !os->fcut)
+    if (!os->ns.recs || !os->next || !os->repair || !os->fcut)
         goto fail;
 
     if (otlp_put_scope(&os->scope, "logagent", LOGAGENT_VERSION) != 0)

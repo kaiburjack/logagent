@@ -560,6 +560,43 @@ static bool head_has(const sink *s, const char *key, const char *val)
     return false;
 }
 
+static void test_termination_retries_reuse_redaction_scratch(void)
+{
+    rig r;
+    if (!rig_up(&r, "redact: {shapes: [aws_key]}\n", nullptr))
+        return;
+    sink out = { 0 };
+    CHECK(sink_init(&out, "stdout", &keeps, 8, 1));
+    sink *sinks[] = { &out };
+    pipeline_configure(r.pipe, r.cfg, sinks, 1);
+    source *src = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 8);
+    CHECK(src != nullptr);
+    if (src) {
+        tailer t;
+        CHECK(tailer_init(&t, 4096, 4096, 4096, pipeline_emit, r.pipe));
+        const pod_termination end = { .reason = "AKIAIOSFODNN7EXAMPLE" };
+        CHECK(emit_line(r.pipe, src, 10, "fill"));
+        CHECK(!sink_accepts(&out));
+        CHECK(!tailer_emit_end(&t, src, 0, &end));
+
+        memstat_counts before, after;
+        memstat_read(&before);
+        for (unsigned i = 0; i < 4096; i++)
+            CHECK(!tailer_emit_end(&t, src, 0, &end));
+        memstat_read(&after);
+        CHECK_U64(after.mallocs, before.mallocs);
+
+        record_release(rqueue_pop(&out.q));
+        CHECK(tailer_emit_end(&t, src, 0, &end));
+        CHECK(head_has(&out, "reason", "[REDACTED]"));
+        record_release(rqueue_pop(&out.q));
+        tailer_free(&t);
+        source_release(src);
+    }
+    sink_destroy(&out);
+    rig_down(&r);
+}
+
 static void test_rules_no_program_holds_are_run_as_written(void)
 {
     static char yaml[96 * 1024];
@@ -1025,6 +1062,43 @@ static void test_logconfig_rebinds_multiline_limits(void)
     rig_down(&r);
     config_free(next);
     config_logconfig_free(doc);
+}
+
+static void test_restored_time_field_key_limit(void)
+{
+    for (unsigned len = PARSE_MAX_KEY_BYTES; len <= PARSE_MAX_KEY_BYTES + 1; len++) {
+        char key[PARSE_MAX_KEY_BYTES + 2], yaml[1024], line[256];
+        memset(key, 'a', len);
+        key[len] = '\0';
+        snprintf(yaml, sizeof(yaml),
+                 "parse:\n"
+                 "  library:\n"
+                 "    version: 1\n"
+                 "    patterns:\n"
+                 "      row: {scan: [{pairs: {as: kv}}]}\n"
+                 "    formats:\n"
+                 "      test:\n"
+                 "        rules:\n"
+                 "          - pattern: row\n"
+                 "            emit:\n"
+                 "              time: {from: kv.%s, consume: true, layout: unix}\n"
+                 "              fields: {from: kv}\n"
+                 "        fallback: raw\n"
+                 "  text: {use: test}\n", key);
+        rig r;
+        if (!rig_up(&r, yaml, nullptr))
+            return;
+        snprintf(line, sizeof(line), "%s=1", key);
+        source src = { .pod = ID };
+        entry e = { .src = &src, .msg = line, .msg_len = strlen(line),
+                    .ts_ns = UINT64_C(1780000000000000000) };
+        parsed_line pl;
+        CHECK_U64(pipeline_preview(r.pipe, &e, &pl), e.ts_ns);
+        CHECK(pl.has_ts && pl.ts_key_len == len);
+        CHECK_U64(pl.field_count, len == PARSE_MAX_KEY_BYTES ? 1 : 0);
+        CHECK(pl.lift_incomplete == (len > PARSE_MAX_KEY_BYTES));
+        rig_down(&r);
+    }
 }
 
 static void test_custom_selector_precedence(void)
@@ -1515,8 +1589,11 @@ void suite_matching(void)
     arena_init(&g_arena, 32 * 1024);
     test_run("matching/logconfig-rebinds-multiline-limits", test_logconfig_rebinds_multiline_limits);
     test_run("matching/custom-selector-precedence", test_custom_selector_precedence);
+    test_run("matching/restored-time-field-key-limit", test_restored_time_field_key_limit);
     test_run("matching/rejected-entries-keep-preference",
              test_rejected_entries_keep_parser_preference);
+    test_run("matching/termination-retries-reuse-redaction-scratch",
+             test_termination_retries_reuse_redaction_scratch);
     test_run("matching/text-for-meta-honors-labels", test_text_for_meta_honors_labels);
     test_run("matching/only-effective-parser-waits-for-metadata",
              test_only_effective_parser_waits_for_metadata);

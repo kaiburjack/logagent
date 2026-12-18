@@ -73,6 +73,7 @@ typedef struct json_parse_config {
 
     uint32_t severity_first, time_first, message_first;
     parse_role_slot role_slot[64];
+    uint64_t        role_shapes[2];
     bool            indexed;
 
     bool     lift_fields;
@@ -81,6 +82,19 @@ typedef struct json_parse_config {
     size_t   max_field_bytes;
     size_t   max_line_bytes;
 } json_parse_config;
+
+// A disjoint set of (initial, length mod 4) rules out all special roles
+// for a whole logfmt layout. Collisions still go through the full lookup.
+static inline unsigned parse_key_shape(char first, size_t len)
+{
+    return ((unsigned char)first & 31u) * 4 + (unsigned)(len & 3u);
+}
+
+static inline void parse_note_key_shape(uint64_t shapes[2], char first, size_t len)
+{
+    unsigned bit = parse_key_shape(first, len);
+    shapes[bit >> 6] |= UINT64_C(1) << (bit & 63u);
+}
 
 #define CUT_MARKER     "..."
 static constexpr int CUT_MARKER_LEN = 3;

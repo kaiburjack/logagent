@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "http.h"
 #include "log.h"
@@ -98,6 +99,8 @@ typedef struct {
     const source *memo_src;
     log_stream    memo_stream;
     bool          memo_fieldless;
+    uint8_t       memo_value_len;
+    char          memo_value[16];
 
     buf           id_memo;
     buf sev_memo[LOG_SEV_FATAL + 1];
@@ -210,11 +213,27 @@ static loki_facts facts_of(const loki_sink *ls, const record *r)
     } };
 }
 
+static bool is_label_field(const loki_sink *ls, const log_field *lf, uint32_t f)
+{
+    return lf->key_len == ls->label_field_lens[f] &&
+           mem_eq(lf->key, ls->label_fields[f], lf->key_len) &&
+           !(ls->lift_nulls && log_field_is_null(lf->val, lf->val_len));
+}
+
+static bool find_label_field(const loki_sink *ls, const record *r, uint32_t f, log_field *lf)
+{
+    record_field_iter it;
+    record_fields_begin(r, &it);
+    while (r->shared_keys ? record_shared_next(&it, lf) : record_field_next(&it, lf))
+        if (is_label_field(ls, lf, f))
+            return true;
+    return false;
+}
+
 static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t cap, size_t *len,
-                         bool *none, bool *from_fields, uint32_t *cut)
+                         bool *none, log_field *promoted, uint32_t *cut)
 {
     *none        = false;
-    *from_fields = false;
     *cut         = 0;
     size_t at    = 0;
     bool   first = true;
@@ -253,16 +272,8 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
             at = (size_t)v;
             continue;
         }
-        record_field_iter it;
-        log_field         lf;
-        for (record_fields_begin(r, &it); record_field_next(&it, &lf);) {
-            if (lf.key_len != ls->label_field_lens[f] ||
-                memcmp(lf.key, ls->label_fields[f], lf.key_len) != 0)
-                continue;
-
-            if (ls->lift_nulls && log_field_is_null(lf.val, lf.val_len))
-                continue;
-
+        log_field lf = *promoted;
+        if ((ls->label_field_count == 1 && lf.key) || find_label_field(ls, r, f, &lf)) {
             char   value[128];
             size_t n = lf.val_len < sizeof(value) - 1 ? lf.val_len : sizeof(value) - 1;
             n        = utf8_cut(lf.val, lf.val_len, n);
@@ -287,9 +298,8 @@ static bool build_labels(const loki_sink *ls, const record *r, char *out, size_t
             value[w] = '\0';
             if ((v = append_label(out, cap, at, &first, ls->label_fields[f], value)) < 0)
                 return false;
-            at           = (size_t)v;
-            *from_fields = true;
-            break;
+            at        = (size_t)v;
+            *promoted = lf;
         }
     }
 
@@ -310,19 +320,43 @@ static constexpr int STREAM_BATCH_FULL   = -1;
 static constexpr int STREAM_UNLABELLABLE = -2;
 static constexpr int STREAM_NO_LABELS    = -3;
 
-static bool names_a_label_field(const loki_sink *ls, const record *r)
+static bool label_fields_match(const loki_sink *ls, const record *r, log_field *promoted)
 {
-    if (!(record_key_lengths(r) & ls->label_lengths))
+    if (!ls->memo_fieldless && !ls->memo_value_len)
         return false;
+    if (!(record_key_lengths(r) & ls->label_lengths))
+        return ls->memo_fieldless;
+    log_field lf;
+    if (ls->memo_value_len) {
+        if (!find_label_field(ls, r, 0, &lf))
+            return false;
+        *promoted = lf;
+        return lf.val_len == ls->memo_value_len && mem_eq(lf.val, ls->memo_value, lf.val_len);
+    }
     record_field_iter it;
-    log_field         lf;
     for (record_fields_begin(r, &it); record_field_next(&it, &lf);)
         for (uint32_t f = 0; f < ls->label_field_count; f++)
-            if (lf.key_len == ls->label_field_lens[f] &&
-                memcmp(lf.key, ls->label_fields[f], lf.key_len) == 0 &&
-                !source_field(r->src, lf.key, lf.key_len))
-                return true;
-    return false;
+            if (is_label_field(ls, &lf, f) && !source_field(r->src, lf.key, lf.key_len))
+                return false;
+    return true;
+}
+
+static int remember_stream(loki_sink *ls, const record *r, int idx, const log_field *promoted,
+                           uint32_t cut)
+{
+    ls->memo_src       = r->src;
+    ls->memo_stream    = r->stream;
+    ls->memo_serial    = r->src->serial;
+    ls->memo_idx       = idx;
+    ls->labels_cut     = cut;
+    ls->memo_fieldless = !promoted->key;
+    ls->memo_value_len = 0;
+    if (ls->label_field_count == 1 && promoted->val_len &&
+        promoted->val_len <= sizeof(ls->memo_value)) {
+        ls->memo_value_len = (uint8_t)promoted->val_len;
+        mem_copy(ls->memo_value, promoted->val, promoted->val_len);
+    }
+    return idx;
 }
 
 static const char *tenant_for(loki_sink *ls, const record *r)
@@ -356,17 +390,18 @@ static int tenant_index_for(loki_sink *ls, const record *r)
 
 static int stream_index_for(loki_sink *ls, const record *r)
 {
+    log_field promoted = { 0 };
     if (ls->memo_src == r->src && ls->memo_stream == r->stream &&
         ls->memo_serial == r->src->serial && ls->memo_idx >= 0 &&
         (uint32_t)ls->memo_idx < ls->stream_count &&
-        (ls->label_field_count == 0 || (ls->memo_fieldless && !names_a_label_field(ls, r))))
+        (ls->label_field_count == 0 || label_fields_match(ls, r, &promoted)))
         return ls->memo_idx;
 
-    char     labels[LOKI_LABELS_MAX];
-    size_t   len;
-    bool     none, from_fields;
-    uint32_t cut;
-    if (!build_labels(ls, r, labels, sizeof(labels), &len, &none, &from_fields, &cut))
+    char      labels[LOKI_LABELS_MAX];
+    size_t    len;
+    bool      none;
+    uint32_t  cut;
+    if (!build_labels(ls, r, labels, sizeof(labels), &len, &none, &promoted, &cut))
         return none ? STREAM_NO_LABELS : STREAM_UNLABELLABLE;
 
     int tenant = ls->tenants ? tenant_index_for(ls, r) : 0;
@@ -377,15 +412,8 @@ static int stream_index_for(loki_sink *ls, const record *r)
 
     for (uint32_t i = 0; i < ls->stream_count; i++) {
         if (ls->streams[i].labels_len == len && ls->streams[i].tenant == tenant &&
-            memcmp(ls->streams[i].labels, labels, len) == 0) {
-            ls->memo_src           = r->src;
-            ls->memo_stream        = r->stream;
-            ls->memo_serial        = r->src->serial;
-            ls->memo_fieldless     = !from_fields;
-            ls->labels_cut         = cut;
-            ls->memo_idx           = (int)i;
-            return (int)i;
-        }
+            memcmp(ls->streams[i].labels, labels, len) == 0)
+            return remember_stream(ls, r, (int)i, &promoted, cut);
     }
 
     if (ls->stream_count >= LOKI_MAX_STREAMS) {
@@ -402,13 +430,7 @@ static int stream_index_for(loki_sink *ls, const record *r)
     ls->est_bytes += len + 8;
     ls->label_bytes += len + 8;
 
-    ls->memo_src          = r->src;
-    ls->memo_stream       = r->stream;
-    ls->memo_serial       = r->src->serial;
-    ls->memo_fieldless    = !from_fields;
-    ls->labels_cut        = cut;
-    ls->memo_idx          = (int)ls->stream_count;
-    return (int)ls->stream_count++;
+    return remember_stream(ls, r, (int)ls->stream_count++, &promoted, cut);
 }
 
 static void batch_append(loki_sink *ls, record *r, int si, uint32_t est, uint32_t cut)
@@ -529,9 +551,10 @@ static void batch_settle(loki_sink *ls)
 static uint64_t entry_estimate(const loki_sink *ls, const record *r)
 {
     uint64_t est = (uint64_t)record_message_len(r) + LOKI_ENTRY_OVERHEAD;
-    est += record_field_data_bytes(r) + (uint64_t)r->field_count * LOKI_PAIR_FRAMING;
-    if (ls->structured_metadata)
+    if (ls->structured_metadata) {
+        est += record_field_data_bytes(r) + (uint64_t)r->field_count * LOKI_PAIR_FRAMING;
         est += r->src->fields_len + (uint64_t)r->src->field_count * LOKI_PAIR_FRAMING;
+    }
     return est;
 }
 
@@ -636,6 +659,7 @@ static bool key_is_label(const char *k, size_t len)
 }
 
 static constexpr size_t SHORT_PAIR_MAX = 123;
+static_assert(RECORD_SHORT_PAIR_MAX <= SHORT_PAIR_MAX);
 
 static inline char *write_short_pair(char *p, const char *key, size_t key_len, const char *val,
                                      size_t val_len)
@@ -766,9 +790,27 @@ static void encode_timestamp(push_metadata *memo, uint64_t ns)
 
 static char *write_short_fields(char *p, const record *r)
 {
+    if (r->field_width == FIELD_IN_MESSAGE_DELTA) {
+        const char *fields = record_blob(r) + sizeof(uint32_t);
+        const char *at = r->msg;
+        for (unsigned i = 0; i < r->field_count; i++) {
+            log_field item = record_delta_field(&at, fields + i * 2);
+            p = write_short_pair(p, item.key, item.key_len, item.val, item.val_len);
+        }
+        return p;
+    }
+    if (r->field_width == FIELD_IN_MESSAGE_SHORT) {
+        const char *fields = record_blob(r) + sizeof(uint32_t);
+        for (unsigned i = 0; i < r->field_count; i++) {
+            log_field item = record_short_field(r->msg, fields + i * sizeof(uint32_t));
+            p = write_short_pair(p, item.key, item.key_len, item.val, item.val_len);
+        }
+        return p;
+    }
     record_field_iter it;
     log_field         f;
-    for (record_fields_begin(r, &it); record_field_next(&it, &f);)
+    record_fields_begin(r, &it);
+    while (r->shared_keys ? record_shared_next(&it, &f) : record_field_next(&it, &f))
         p = write_short_pair(p, f.key, f.key_len, f.val, f.val_len);
     return p;
 }
@@ -812,7 +854,7 @@ static bool encode_fields(loki_sink *ls, buf *w, const record *r, push_metadata 
         if (buf_reserve(w, pairs) != 0)
             return false;
         char *p = w->p + start;
-        while (record_field_next(&it, &f)) {
+        while (r->shared_keys ? record_shared_next(&it, &f) : record_field_next(&it, &f)) {
             if ((size_t)f.key_len + f.val_len > SHORT_PAIR_MAX) {
                 w->len = (size_t)(p - w->p);
                 if (!put_large_metadata(w, f.key, f.key_len, f.val, f.val_len))
@@ -862,7 +904,9 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r, push_metadata *
         if (sink_memo_holds(&ls->id, r)) {
             body += id->len;
             bool simple = !r->field_count ||
-                          (r->keys_plain && !ls->lift_nulls && bytes <= SHORT_PAIR_MAX);
+                          (r->keys_plain && !ls->lift_nulls &&
+                           (bytes <= SHORT_PAIR_MAX || r->field_width == FIELD_IN_MESSAGE_SHORT ||
+                            r->field_width == FIELD_IN_MESSAGE_DELTA));
             exact = simple && (r->severity == LOG_SEV_UNKNOWN || sev->len) &&
                     !r->truncated && !r->reassembled && !r->joined;
         }
@@ -1075,7 +1119,7 @@ static uint32_t lead_of_one_tenant(loki_sink *ls)
     return lead;
 }
 
-static bool cut_push(loki_sink *ls)
+static bool cut_push(loki_sink *ls, uint32_t refused_count)
 {
     if (ls->ns.rec_count == 0)
         return false;
@@ -1083,6 +1127,8 @@ static bool cut_push(loki_sink *ls)
     ls->send_count = fitting_prefix(ls);
     if (ls->send_count > lead)
         ls->send_count = lead;
+    if (refused_count && ls->send_count >= refused_count)
+        ls->send_count = refused_count / 2;
 
     if (!encode_push(ls)) {
         log_error("sink %s: could not encode %u record(s); dropping them", ls->ns.base.name,
@@ -1115,26 +1161,62 @@ static void send_batch(loki_sink *ls)
     netsink_post(&ls->ns, ls->path, hdrs, nh, ls->packed.p, ls->packed.len, loki_done);
 }
 
-static uint64_t loki_limit_in(const http_response *r)
+static uint64_t loki_limit_in(const char *p, const char *end)
 {
-    if (!r->body || r->body_len < 3)
+    // A named limit can discard future records before sending them. Require
+    // gRPC's complete byte counts, even when a proxy adds its own text.
+    if (end - p < 2 || p[0] != ' ' || p[1] != '(')
         return 0;
-    const char *end = r->body + r->body_len;
-    const char *p   = memmem(r->body, r->body_len, "vs.", 3);
-    if (!p)
-        return 0;
-    p += 3;
-    while (p < end && *p == ' ')
-        p++;
-    uint64_t v   = 0;
-    bool     any = false;
-    for (; p < end && *p >= '0' && *p <= '9'; p++) {
-        if (v > (UINT64_MAX - 9) / 10)
-            return 0;
-        v   = v * 10 + (uint64_t)(*p - '0');
-        any = true;
+    p += 2;
+    uint64_t bytes[2] = { 0 };
+    for (unsigned i = 0; i < _Countof(bytes); i++) {
+        if (i) {
+            if (end - p < 5 || memcmp(p, " vs. ", 5) != 0)
+                return 0;
+            p += 5;
+        }
+        for (; p < end && *p >= '0' && *p <= '9'; p++) {
+            unsigned digit = (unsigned)(*p - '0');
+            if (bytes[i] > (UINT64_MAX - digit) / 10)
+                return 0;
+            bytes[i] = bytes[i] * 10 + digit;
+        }
     }
-    return any ? v : 0;
+    return p < end && *p == ')' && bytes[0] > bytes[1] ? bytes[1] : 0;
+}
+
+static bool loki_size_refusal(const http_response *r, uint64_t *limit)
+{
+    static const char bare[] = "larger than max";
+    static const char *const errors[] = {
+        "message larger than max", "message after decompression larger than max",
+    };
+    *limit = 0;
+    if (!r->body)
+        return false;
+    const char *end = r->body + r->body_len;
+    if (r->body_len >= sizeof(bare) - 1 && !memcmp(r->body, bare, sizeof(bare) - 1)) {
+        *limit = loki_limit_in(r->body + sizeof(bare) - 1, end);
+        if (*limit)
+            return true;
+    }
+    // A clipped message size error can end before the numbers. It still
+    // calls for splitting this push. A rate "larger than maximum" does not.
+    for (size_t i = 0; i < _Countof(errors); i++) {
+        size_t n = strlen(errors[i]);
+        for (size_t j = 0; j + n <= r->body_len; j++) {
+            const char *s = r->body + j;
+            if ((*s != 'm' && *s != 'M') || strncasecmp(s, errors[i], n) != 0)
+                continue;
+            if (j && (isalnum((unsigned char)s[-1]) || s[-1] == '_'))
+                continue;
+            if (s + n < end && (isalnum((unsigned char)s[n]) || s[n] == '_'))
+                continue;
+            *limit = loki_limit_in(s + n, end);
+            return true;
+        }
+    }
+    return false;
 }
 
 static const char *rejection_hint(const loki_sink *ls, const http_response *r)
@@ -1217,7 +1299,15 @@ static void loki_done(void *ud, const http_response *r)
         return;
     }
 
-    bool too_large = r->ok && (r->status == 413 || netsink_mentions(r, "larger than max", true));
+    // A throttling response can say the request rate is larger than maximum.
+    // Keep retryable statuses out of the size-refusal check.
+    if (!r->ok || r->status < 400 || r->status == 408 || r->status == 429) {
+        netsink_retry(&ls->ns, now, r->retry_after_ms, why, ls->send_count);
+        return;
+    }
+
+    uint64_t limit;
+    bool too_large = loki_size_refusal(r, &limit) || r->status == 413;
     if (too_large && ls->send_count == 1) {
         char what[96];
         snprintf(what, sizeof(what), "Loki refused a push of it alone with HTTP %d", r->status);
@@ -1226,7 +1316,6 @@ static void loki_done(void *ud, const http_response *r)
         return;
     }
     if (too_large) {
-        uint64_t limit = loki_limit_in(r);
         if (limit)
             ls->max_push_said = limit;
         ls->ceiling.refused_ms = now;
@@ -1238,26 +1327,28 @@ static void loki_done(void *ud, const http_response *r)
         if (ls->push_est && ls->push_est < push)
             next = next * ls->push_est / push;
 
-        uint32_t sent  = ls->send_count;
-        bool     recut = false;
-        if (next >= LOKI_PUSH_MIN) {
+        if (push >= LOKI_PUSH_MIN) {
+            if (next < LOKI_PUSH_MIN)
+                next = LOKI_PUSH_MIN;
+            if (next > was)
+                next = was;
             ls->ceiling.bytes = next;
-            recut             = fitting_prefix(ls) < sent;
-            if (!recut)
-                ls->ceiling.bytes = was;
-        }
-        if (recut) {
             metric_set(ls->m_ceiling, next);
             metric_inc(ls->ns.base.m.split);
             char said[80] = "";
             if (limit)
                 snprintf(said, sizeof(said), "; it takes %" PRIu64 " bytes", limit);
-            log_warn("sink %s: Loki refused a %" PRIu64 "-byte push as larger than it accepts "
-                     "(HTTP %d%s); max_push_bytes lowered from %" PRIu64 " to %" PRIu64
-                     " and the %u record(s) re-cut to fit",
-                     ls->ns.base.name, push, r->status, said, was, next, ls->ns.rec_count);
+            if (next < was)
+                log_warn("sink %s: Loki refused a %" PRIu64 "-byte push as larger than it accepts "
+                         "(HTTP %d%s); max_push_bytes lowered from %" PRIu64 " to %" PRIu64
+                         " and the %u record(s) re-cut to fit",
+                         ls->ns.base.name, push, r->status, said, was, next, ls->ns.rec_count);
+            else
+                log_warn("sink %s: Loki refused a %" PRIu64 "-byte push (HTTP %d%s); "
+                         "retrying with fewer than %u records",
+                         ls->ns.base.name, push, r->status, said, ls->send_count);
 
-            if (!cut_push(ls)) {
+            if (!cut_push(ls, ls->send_count)) {
                 netsink_idle(&ls->ns);
                 return;
             }
@@ -1266,11 +1357,7 @@ static void loki_done(void *ud, const http_response *r)
         }
     }
 
-    bool permanent = too_large || (r->ok && r->status >= 400 && r->status < 500 &&
-                                   r->status != 429 && r->status != 408);
-    if (r->ok && r->status >= 500 && netsink_mentions(r, "invalid name", true))
-        permanent = true;
-    if (permanent) {
+    if (too_large || r->status < 500 || netsink_mentions(r, "invalid name", true)) {
         int n = (int)(r->body_len > 400 ? 400 : r->body_len);
         sink_refused(&ls->ns.base, loop_now_ms(ls->ns.loop), ls->send_count,
                      "sink %s: Loki refused some or all of %u record(s) with HTTP %d%s: %.*s",
@@ -1308,8 +1395,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
         if (!r)
             break;
 
-        uint64_t est = entry_estimate(ls, r);
-        if (ls->max_push_said && est > ls->max_push_said) {
+        if (ls->max_push_said && record_message_len(r) > ls->max_push_said) {
             record *bad = rqueue_pop(&s->q);
             if (!ls->oversized_warned) {
                 ls->oversized_warned = true;
@@ -1323,6 +1409,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
             record_release(bad);
             continue;
         }
+        uint64_t est = entry_estimate(ls, r);
         if (ls->ns.rec_count && ls->est_bytes + est > ls->ceiling.bytes) {
             ls->est_full = true;
             break;
@@ -1380,7 +1467,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
         return false;
     }
 
-    if (!cut_push(ls))
+    if (!cut_push(ls, 0))
         return false;
 
     netsink_begin(&ls->ns, now_ms);

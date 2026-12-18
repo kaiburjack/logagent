@@ -22,6 +22,7 @@ typedef struct {
     bool truncated[SINK_MAX];
     bool reassembled[SINK_MAX];
     bool joined[SINK_MAX];
+    bool malformed[SINK_MAX];
     uint32_t lines[SINK_MAX];
     uint64_t ts_ns[SINK_MAX];
     uint64_t start[SINK_MAX];
@@ -48,6 +49,7 @@ static bool collect(void *ud, const entry *e)
     s->truncated[s->n]   = e->truncated;
     s->reassembled[s->n] = e->reassembled;
     s->joined[s->n]      = e->joined;
+    s->malformed[s->n]   = e->malformed;
     s->lines[s->n]       = e->line_count;
     s->ts_ns[s->n]       = e->ts_ns;
     s->start[s->n]       = e->start_offset;
@@ -732,6 +734,37 @@ static void test_malformed_line_never_locks_auto(void)
     CHECK_U64((uint64_t)s.n, 3);
     CHECK(!s.joined[0] && !s.joined[1] && !s.joined[2]);
     CHECK_STR(s.msg[1], "{\"level\":\"info\",\"msg\":\"a\"}");
+    source_release(src);
+    tailer_free(&t);
+}
+
+static void test_buffered_head_keeps_cri_status(void)
+{
+    multiline_rule r = multiline_rule_defaults();
+    r.mode           = ML_INDENTED;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, &r);
+    source *src = feed(&t, "broken\n" TS " stdout F   detail\n"
+                           "single\n" TS " stdout F valid\n"
+                           "  torn detail\n"
+                           "last broken\n");
+    CHECK_U64((uint64_t)s.n, 3);
+    CHECK_STR(s.msg[0], "broken\n  detail");
+    CHECK(s.joined[0] && s.malformed[0]);
+    CHECK_STR(s.msg[1], "single");
+    CHECK(!s.joined[1] && s.malformed[1]);
+    CHECK_STR(s.msg[2], "valid\n  torn detail");
+    CHECK(s.joined[2] && !s.malformed[2]);
+
+    r.mode = ML_TIMESTAMP;
+    tailer_refresh_group(&t, src);
+    s.refuse = 1;
+    CHECK(tailer_flush_expired(&t, src, now_mono_ms()));
+    CHECK(!tailer_flush_expired(&t, src, now_mono_ms()));
+    CHECK_U64((uint64_t)s.n, 4);
+    CHECK_STR(s.msg[3], "last broken");
+    CHECK(!s.joined[3] && s.malformed[3]);
     source_release(src);
     tailer_free(&t);
 }
@@ -2797,6 +2830,7 @@ void suite_tailer(void)
     test_run("tailer/cut-fragment-ships-nothing-past-the-gap",
              test_cut_fragment_ships_nothing_past_the_gap);
     test_run("tailer/malformed-never-locks", test_malformed_line_never_locks_auto);
+    test_run("tailer/buffered-head-keeps-cri-status", test_buffered_head_keeps_cri_status);
     test_run("tailer/malformed-during-partial", test_malformed_line_during_partial);
     test_run("tailer/timestamped-exception-context", test_auto_timestamped_exception_context);
     test_run("tailer/bracketed-levels-after-go-dump", test_auto_bracketed_levels_after_go_dump);

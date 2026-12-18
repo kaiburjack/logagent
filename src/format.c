@@ -1158,6 +1158,7 @@ static bool render_detail(const format_action *a, const emission *e, writer *w)
     line.head = e->match;
     line.open = true;
     line.cached = nullptr;
+    line.detail_parent = e->ctx;
     while (at < line.event_len) {
         if (line.event[at] != '\n')
             return false;
@@ -1359,8 +1360,8 @@ static pat_context subject_view(const pat_context *ctx, subject on)
         view.first = view.event;
         view.first_len = nl ? (size_t)(nl - view.event) : view.event_len;
     }
-    if (on == SUBJECT_LAST && !view.previous) {
-        size_t at = view.event_len;
+    if (!view.previous) {
+        size_t at = view.first_len == view.event_len ? 0 : view.event_len;
         while (at && view.event[at - 1] != '\n')
             at--;
         view.previous = view.event + at;
@@ -1425,6 +1426,26 @@ static bool apply_action(const format_action *a, const pat_context *view, const 
     return true;
 }
 
+static bool spans_event(const pat_context *view, const char *s, size_t len)
+{
+    return s == view->event && (len == view->event_len ||
+                                (len + 1 == view->event_len && s[len] == '\r'));
+}
+
+static bool fields_cover_event(const field_spec *fields, const pat_context *view,
+                               const pat_match *match, const parsed_line *out)
+{
+    if (fields->map >= 0) {
+        const pat_value *map = &match->values[fields->map];
+        if (spans_event(view, map->s, map->len))
+            return true;
+    }
+    for (unsigned i = 0; i < fields->count && i < out->field_count; i++)
+        if (spans_event(view, out->fields[i].val, out->fields[i].val_len))
+            return true;
+    return false;
+}
+
 static bool try_rule(const format_rule *rule, unsigned index, bool retry, const pat_context *ctx,
                      parsed_line *out, uint16_t *hint)
 {
@@ -1450,6 +1471,9 @@ static bool try_rule(const format_rule *rule, unsigned index, bool retry, const 
             return false;
     } else if (!apply_action(a, &view, match, out)) {
         return false;
+    } else if (out->msg == view.event && out->msg_len == view.event_len && out->field_count &&
+               !out->lift_incomplete && !fields_cover_event(&a->fields, &view, match, out)) {
+        out->lift_incomplete = true;
     }
     if (hint) {
         view.result = out;

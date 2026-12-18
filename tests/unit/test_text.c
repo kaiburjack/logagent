@@ -281,6 +281,215 @@ static void test_logfmt_record_boundaries(void)
     }
 }
 
+static void test_logfmt_malformed_quotes(void)
+{
+    static const char *const broken[] = {
+        "id=1 path=\"/bad",
+        "id=1 path=\"/bad\\\"",
+        "id=1 path=\"/ok\"status=503",
+        "id=1 path=\"\"status=503",
+    };
+    for (size_t i = 0; i < _Countof(broken); i++) {
+        parsed_line pl = run(TEXT_LOGFMT, broken[i]);
+        CHECK(pl.matched && pl.lift_incomplete && field_is(&pl, "id", "1"));
+        CHECK_MEM(pl.msg, pl.msg_len, broken[i]);
+        CHECK(!run(TEXT_ISTIO, broken[i]).matched);
+        CHECK(!run(TEXT_GO, broken[i]).matched);
+    }
+    parsed_line pl = run(TEXT_LOGFMT, "id=1 path=\"/ok\"\tstatus=503");
+    CHECK(pl.matched && !pl.lift_incomplete && field_is(&pl, "status", "503"));
+}
+
+static void test_logfmt_changing_layouts(void)
+{
+    static const char *const rows[] = {
+        "id=41 path=/svc code=200 user=amy duration=1 host=api",
+        "id=42 path=\"/a b\" code=503 user= duration=2 host=",
+        "id=43 path=/x code=201 user=joe duration=3 host=\"a\\\"b\"",
+        "id=44 path=/x code=200 user=joe duration=3 host=\"a b\" ",
+        "id=45 path=/x code=202 user=kim duration=5 port=8080",
+        "id=46 path=/x code=203 user=tom duration=4 host=api zone=dev",
+        "id=47 path=/y code=204 user=lea duration=6",
+        "id=48 path=/x code=205 user=kim duration=8 host=api\r",
+        "id=49 path=/x code=206 user=kim duration=9 host=api  ",
+        "id=50 path=/x code=207 user=kim duration=9 host=api id=11",
+        "id=51 path=/y code=208 user=amy duration=7 host=api",
+        "id=52 path=/y code=209 user=amy duration=7 host=api",
+    };
+    json_parse_config cfg = limits();
+    parse_config_index(&cfg);
+    for (unsigned i = 0; i < 80; i++) {
+        const char *s = rows[i < 20 ? 0 : i % _Countof(rows)];
+        size_t len = strlen(s);
+        logfmt_scan scan;
+        bool ok = text_logfmt_record(s, len, &scan);
+        CHECK(ok);
+        if (!ok)
+            continue;
+        parsed_line a = { 0 }, b = { 0 };
+        arena *mem = scratch_arena();
+        arena_reset(mem);
+        CHECK(text_parse_logfmt_scan(mem, &cfg, s, len, &a, &scan));
+        CHECK(text_parse_logfmt_scan(mem, &cfg, s, len, &b, nullptr));
+        CHECK(a.field_count == b.field_count && a.keys_plain == b.keys_plain &&
+              a.lift_incomplete == b.lift_incomplete && a.key_bloom == b.key_bloom);
+        for (unsigned j = 0; j < a.field_count && j < b.field_count; j++) {
+            const log_field *x = &a.fields[j], *y = &b.fields[j];
+            CHECK(x->key == y->key && x->key_len == y->key_len && x->val_len == y->val_len &&
+                  !memcmp(x->val, y->val, y->val_len));
+        }
+    }
+
+    log_field fields[8];
+    bool plain;
+    for (unsigned i = 0; i < 24; i++)
+        CHECK(text_scan_fields(rows[0], strlen(rows[0]), fields, 8, &plain) == 6 && plain);
+    CHECK(!text_scan_fields(rows[0], strlen(rows[0]), fields, 5, &plain));
+    CHECK(!text_scan_fields(rows[2], strlen(rows[2]), fields, 8, &plain));
+    CHECK(text_scan_fields(rows[4], strlen(rows[4]), fields, 8, &plain) == 6 && plain);
+    CHECK_MEM(fields[5].key, fields[5].key_len, "port");
+    CHECK_MEM(fields[5].val, fields[5].val_len, "8080");
+    const char *tab = "id=1 path=/x code=203 user=tom duration=4 host=api\tzone=dev";
+    CHECK(text_scan_fields(tab, strlen(tab), fields, 8, &plain) == 6);
+    CHECK_MEM(fields[5].val, fields[5].val_len, "api\tzone=dev");
+    CHECK(!text_logfmt_record(tab, strlen(tab), &(logfmt_scan){ 0 }));
+}
+
+static void test_logfmt_direct_projection(void)
+{
+    static const char line[] =
+        "id=41 path=\"/the path\" code=503 user=warn duration=1756000000 host=api";
+    json_parse_config cfg = limits();
+    parse_config_index(&cfg);
+    arena *a = scratch_arena();
+    parsed_line pl;
+    for (unsigned i = 0; i < 32; i++) {
+        parsed_line_reset(&pl);
+        CHECK(text_parse_logfmt_scan(a, &cfg, line, sizeof(line) - 1, &pl, nullptr));
+        CHECK_U64(pl.field_count, 6);
+        CHECK(pl.keys_plain && !pl.lift_incomplete && field_is(&pl, "path", "/the path"));
+    }
+    // Reindex the same config object while the names are still cached.
+    cfg.message_keys[0] = "path";
+    cfg.severity_keys[0] = "user";
+    cfg.time_keys[0] = "duration";
+    parse_config_index(&cfg);
+    for (unsigned i = 0; i < 2; i++) {
+        parsed_line_reset(&pl);
+        CHECK(i ? text_parse_logfmt_scan(a, &cfg, line, sizeof(line) - 1, &pl, nullptr)
+                : text_probe_logfmt_single(a, &cfg, line, sizeof(line) - 1, &pl));
+        CHECK_MEM(pl.msg, pl.msg_len, "/the path");
+        CHECK(pl.has_ts && pl.severity == LOG_SEV_WARN && pl.field_count == 3);
+        CHECK_U64(pl.ts_ns, UINT64_C(1756000000000000000));
+    }
+
+    cfg = limits();
+    parse_config_index(&cfg);
+    for (unsigned i = 0; i < 4; i++) {
+        for (unsigned j = 0; j < 24; j++) {
+            parsed_line_reset(&pl);
+            CHECK(text_probe_logfmt_single(a, &cfg, line, sizeof(line) - 1, &pl));
+            CHECK(pl.field_count == 6 && !pl.lift_incomplete);
+        }
+        json_parse_config limited = cfg;
+        if (i == 0)
+            limited.max_field_bytes = 5;
+        if (i == 1)
+            limited.max_fields = 4;
+        if (i == 2)
+            limited.lift_fields = false;
+        const char *row = i == 3 ? "id=8 path=x code=503 user=me duration=1 host=\"a\\\"b\"" : line;
+        parsed_line_reset(&pl);
+        CHECK(text_parse_logfmt_scan(a, &limited, row, strlen(row), &pl, nullptr));
+        CHECK(pl.lift_incomplete == (i < 3));
+        CHECK_U64(pl.field_count, i == 1 ? 4 : i == 2 ? 0 : 6);
+        if (i == 0)
+            CHECK(field_is(&pl, "path", "/t..."));
+        if (i == 3)
+            CHECK(field_is(&pl, "host", "a\"b"));
+    }
+    static const char duplicate[] = "id=1 path=x code=503 user=me host=one host=two";
+    for (unsigned i = 0; i < 32; i++) {
+        parsed_line_reset(&pl);
+        CHECK(text_probe_logfmt_single(a, &cfg, duplicate, sizeof(duplicate) - 1, &pl));
+        CHECK(pl.field_count == 5 && pl.lift_incomplete && field_is(&pl, "host", "one"));
+    }
+}
+
+// Compare the indexed projection with the streaming parser, which never
+// consults the learned layout. Keep both sets of arena values alive.
+static void check_message_projection(json_parse_config *cfg, const char *line)
+{
+    arena *a = scratch_arena();
+    arena_reset(a);
+    parsed_line expected = { 0 }, actual = { 0 };
+    size_t len = strlen(line);
+    cfg->indexed = false;
+    CHECK(text_parse(TEXT_LOGFMT, a, cfg, line, len, &expected));
+    parse_config_index(cfg);
+    CHECK(text_parse_logfmt_scan(a, cfg, line, len, &actual, nullptr));
+    CHECK(actual.msg_len == expected.msg_len && !memcmp(actual.msg, expected.msg, actual.msg_len));
+    CHECK(actual.has_ts == expected.has_ts && actual.ts_ns == expected.ts_ns &&
+          actual.severity == expected.severity && actual.layout == expected.layout);
+    CHECK(actual.field_count == expected.field_count && actual.key_bloom == expected.key_bloom &&
+          actual.keys_plain == expected.keys_plain && actual.lift_incomplete == expected.lift_incomplete);
+    for (unsigned j = 0; j < actual.field_count && j < expected.field_count; j++) {
+        const log_field *x = &actual.fields[j], *y = &expected.fields[j];
+        CHECK(x->key == y->key && x->key_len == y->key_len && x->val_len == y->val_len &&
+              !memcmp(x->val, y->val, x->val_len));
+    }
+}
+
+static void test_logfmt_leading_message(void)
+{
+#define TAIL " id=17 path=/x code=200 user=warn duration=1 rc=ok"
+    static const char line[] = "msg=\"GET /items now\"" TAIL;
+    json_parse_config cfg = limits();
+    cfg.max_fields = 6;
+    cfg.max_field_bytes = 4;
+    parse_config_index(&cfg);
+    // Removing the message from the field set must retain rc's Bloom bit.
+    CHECK_U64(key_bloom_bit("msg", 3), key_bloom_bit("rc", 2));
+    arena *a = scratch_arena();
+    for (unsigned i = 0; i < 32; i++) {
+        parsed_line pl = { 0 };
+        CHECK(text_probe_logfmt_single(a, &cfg, line, sizeof(line) - 1, &pl));
+        CHECK_MEM(pl.msg, pl.msg_len, "GET /items now");
+        CHECK(pl.layout == RECORD_KEYS_DYNAMIC && pl.field_count == 6 &&
+              (pl.key_bloom & key_bloom_bit("rc", 2)) && field_is(&pl, "rc", "ok") &&
+              pl.keys_plain && !pl.lift_incomplete);
+    }
+    check_message_projection(&cfg, "msg=" TAIL "\r");
+    check_message_projection(&cfg, "msg=\"\"" TAIL);
+    check_message_projection(&cfg, "msg=\"a\\\"b\"" TAIL);
+    check_message_projection(&cfg, line);
+    cfg.message_keys[0] = "note";
+    cfg.max_fields = 7;
+    check_message_projection(&cfg, "msg=lost" TAIL);
+    cfg.message_keys[0] = "msg";
+    check_message_projection(&cfg, line);
+    cfg.time_keys[0] = "msg";
+    check_message_projection(&cfg, "msg=1756000000" TAIL);
+    cfg.time_keys[0] = "time";
+    check_message_projection(&cfg, line);
+    cfg.severity_keys[0] = "msg";
+    check_message_projection(&cfg, "msg=warn" TAIL);
+    cfg.severity_keys[0] = "level";
+    check_message_projection(&cfg, line);
+    cfg.message_keys[0] = "path";
+    cfg.message_keys[1] = "msg";
+    check_message_projection(&cfg, line);
+    cfg.message_keys[0] = "msg";
+    cfg.message_key_count = 1;
+    check_message_projection(&cfg, line);
+    check_message_projection(&cfg, "msg=hello\tid=1 path=/x code=200 user=warn duration=1 rc=ok");
+    check_message_projection(&cfg, line);
+    check_message_projection(&cfg, "msg=hi id=1 path=/x code=200 user=warn duration=1 id=2");
+    check_message_projection(&cfg, line);
+    check_message_projection(&cfg, "msg=\"unfinished" TAIL);
+#undef TAIL
+}
+
 static void test_logfmt_scan_capacity(void)
 {
     // The pair causing overflow supplies the message. Falling back to a
@@ -365,16 +574,37 @@ static void test_logfmt_joined_detail(void)
 
 static void test_logfmt_long_key(void)
 {
-    char name[66], line[128];
-    memset(name, 'z', sizeof(name) - 1);
-    name[sizeof(name) - 1] = '\0';
-    snprintf(line, sizeof(line), "method=GET path=\"/ok\" %s=q", name);
-    logfmt_scan scan;
-    CHECK(text_logfmt_record(line, strlen(line), &scan));
-    parsed_line pl = run(TEXT_ISTIO, line);
-    CHECK(pl.matched && field_is(&pl, name, "q") && field_is(&pl, "path", "/ok"));
-    CHECK_MEM(pl.msg, pl.msg_len, line);
-    CHECK_U64(pl.field_count, 3);
+    static const size_t widths[] = { 65, PARSE_MAX_KEY_BYTES, PARSE_MAX_KEY_BYTES + 1 };
+    static const text_mode modes[] = { TEXT_ISTIO, TEXT_LOGFMT, TEXT_GO };
+    for (size_t i = 0; i < _Countof(widths); i++) {
+        char name[PARSE_MAX_KEY_BYTES + 2], line[256];
+        memset(name, 'z', widths[i]);
+        name[widths[i]] = '\0';
+        snprintf(line, sizeof(line), "method=GET path=\"/ok\" %s=q id=3", name);
+        logfmt_scan scan;
+        CHECK(text_logfmt_record(line, strlen(line), &scan));
+        for (size_t j = 0; j < _Countof(modes); j++) {
+            parsed_line pl = run(modes[j], line);
+            CHECK(pl.matched && field_is(&pl, "path", "/ok") && field_is(&pl, "id", "3"));
+            CHECK(field_is(&pl, name, "q"));
+            CHECK(pl.lift_incomplete == (widths[i] > PARSE_MAX_KEY_BYTES));
+            CHECK_MEM(pl.msg, pl.msg_len, line);
+            CHECK_U64(pl.field_count, 4);
+        }
+        // A named message cannot carry a discarded context field.
+        snprintf(line, sizeof(line), "msg=ready id=7 %s=details", name);
+        parsed_line pl = run(TEXT_LOGFMT, line);
+        CHECK_MEM(pl.msg, pl.msg_len, "ready");
+        CHECK(field_is(&pl, name, "details"));
+        snprintf(line, sizeof(line), "2026-12-18T14:31:06Z\tinfo\tads\tfailed\t%s=details", name);
+        pl = run(TEXT_ISTIO, line);
+        CHECK_MEM(pl.msg, pl.msg_len, "failed");
+        CHECK(field_is(&pl, name, "details"));
+        snprintf(line, sizeof(line), "2026-12-18T14:31:06Z ERR failed %s=details", name);
+        pl = run(TEXT_ZEROLOG, line);
+        CHECK_MEM(pl.msg, pl.msg_len, "failed");
+        CHECK(field_is(&pl, name, "details"));
+    }
 }
 
 static void test_logfmt_grafana(void)
@@ -438,6 +668,60 @@ static void test_istio_message_excludes_trailing_pairs(void)
     CHECK(strncmp(pl.msg, "GET /a?b=c took 3ms", pl.msg_len) == 0);
 }
 
+static void test_istio_tag_boundaries(void)
+{
+    static const char *const text[] = {
+        "/foo?a=b", "==", "_=value", "id=7 /foo?a=b", "id=\"bad", "id=\"a\"b=c", "   ",
+    };
+    for (size_t i = 0; i < _Countof(text); i++) {
+        char line[128];
+        snprintf(line, sizeof(line), "2026-08-22T13:20:12Z\tinfo\tads\tfailed\t%s", text[i]);
+        parsed_line pl = run(TEXT_ISTIO, line);
+        CHECK(pl.matched && field_is(&pl, "scope", "ads"));
+        CHECK_U64(pl.field_count, 1);
+        CHECK_MEM(pl.msg, pl.msg_len, strstr(line, "failed"));
+    }
+
+    parsed_line pl = run(TEXT_ISTIO, "2026-08-22T13:20:12Z\tinfo\tads\tfailed\t"
+                                     "reason=\"bad \\\"gateway\\\"\" id=7\r\n\tat dial");
+    CHECK(pl.matched && field_is(&pl, "scope", "ads"));
+    CHECK(field_is(&pl, "reason", "bad \"gateway\"") && field_is(&pl, "id", "7"));
+    CHECK_MEM(pl.msg, pl.msg_len, "failed\r\n\tat dial");
+
+    pl = run(TEXT_ISTIO, "2026-08-22T13:20:12Z\tinfo\tads\tfailed\tscope=other id=7");
+    CHECK(pl.matched && pl.lift_incomplete && field_is(&pl, "scope", "other"));
+    CHECK(field_is(&pl, "id", "7"));
+    CHECK_U64(pl.field_count, 2);
+    CHECK_MEM(pl.msg, pl.msg_len, "failed");
+
+    // As before, explicit tags take precedence over the implicit scope,
+    // both for duplicate names and for the last available field slot.
+    static const char limited[] = "2026-08-22T13:20:12Z\tinfo\tads\tfailed\tid=7";
+    json_parse_config cfg = limits();
+    cfg.max_fields = 1;
+    parsed_line_reset(&pl);
+    CHECK(text_parse(TEXT_ISTIO, scratch_arena(), &cfg, limited, sizeof(limited) - 1, &pl));
+    CHECK(pl.lift_incomplete && pl.field_count == 1 && field_is(&pl, "id", "7"));
+
+    pl = run(TEXT_ISTIO, "2026-08-22T13:20:12Z\tinfo\tno scope\treason=\"bad gateway\"\t");
+    CHECK(pl.matched && field_is(&pl, "reason", "bad gateway"));
+    CHECK_U64(pl.field_count, 1);
+    CHECK_MEM(pl.msg, pl.msg_len, "no scope");
+
+    static const char quoted[] = "2026-08-22T13:20:12Z\tinfo\tads\tfailed\treason=\"bad gateway\"";
+    cfg.lift_fields = false;
+    parsed_line_reset(&pl);
+    CHECK(text_parse(TEXT_ISTIO, scratch_arena(), &cfg, quoted, sizeof(quoted) - 1, &pl));
+    CHECK(!pl.field_count && pl.lift_incomplete);
+    CHECK_MEM(pl.msg, pl.msg_len, "failed\treason=\"bad gateway\"");
+
+    // Disabling field lifting still excludes ordinary tags from the message.
+    parsed_line_reset(&pl);
+    CHECK(text_parse(TEXT_ISTIO, scratch_arena(), &cfg, limited, sizeof(limited) - 1, &pl));
+    CHECK(!pl.field_count && pl.lift_incomplete);
+    CHECK_MEM(pl.msg, pl.msg_len, "failed");
+}
+
 static void test_istio_trailing_tab(void)
 {
     parsed_line pl = run(TEXT_ISTIO, "2026-08-22T13:20:12.346879Z\tinfo\tconnected to upstream\t");
@@ -467,6 +751,84 @@ static void test_envoy_needs_a_request_and_a_status(void)
     CHECK(field(&pl, "path", &n) == nullptr);
     CHECK(field(&pl, "protocol", &n) == nullptr);
     CHECK(field_is(&pl, "response_code", "0"));
+}
+
+static void test_envoy_status_shape(void)
+{
+    // The existing numeric token contract also accepts wrapped tokens.
+    // Only three-digit codes can imply an HTTP severity.
+    static const struct {
+        const char *token, *value;
+        log_severity severity;
+    } cases[] = {
+        { "0", "0", LOG_SEV_UNKNOWN }, { "000", "000", LOG_SEV_UNKNOWN },
+        { "200", "200", LOG_SEV_INFO }, { "503", "503", LOG_SEV_ERROR },
+        { "5", "5", LOG_SEV_UNKNOWN }, { "50", "50", LOG_SEV_UNKNOWN },
+        { "00", "00", LOG_SEV_UNKNOWN }, { "5000", "5000", LOG_SEV_UNKNOWN },
+        { "\"500\"", "500", LOG_SEV_ERROR }, { "[404]", "404", LOG_SEV_WARN },
+        { "\"500", nullptr, LOG_SEV_UNKNOWN }, { "2xx", nullptr, LOG_SEV_UNKNOWN },
+    };
+    for (size_t i = 0; i < _Countof(cases); i++) {
+        char line[128];
+        snprintf(line, sizeof(line), "[2026-08-24T10:00:00Z] \"GET / HTTP/1.1\" %s", cases[i].token);
+        bool ok = cases[i].value != nullptr;
+        CHECK(text_envoy_access(line, strlen(line)) == ok);
+        parsed_line pl = run(TEXT_ENVOY, line);
+        CHECK(pl.matched == ok && pl.has_ts == ok && pl.severity == cases[i].severity);
+        if (ok)
+            CHECK(field_is(&pl, "response_code", cases[i].value));
+        else
+            CHECK(!pl.field_count && pl.severity == LOG_SEV_UNKNOWN);
+    }
+}
+
+static void test_envoy_unfinished_tokens(void)
+{
+    static const char *const broken[] = {
+        "[ERROR\n\ttrace",
+        "[2026-08-24T10:00:00Z][19][warning][config failed",
+        "[2026-08-24T10:00:00Z][19][warning][config\r\n  detail]",
+        "[2026-08-24T10:00:00Z] \"GET / HTTP/1.1 503",
+    };
+    for (size_t i = 0; i < _Countof(broken); i++) {
+        parsed_line pl = run(TEXT_ISTIO, broken[i]);
+        CHECK(!pl.matched && !pl.has_ts && !pl.field_count);
+        CHECK_MEM(pl.msg, pl.msg_len, broken[i]);
+    }
+    parsed_line pl = run(TEXT_ENVOY, "[ERROR] \"broken");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+    CHECK_MEM(pl.msg, pl.msg_len, "\"broken");
+
+    const char *line = "[2026-08-24T10:00:00Z] \"GET / HTTP/1.1\" 200 - 0 61 3 - "
+                       "\"-\" \"client \\\"v2\\\"\" \"-\" \"example.org\" \"upstream";
+    pl = run(TEXT_ENVOY, line);
+    CHECK(pl.matched && pl.lift_incomplete && field_is(&pl, "response_code", "200"));
+    CHECK(field_is(&pl, "user_agent", "client \\\"v2\\\"") && field_is(&pl, "authority", "example.org"));
+    CHECK(field(&pl, "upstream_host", &(size_t){0}) == nullptr);
+    CHECK_MEM(pl.msg, pl.msg_len, line);
+}
+
+static void test_access_literal_backslashes(void)
+{
+    const char *envoy = "[2026-08-24T10:00:00Z] \"GET / HTTP/1.1\" 200 - 0 42 3 - "
+                        "\"-\" \"curl\\\" \"RID\" \"abc.org\" \"10.0.0.1:8000\"";
+    parsed_line pl = run(TEXT_ENVOY, envoy);
+    CHECK(pl.matched && field_is(&pl, "user_agent", "curl\\"));
+    CHECK(field_is(&pl, "authority", "abc.org") && field_is(&pl, "upstream_host", "10.0.0.1:8000"));
+    CHECK_MEM(pl.msg, pl.msg_len, envoy);
+
+    const char *nginx = "192.0.2.1 - - [21/Dec/2026:03:04:05 +0000] \"GET / HTTP/1.1\" "
+                        "200 12 \"https://abc.org/\\\" \"curl\\\"";
+    pl = run(TEXT_NGINX, nginx);
+    CHECK(pl.matched && field_is(&pl, "referer", "https://abc.org/\\"));
+    CHECK(field_is(&pl, "user_agent", "curl\\"));
+    CHECK_MEM(pl.msg, pl.msg_len, nginx);
+
+    // Escaped internal quotes followed by a space remain inside the value.
+    pl = run(TEXT_ENVOY, "[2026-08-24T10:00:00Z] \"GET / HTTP/1.1\" 200 - 0 42 3 - "
+                         "\"-\" \"curl \\\"v2\\\" next\" \"RID\" \"abc.org\" \"10.0.0.1:8000\"");
+    CHECK(pl.matched && field_is(&pl, "user_agent", "curl \\\"v2\\\" next"));
+    CHECK(field_is(&pl, "authority", "abc.org"));
 }
 
 static void test_nginx_status_is_three_digits(void)
@@ -920,6 +1282,32 @@ static void test_envoy_crlf_boundaries(void)
         CHECK(!pl.matched && !pl.has_ts && pl.field_count == 0);
         CHECK_MEM(pl.msg, pl.msg_len, line);
     }
+
+    // Only the CR next to LF belongs to the line ending. Joining a detail
+    // must not turn a malformed status into a valid one.
+    const char *extra_cr = "[2026-12-18T14:31:06Z] \"GET /ok HTTP/1.1\" 200\r\r\n  detail";
+    CHECK(!text_envoy_access(extra_cr, strcspn(extra_cr, "\n")));
+    CHECK(!run(TEXT_ENVOY, extra_cr).matched);
+}
+
+static void test_envoy_access_timestamps(void)
+{
+    static const char *const lines[] = {
+        "[2026-12-18T14:31:06Z] \"GET /ok HTTP/1.1\" 200 -",
+        "[2026-12-18t14:31:06z] \"GET /ok HTTP/1.1\" 200 -",
+        "[2026-12-18 15:31:06+01:00] \"GET /ok HTTP/1.1\" 200 -",
+    };
+    uint64_t expected = run(TEXT_ENVOY, lines[0]).ts_ns;
+    for (size_t i = 0; i < _Countof(lines); i++) {
+        const char *line = lines[i];
+        parsed_line pl = run(TEXT_ENVOY, line);
+        CHECK(pl.matched && pl.has_ts && pl.ts_ns == expected);
+        CHECK(field_is(&pl, "response_code", "200"));
+        CHECK(text_envoy_access(line, strlen(line)));
+    }
+    const char *bad = "[2026-12-18x14:31:06Z] \"GET /ok HTTP/1.1\" 200 -";
+    CHECK(!text_envoy_access(bad, strlen(bad)));
+    CHECK(!run(TEXT_ENVOY, bad).matched);
 }
 
 static void test_envoy_own_and_bracket_severity(void)
@@ -1151,6 +1539,32 @@ static void test_spring_default_layout(void)
     CHECK(memcmp(pl.msg, "order 8411 accepted for customer cust-4", pl.msg_len) == 0);
 }
 
+static void test_spring_delimiters(void)
+{
+    parsed_line one = run(TEXT_SPRING, "2026-08-24T10:11:33Z  INFO 9 --- [t] a.B : ok");
+    CHECK(one.matched && field_is(&one, "pid", "9"));
+    parsed_line padded = run(TEXT_SPRING, "2026-08-24T10:11:33Z  INFO 9   --- [t] a.B : ok");
+    CHECK(padded.matched && field_is(&padded, "pid", "9"));
+    CHECK(!run(TEXT_SPRING, "2026-08-24T10:11:33Z  INFO a --- [t] a.B : bad").matched);
+    CHECK(!run(TEXT_SPRING, "2026-08-24T10:11:33Z  INFO 9 --").matched);
+    const char *prefix = "2026-08-24T10:11:33Z  INFO 17 --- ";
+    char name[98], line[384];
+    for (size_t n = 1; n < sizeof(name); n++) {
+        memset(name, 'x', n);
+        name[n] = '\0';
+        snprintf(line, sizeof(line), "%s[%s] [%s] %s  : next ] item", prefix, name, name, name);
+        parsed_line pl = run(TEXT_SPRING, line);
+        CHECK(pl.matched && field_is(&pl, "application", name));
+        CHECK(field_is(&pl, "thread", name));
+        CHECK(field_is(&pl, "logger", name));
+        CHECK_MEM(pl.msg, pl.msg_len, "next ] item");
+        snprintf(line, sizeof(line), "%s[%s", prefix, name);
+        CHECK(!run(TEXT_SPRING, line).matched);
+        snprintf(line, sizeof(line), "%s[main] %s", prefix, name);
+        CHECK(!run(TEXT_SPRING, line).matched);
+    }
+}
+
 static void test_spring_levels(void)
 {
     static const struct {
@@ -1316,6 +1730,22 @@ static void test_spring_rejects_other_shapes(void)
     CHECK(!run(TEXT_SPRING, "2026-08-24T09:55:33.242Z  INFO 1 -- missing the dashes").matched);
     CHECK(!run(TEXT_SPRING, "2026-08-24T09:55:33.242Z  NOISE 1 --- [t] l : not a severity")
                .matched);
+
+    static const char *const broken[] = {
+        "INFO1 --- [main] a.B : bad",
+        "INFO 1--- [main] a.B : bad",
+        "INFO 1 --- [app] [thread : bad",
+        "INFO 1 --- [app\n  detail] [thread] a.B : bad",
+        "INFO 1 --- [app] [thread\r\n  detail] a.B : bad",
+        "INFO 1 --- [main] a.B\n  : bad",
+    };
+    for (size_t i = 0; i < _Countof(broken); i++) {
+        char line[128];
+        snprintf(line, sizeof(line), "2026-08-24T10:11:33Z  %s", broken[i]);
+        parsed_line pl = run(TEXT_SPRING, line);
+        CHECK(!pl.matched && !pl.has_ts && !pl.field_count && pl.severity == LOG_SEV_UNKNOWN);
+        CHECK_MEM(pl.msg, pl.msg_len, line);
+    }
 }
 
 static void test_auto_detection_probe(void)
@@ -1405,6 +1835,69 @@ static void test_nginx_access_log(void)
              "127.0.0.1 - - [24/Aug/2026:10:49:01 +0000 junk] \"GET / HTTP/1.1\" 200 1 \"-\" "
              "\"-\" \"-\"");
     CHECK(!pl.matched);
+}
+
+static void test_nginx_byte_counts(void)
+{
+    static const char *const invalid[] = { "--", "-1", "1-", "12-3", "12ms", "+12", "12.5" };
+    for (size_t i = 0; i < _Countof(invalid); i++) {
+        char line[160];
+        snprintf(line, sizeof(line),
+                 "192.0.2.1 - - [21/Dec/2026:03:04:05 +0000] \"GET / HTTP/1.1\" 200 %s \"-\"",
+                 invalid[i]);
+        CHECK(!text_nginx_access(line, strlen(line)));
+        parsed_line pl = run(TEXT_NGINX, line);
+        CHECK(!pl.matched && !pl.has_ts && !pl.field_count && pl.severity == LOG_SEV_UNKNOWN);
+        CHECK_MEM(pl.msg, pl.msg_len, line);
+    }
+    const char *dash = "192.0.2.1 - - [21/Dec/2026:03:04:05 +0000] \"GET / HTTP/1.1\" "
+                       "200 - \"-\" \"curl\"";
+    CHECK(text_nginx_access(dash, strlen(dash)));
+    parsed_line pl = run(TEXT_NGINX, dash);
+    CHECK(pl.matched && !pl.lift_incomplete && field_is(&pl, "user_agent", "curl"));
+    CHECK(field(&pl, "bytes", &(size_t){0}) == nullptr);
+}
+
+static void test_nginx_unparsed_tail(void)
+{
+    static const struct {
+        const char *tail;
+        bool incomplete;
+    } cases[] = {
+        { "", false },
+        { "\r", false },
+        { " \"-\" \"curl\"", false },
+        { " \"-\" \"curl\" \"203.0.113.8\"", true },
+        { " upstream=cache", true },
+        { " \"incomplete", true },
+        { " \"-\" \"incomplete", true },
+        { " \"-\" \"curl\"extra", true },
+        { " \"-\" \"curl\"\r\n  at handler", true },
+        { " \"-\" \"curl\" 6 \"api\" \"http://upstream 1ms", true },
+    };
+    for (size_t i = 0; i < _Countof(cases); i++) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "192.0.2.1 - - [21/Dec/2026:03:04:05 +0000] \"GET / HTTP/1.1\" 200 12%s",
+                 cases[i].tail);
+        parsed_line pl = run(TEXT_NGINX, line);
+        CHECK(pl.matched && pl.lift_incomplete == cases[i].incomplete);
+        CHECK(field_is(&pl, "bytes", "12"));
+        CHECK(field(&pl, "router", &(size_t){0}) == nullptr);
+        CHECK_MEM(pl.msg, pl.msg_len, line);
+    }
+    parsed_line pl = run(TEXT_NGINX, "192.0.2.1 - - [21/Dec/2026:03:04:05 +0000] \"bad\" 400 0");
+    CHECK(pl.matched && pl.lift_incomplete && field_is(&pl, "response_code", "400"));
+
+    const char *escaped = "192.0.2.1 - - [21/Dec/2026:03:04:05 +0000] \"GET /a\\\"b HTTP/1.1\" "
+                          "200 12 \"-\" \"curl \\\"v2\\\"\" 6 \"api\" \"http://upstream\" 1ms";
+    CHECK(text_nginx_access(escaped, strlen(escaped)));
+    pl = run(TEXT_NGINX, escaped);
+    CHECK(pl.matched && !pl.lift_incomplete);
+    CHECK(field_is(&pl, "path", "/a\\\"b") && field_is(&pl, "user_agent", "curl \\\"v2\\\""));
+    CHECK(field_is(&pl, "router", "api") && field_is(&pl, "service_url", "http://upstream"));
+    CHECK(field_is(&pl, "duration_ms", "1"));
+    CHECK_MEM(pl.msg, pl.msg_len, escaped);
 }
 
 static void test_nginx_offset_boundaries(void)
@@ -1538,6 +2031,48 @@ static void test_nginx_error_joined_detail(void)
                          "\ttrace, client: other");
     CHECK(field_is(&pl, "client", "10.0.0.1"));
     CHECK_MEM(pl.msg, pl.msg_len, "failed, client: 10.0.0.1\r\n\ttrace, client: other");
+}
+
+static void test_nginx_error_context(void)
+{
+#define NGX_ERR "2026/12/18 14:31:06 [error] 1#1: failed, client: 10.0.0.1"
+    parsed_line pl = run(TEXT_NGINX, NGX_ERR "\r");
+    CHECK(field_is(&pl, "client", "10.0.0.1"));
+    CHECK_MEM(pl.msg, pl.msg_len, "failed, client: 10.0.0.1\r");
+
+    pl = run(TEXT_NGINX, NGX_ERR ", server: example.org\r");
+    CHECK(field_is(&pl, "server", "example.org"));
+
+    pl = run(TEXT_NGINX, NGX_ERR ", request: \"GET /a\\\"b HTTP/1.1\", host: \"example.org\"\r");
+    CHECK(field_is(&pl, "request", "GET /a\\\"b HTTP/1.1"));
+    CHECK(field_is(&pl, "host", "example.org"));
+
+    // Error context contains raw bytes. A trailing backslash belongs to
+    // the value even when another quoted field follows it.
+    pl = run(TEXT_NGINX, NGX_ERR ", request: \"GET /path\\\", host: \"demo\", "
+                         "referrer: \"https://demo/foo\\\"\r");
+    CHECK(field_is(&pl, "request", "GET /path\\"));
+    CHECK(field_is(&pl, "host", "demo"));
+    CHECK(field_is(&pl, "referrer", "https://demo/foo\\"));
+    CHECK(!pl.lift_incomplete);
+
+    pl = run(TEXT_NGINX, NGX_ERR ", request: \"GET /a\"b HTTP/1.1\", "
+                         "upstream: \"http://api/a\"b\", host: \"example.org\"");
+    CHECK(field_is(&pl, "request", "GET /a\"b HTTP/1.1"));
+    CHECK(field_is(&pl, "upstream", "http://api/a\"b"));
+    CHECK(field_is(&pl, "host", "example.org"));
+
+    pl = run(TEXT_NGINX, NGX_ERR ", request: \"GET /a\"unfinished");
+    CHECK(pl.matched && pl.lift_incomplete && field_is(&pl, "client", "10.0.0.1"));
+    CHECK(field(&pl, "request", &(size_t){0}) == nullptr);
+    CHECK_MEM(pl.msg, pl.msg_len, "failed, client: 10.0.0.1, request: \"GET /a\"unfinished");
+
+    // A continuation cannot close a truncated field from the header.
+    pl = run(TEXT_NGINX, NGX_ERR ", request: \"GET /a\r\n\tmore\"");
+    CHECK(pl.matched && field_is(&pl, "client", "10.0.0.1"));
+    CHECK(field(&pl, "request", &(size_t){0}) == nullptr);
+    CHECK_MEM(pl.msg, pl.msg_len, "failed, client: 10.0.0.1, request: \"GET /a\r\n\tmore\"");
+#undef NGX_ERR
 }
 
 static void test_nginx_auto_detected(void)
@@ -2048,6 +2583,20 @@ static void test_haproxy_console(void)
 
 static void test_haproxy_access_probe(void)
 {
+    static const char *const IPV6[] = {
+        "fe80::1:33318 [15/Oct/2003:08:31:57.130] fe be/s1 0/0/1 8",
+        "::1:443 [15/Oct/2003:08:31:57.130] fe be/s1 0/0/1 8",
+        "FD01:db8::1:12 [15/Oct/2003:08:31:57.130] fe be/s1 0/0/1/1/2 200 4",
+    };
+    for (size_t j = 0; j < _Countof(IPV6); j++) {
+        const char *line = IPV6[j];
+        CHECK(text_haproxy_access(line, strlen(line)));
+        parsed_line v6 = run(TEXT_HAPROXY, line);
+        CHECK(v6.matched && field_is(&v6, "server", "s1"));
+        json_parse_config cfg = limits();
+        parsed_line_reset(&v6);
+        CHECK(text_detect(scratch_arena(), &cfg, line, strlen(line), &v6, TEXT_NONE) == TEXT_HAPROXY);
+    }
     const char *http = "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1/6 200 4";
     const char *tcp = "127.0.0.1:34550 [15/Oct/2003:15:24:28.312] px-tcp px-tcp/srv1 0/0/5007 "
                       "0 cD 0/0/0/0/0 0/0";
@@ -2056,21 +2605,51 @@ static void test_haproxy_access_probe(void)
     CHECK(text_haproxy_access(http, strlen(http)));
     CHECK(text_haproxy_access(tcp, strlen(tcp)));
     CHECK(text_haproxy_access(prefixed, strlen(prefixed)));
+    parsed_line pl = run(TEXT_HAPROXY, http);
+    CHECK(pl.matched && pl.lift_incomplete && field_is(&pl, "bytes", "4"));
+    CHECK_MEM(pl.msg, pl.msg_len, http);
+    pl = run(TEXT_HAPROXY, tcp);
+    CHECK(pl.matched && pl.lift_incomplete && field_is(&pl, "server", "srv1"));
+    CHECK_MEM(pl.msg, pl.msg_len, tcp);
+    pl = run(TEXT_HAPROXY, prefixed);
+    CHECK(pl.matched && pl.lift_incomplete && field_is(&pl, "bytes", "+243"));
+    CHECK(field_is(&pl, "method", "GET") && field_is(&pl, "path", "/"));
+    CHECK(field_is(&pl, "protocol", "HTTP/1.0"));
+    CHECK_MEM(pl.msg, pl.msg_len, strchr(prefixed, ' ') + 1);
+    pl = run(TEXT_HAPROXY, "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 -1/0/7/1/+6 -1 +4\r");
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR && field_is(&pl, "bytes", "+4"));
     for (size_t i = 0; i < strlen(http); i++)
         CHECK(!text_haproxy_access(http, i));
 
-    static const char *const OTHER[] = {
+    static const char *const NON_TRAFFIC[] = {
         "[NOTICE]   (1) : New worker (8) forked, waiting for connections",
         "2026/12/18 14:31:06 INFO controller.go:27 ready",
         "10.0.0.1 - - [18/Dec/2026:14:31:07 +0000] \"GET /ok HTTP/1.1\" 200 1",
+    };
+    for (size_t i = 0; i < _Countof(NON_TRAFFIC); i++)
+        CHECK(!text_haproxy_access(NON_TRAFFIC[i], strlen(NON_TRAFFIC[i])));
+
+    static const char *const OTHER[] = {
         " 127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1/6 200 4",
         "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1 200 4",
         "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1/6 bad 4",
         "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1/6 200 4x",
         "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7",
+        "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7 +",
+        "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7 45x",
+        "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1/6 200 ",
+        "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7/1/6 - 4",
+        "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1//7/1/6 200 4",
+        "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/+ 4",
+        "127.0.0.1:1 [15/Oct/2003:08:31:57.130] fe be/s1 1/0/7- 4",
+        "127.0.0.1:1 [31/Feb/2003:08:31:57.130] fe be/s1 1/0/7 4",
+        "127.0.0.1:1 [15/Oct/2003:28:31:57.130] fe be/s1 1/0/7 4",
     };
-    for (size_t i = 0; i < _Countof(OTHER); i++)
+    for (size_t i = 0; i < _Countof(OTHER); i++) {
         CHECK(!text_haproxy_access(OTHER[i], strlen(OTHER[i])));
+        pl = run(TEXT_HAPROXY, OTHER[i]);
+        CHECK(!pl.matched && !pl.field_count && pl.severity == LOG_SEV_UNKNOWN);
+    }
 }
 
 static void test_haproxy_joined_detail(void)
@@ -2277,7 +2856,8 @@ static void test_istio_tab_chunk_stays(void)
     parsed_line pl =
         run(TEXT_ISTIO, "2026-08-22T13:10:33.737257Z\tinfo\tads\tpart-a\tpart-b\tpart-c\tid=2");
     CHECK(pl.matched);
-    CHECK(memmem(pl.msg, pl.msg_len, "part-c", 6) != nullptr);
+    CHECK_MEM(pl.msg, pl.msg_len, "part-a\tpart-b\tpart-c");
+    CHECK(field_is(&pl, "id", "2") && field_is(&pl, "scope", "ads"));
 }
 
 static void test_morgan_dash_placeholder(void)
@@ -3037,6 +3617,7 @@ void suite_text(void)
     test_run("text/local-clocks-and-console-tags", test_local_clocks_and_console_tags);
     test_run("text/console-near-misses", test_console_near_misses);
     test_run("text/spring-default-layout", test_spring_default_layout);
+    test_run("text/spring-delimiters", test_spring_delimiters);
     test_run("text/spring-levels", test_spring_levels);
     test_run("text/spring-repeated-timestamp", test_spring_repeated_timestamp);
     test_run("text/literal-names-are-plain", test_literal_names_are_plain);
@@ -3070,12 +3651,15 @@ void suite_text(void)
     test_run("text/nextjs-glyph-lines", test_nextjs_glyph_lines);
     test_run("text/nextjs-error-stack", test_nextjs_error_stack);
     test_run("text/nginx-access-log", test_nginx_access_log);
+    test_run("text/nginx-byte-counts", test_nginx_byte_counts);
+    test_run("text/nginx-unparsed-tail", test_nginx_unparsed_tail);
     test_run("text/nginx-offset-boundaries", test_nginx_offset_boundaries);
     test_run("text/nginx-access-probe", test_nginx_access_probe);
     test_run("text/istio-decline-leaves-no-trace", test_istio_decline_leaves_no_trace);
     test_run("text/logfmt-keys-rank-like-json", test_logfmt_keys_rank_like_json);
     test_run("text/nginx-error-log", test_nginx_error_log);
     test_run("text/nginx-error-joined-detail", test_nginx_error_joined_detail);
+    test_run("text/nginx-error-context", test_nginx_error_context);
     test_run("text/nginx-auto-detected", test_nginx_auto_detected);
     test_run("text/auto-detection-probe", test_auto_detection_probe);
     test_run("text/spring-boot2-layout", test_spring_boot2_layout);
@@ -3088,6 +3672,10 @@ void suite_text(void)
     test_run("text/logfmt-probe", test_logfmt_probe);
     test_run("text/logfmt-crlf", test_logfmt_crlf);
     test_run("text/logfmt-record-boundaries", test_logfmt_record_boundaries);
+    test_run("text/logfmt-malformed-quotes", test_logfmt_malformed_quotes);
+    test_run("text/logfmt-changing-layouts", test_logfmt_changing_layouts);
+    test_run("text/logfmt-direct-projection", test_logfmt_direct_projection);
+    test_run("text/logfmt-leading-message", test_logfmt_leading_message);
     test_run("text/logfmt-scan-capacity", test_logfmt_scan_capacity);
     test_run("text/logfmt-joined-detail", test_logfmt_joined_detail);
     test_run("text/logfmt-long-key", test_logfmt_long_key);
@@ -3102,6 +3690,7 @@ void suite_text(void)
     test_run("text/istio-operational", test_istio_operational_line);
     test_run("text/istio-trailing-pairs",
              test_istio_message_excludes_trailing_pairs);
+    test_run("text/istio-tag-boundaries", test_istio_tag_boundaries);
     test_run("text/istio-tabs-in-message", test_istio_tabs_inside_the_message);
     test_run("text/istio-no-scope", test_istio_operational_without_scope);
     test_run("text/istio-joined-detail", test_istio_joined_detail);
@@ -3114,6 +3703,7 @@ void suite_text(void)
     test_run("text/envoy-access-log", test_envoy_access_log);
     test_run("text/envoy-severity", test_envoy_severity_from_status);
     test_run("text/envoy-crlf-boundaries", test_envoy_crlf_boundaries);
+    test_run("text/envoy-access-timestamps", test_envoy_access_timestamps);
     test_run("text/envoy-own-voice", test_envoy_own_and_bracket_severity);
     test_run("text/envoy-vanilla-order", test_envoy_vanilla_field_order);
     test_run("text/envoy-joined-detail", test_envoy_joined_detail);
@@ -3132,6 +3722,9 @@ void suite_text(void)
     test_run("text/rejects-other-shapes", test_rejects_other_shapes);
     test_run("text/istio-trailing-tab", test_istio_trailing_tab);
     test_run("text/envoy-needs-request-and-status", test_envoy_needs_a_request_and_a_status);
+    test_run("text/envoy-status-shape", test_envoy_status_shape);
+    test_run("text/envoy-unfinished-tokens", test_envoy_unfinished_tokens);
+    test_run("text/access-literal-backslashes", test_access_literal_backslashes);
     test_run("text/nginx-status-three-digits", test_nginx_status_is_three_digits);
     test_run("text/mode-names", test_mode_names);
 

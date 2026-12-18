@@ -101,6 +101,22 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         sink_bytes(again, again_len);
     }
 
+    if (len >= 2 && len <= UINT32_MAX) {
+        arena    *scratch = fuzz_scratch();
+        uint32_t  split   = 1 + (uint32_t)(sel % (len - 1));
+        log_field field   = { subj, split, subj + split, (uint32_t)len - split };
+        log_field alone   = field;
+        msg               = subj;
+        msg_len           = len;
+        uint32_t both = redact_apply_plan(&plan, scratch, &out, &msg, &msg_len, &field, 1);
+        msg           = nullptr;
+        msg_len       = 0;
+        uint32_t one  = redact_apply_plan(&plan, scratch, &out, &msg, &msg_len, &alone, 1);
+        FUZZ_ASSERT(both == masked + one && field.val_len == alone.val_len &&
+                        memcmp(field.val, alone.val, field.val_len) == 0,
+                    "field masking changed when the message contained the field");
+    }
+
     if (r.key_count) {
         log_field f = {
             .key     = KEYS[0],

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import runpy
 import socket
 import subprocess
 import tempfile
@@ -19,7 +20,11 @@ SHAPES = {
 }
 
 
-def wait_for_backlog(agent, address, expected):
+def short_logfmt(n):
+    return " ".join(f"field_{k}={n + k:06d}" for k in range(24))
+
+
+def wait_for_backlog(agent, address, expected, logfmt=False):
     deadline = time.monotonic() + 15
     live = 0
     while time.monotonic() < deadline:
@@ -35,6 +40,11 @@ def wait_for_backlog(agent, address, expected):
                   for line in metrics if line.startswith("logagent_records_live")}
         live = counts.get("logagent_records_live", 0)
         if live == expected:
+            if logfmt:
+                lifted = sum(int(s.split()[-1]) for s in metrics
+                             if s.startswith("logagent_fields_lifted_total"))
+                if lifted != 24 * expected:
+                    raise RuntimeError(f"expected 24 fields per logfmt record, got {lifted} in total")
             return counts["logagent_records_live_bytes"]
     raise TimeoutError(f"held {live} of {expected} records")
 
@@ -44,21 +54,34 @@ def measure(binary, shape, files, lines):
         stalled.bind(("127.0.0.1", 0))
         stalled.listen()
         root = Path(work)
-        line = f"2026-08-23T10:00:00.000000000Z stdout F {SHAPES[shape]}\n".encode()
+        logfmt = shape in ("istio", "short-logfmt")
+        container = "istio-proxy" if shape == "istio" else "app"
+        if shape == "short-logfmt":
+            data = "".join(f"2026-08-23T10:00:00.{n:09d}Z stdout F {short_logfmt(n)}\n"
+                           for n in range(lines)).encode()
+        elif shape == "istio":
+            message = runpy.run_path(str(Path(__file__).with_name("loki-cpu.py")))["proxy_message"]
+            data = "".join(f"2026-08-23T10:00:00.{n:09d}Z stdout F {message(shape, n)}\n"
+                           for n in range(lines)).encode()
+        else:
+            data = f"2026-08-23T10:00:00.000000000Z stdout F {SHAPES[shape]}\n".encode() * lines
         for i in range(files):
-            folder = root / f"pods/ns{i}_pod{i}_{i:08d}-0000-0000-0000-000000000000/app"
+            folder = root / f"pods/ns{i}_pod{i}_{i:08d}-0000-0000-0000-000000000000/{container}"
             folder.mkdir(parents=True)
-            (folder / "0.log").write_bytes(line * lines)
+            (folder / "0.log").write_bytes(data)
         config = root / "config.yaml"
+        limit = "128MB" if logfmt else "64MB"
+        mode = "istio" if shape == "istio" else "logfmt"
+        parse = f"parse: {{ text: {{ default: {mode} }} }}\n" if logfmt else ""
         config.write_text(f"""
 input: {{ pods_dir: {root}/pods, start_position: beginning, inflight_per_file: 8192 }}
-buffer: {{ max_bytes: 64MB, max_records: 100000 }}
-sinks:
+buffer: {{ max_bytes: {limit}, max_records: 100000 }}
+{parse}sinks:
   - name: loki
     type: loki
     url: "http://127.0.0.1:{stalled.getsockname()[1]}/loki/api/v1/push"
     queue_records: 100000
-    queue_bytes: 64MB
+    queue_bytes: {limit}
     batch_entries: 1000
 routes:
   - {{ match: {{}}, sinks: [loki] }}
@@ -69,7 +92,7 @@ routes:
         command = [binary, "-c", config, "-p", root / "positions", "-a", address, "-l", "warn"]
         with subprocess.Popen(command) as agent:
             try:
-                held = wait_for_backlog(agent, address, files * lines)
+                held = wait_for_backlog(agent, address, files * lines, logfmt)
                 smaps = Path(f"/proc/{agent.pid}/smaps_rollup").read_text().splitlines()
                 rss = next(row.split()[1] for row in smaps if row.startswith("Rss:"))
                 print(binary, shape, files * lines, held, rss, flush=True)
@@ -83,13 +106,17 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--files", type=int, default=FILES)
     parser.add_argument("--lines", type=int, default=LINES)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--proxy", action="store_true", help="hold 24-field Istio logfmt records")
+    group.add_argument("--short-logfmt", action="store_true", help="hold 24 six-digit logfmt values per record")
     args = parser.parse_args()
     if args.rounds < 1 or not 1 <= args.files <= 512 or not 1 <= args.lines <= 8192:
         parser.error("use positive rounds, 1 to 512 files and 1 to 8192 lines per file")
     if args.files * args.lines > 100000:
         parser.error("the stalled sink can hold up to 100000 records in this drill")
     print("binary shape records record_bytes rss_KiB")
-    for name in SHAPES:
+    shapes = ("istio",) if args.proxy else ("short-logfmt",) if args.short_logfmt else SHAPES
+    for name in shapes:
         for _ in range(args.rounds):
             for path in args.binaries:
                 measure(path, name, args.files, args.lines)

@@ -13857,6 +13857,47 @@ static char *wait_taken(const moving_stubs *m, size_t want, int timeout_ms)
     }
 }
 
+static void scenario_reload_enables_document_ids_for_queued_records(void)
+{
+    env e;
+    env_init(&e);
+    moving_stubs m;
+    moving_stubs_start(&m, &e);
+    it_stub_respond(&m.new_dest, 200);
+    it_stub_set_reply(&m.new_dest, "{\"errors\":false}");
+    it_stub_set_reply(&m.old_dest, "{\"errors\":false}");
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    es_config(&e, m.old_port, "    index: logs-k8s\n    document_ids: false\n" BATCH_OF(1));
+    env_start_config(&e);
+    it_append_cri(log, TS, "stdout", "F", "held");
+    CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"es\"}", 1, 6000));
+    it_append_cri(log, TS, "stdout", "F", "alpha");
+    it_append_cri(log, TS, "stdout", "F", "bravo");
+    CHECK(it_wait_metric(e.port, "logagent_sink_submitted_total{sink=\"es\"}", 3, 5000));
+
+    es_config(&e, m.new_port, ES_DEFAULTS "    document_ids: true\n    batch_entries: 2\n");
+    it_signal(&e.proc, SIGHUP);
+    CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
+    it_stub_respond(&m.old_dest, 200);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 15000));
+    size_t n = 0;
+    char *body = it_stub_kept(&m.new_dest, &n);
+    CHECK(body && n);
+    if (body) {
+        char a[160], b[160];
+        es_id_of(body, "alpha", a);
+        es_id_of(body, "bravo", b);
+        CHECK(*a && *b);
+        CHECK(strcmp(a, b) != 0);
+    }
+    free(body);
+    env_stop(&e);
+    it_stub_stop(&m.old_dest);
+    it_stub_stop(&m.new_dest);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_reload_hands_a_changed_sinks_lines_to_the_new_one(void)
 {
     env e;
@@ -18810,9 +18851,7 @@ static void scenario_k8s_staleness_is_visible(void)
     CHECK(fan > 0);
 
     CHECK(it_wait_metric(tel, "logagent_cp_pods", 1, 8000));
-    unsigned long long stale = 999;
-    CHECK(it_metric(tel, "logagent_k8s_stale_seconds", &stale));
-    CHECK_U64(stale, 0);
+    CHECK(it_wait_metric_below(tel, "logagent_k8s_stale_seconds", 1, 5000));
 
     it_stub_respond(&api, 500);
 
@@ -28528,7 +28567,8 @@ static void scenario_otlp_body_message(void)
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     otlp_config(&e, port, "    batch_timeout: 1s\n    compression: none\n    body: message\n"
-                          "parse:\n  json: { max_field_bytes: 2KB }\n  text: { default: logfmt }\n");
+                          "parse:\n  json: { max_field_bytes: 2KB, lift_nulls: true }\n"
+                          "  text: { default: logfmt }\n");
 
     static const char LINES[] =
         "2026-01-01T00:00:00.000000000Z stdout F {\"message\":\"named\",\"a\":\"1\"}\n"
@@ -28544,8 +28584,21 @@ static void scenario_otlp_body_message(void)
     char proxy[1200];
     snprintf(proxy, sizeof(proxy), "method=GET path=/%01100d response_code=200", 1);
     it_append_cri(log, TS, "stdout", "F", proxy);
+    char name[130], wide[192];
+    memset(name, 'x', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    snprintf(wide, sizeof(wide), "method=GET %s=wide status=200", name);
+    it_append_cri(log, TS, "stdout", "F", wide);
+    static const char broken[] = "id=1 path=\"/ok\"status=503";
+    static const char unfinished[] = "id=2 path=\"/unfinished";
+    it_append_cri(log, TS, "stdout", "F", broken);
+    it_append_cri(log, TS, "stdout", "F", unfinished);
+    static const char all_null[] = "{\"path\":null}";
+    static const char mixed[]    = "id=42 path=null";
+    it_append_cri(log, TS, "stdout", "F", all_null);
+    it_append_cri(log, TS, "stdout", "F", mixed);
     env_start_config(&e);
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 7, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 12, 10000));
 
     pb_field resource, scope_logs, rec, f, sv;
     if (!ot_last_request(&stub, false) || !ot_group(0, &resource, &scope_logs)) {
@@ -28557,7 +28610,7 @@ static void scenario_otlp_body_message(void)
         return;
     }
 
-    CHECK_U64(ot_record_count(&scope_logs), 7);
+    CHECK_U64(ot_record_count(&scope_logs), 12);
 
     CHECK(ot_record(&scope_logs, 0, &rec));
     CHECK(pb_first(rec.data, rec.len, OT_BODY, &f));
@@ -28593,6 +28646,73 @@ static void scenario_otlp_body_message(void)
     CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "path", &f) && f.len == 1024);
     CHECK(ot_body(&rec, &sv) && pb_str_is(&sv, proxy));
 
+    CHECK(ot_record(&scope_logs, 7, &rec));
+    CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "status", &f) && pb_str_is(&f, "200"));
+    CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, name, &f) && pb_str_is(&f, "wide"));
+    CHECK(ot_body(&rec, &sv) && pb_str_is(&sv, wide));
+
+    CHECK(ot_record(&scope_logs, 8, &rec));
+    CHECK(ot_body(&rec, &sv) && pb_str_is(&sv, broken));
+    CHECK(ot_record(&scope_logs, 9, &rec));
+    CHECK(ot_body(&rec, &sv) && pb_str_is(&sv, unfinished));
+
+    CHECK(ot_record(&scope_logs, 10, &rec));
+    CHECK(!ot_attr(rec.data, rec.len, OT_ATTRS, "path", &f));
+    CHECK(ot_body(&rec, &sv) && pb_str_is(&sv, all_null));
+
+    CHECK(ot_record(&scope_logs, 11, &rec));
+    CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "id", &f) && pb_str_is(&f, "42"));
+    CHECK(!ot_attr(rec.data, rec.len, OT_ATTRS, "path", &f));
+    CHECK(ot_body(&rec, &sv) && pb_str_is(&sv, mixed));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_otlp_body_message_restamped_access(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 200));
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, BATCH_OF(3) "    compression: none\n    body: message\n"
+                          "parse:\n  text: { default: nginx }\n");
+
+    static const char old[] =
+        "10.0.0.9 - - [20/Aug/2026:08:59:59 +0000] \"GET /b HTTP/1.1\" 404 5 \"-\" \"x\"";
+    it_append_cri(log, TS, "stdout", "F", old);
+    it_append_cri(log, TS, "stdout", "F",
+                  "10.0.0.9 - - [21/Aug/2026:09:01:00 +0000] \"GET /b HTTP/1.1\" 404 5 \"-\" \"x\"");
+    it_append_cri(log, TS, "stdout", "F", "{\"time\":\"2026-08-20T08:59:59Z\",\"path\":\"/b\"}");
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 3, 10000));
+
+    pb_field resource, scope_logs, rec, f;
+    if (ot_last_request(&stub, false) && ot_group(0, &resource, &scope_logs) &&
+        ot_record_count(&scope_logs) == 3) {
+        uint64_t cri;
+        CHECK(rfc3339_parse(TS, sizeof(TS) - 1, &cri));
+        for (unsigned i = 0; i < 3; i++) {
+            CHECK(ot_record(&scope_logs, i, &rec));
+            CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "path", &f) && pb_str_is(&f, "/b"));
+            CHECK(pb_first(rec.data, rec.len, OT_TIME, &f));
+            CHECK_U64(f.varint, i == 1 ? cri + 60000000000ull : cri);
+            // Only the first record lost its original time when restamped.
+            if (i == 0)
+                CHECK(ot_body(&rec, &f) && pb_str_is(&f, old));
+            else
+                CHECK(!pb_first(rec.data, rec.len, OT_BODY, &f));
+            if (i == 2)
+                CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "time", &f) &&
+                      pb_str_is(&f, "2026-08-20T08:59:59Z"));
+        }
+    } else {
+        test_failf(__FILE__, __LINE__, "missing OTLP records");
+    }
     env_stop(&e);
     it_stub_stop(&stub);
     free(log);
@@ -29529,6 +29649,85 @@ static void scenario_otlp_drops_a_record_too_large_alone(void)
     env_done(&e);
 }
 
+static void scenario_otlp_sizes_resource_and_body(void)
+{
+    enum { MIB = 1024 * 1024, LIMIT = 3 * MIB };
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 200));
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    FILE *f = fopen(e.config, "w");
+    CHECK(f);
+    if (!f)
+        goto done;
+    fprintf(f, "input: {start_position: beginning, max_line_bytes: 8MB, max_record_bytes: 8MB}\n"
+               "parse: {text: {default: none}, multiline: {default: none}}\n"
+               "sinks:\n"
+               "  - name: otlp\n"
+               "    type: otlp\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    batch_entries: 2\n"
+               "    batch_bytes: 8MB\n"
+               "    batch_timeout: 100ms\n"
+               "    compression: none\n"
+               "    resource_attributes:\n", port);
+    for (unsigned i = 0; i < 16; i++)
+        fprintf(f, "      key%u: %01024u\n", i, i);
+    fputs("routes: [{match: {}, sinks: [otlp]}]\n", f);
+    fclose(f);
+
+    // Both records fit the initial estimate. The encoded resource pushes
+    // their batch past the limit, so send them separately without cuts.
+    static const char SENT[] = "logagent_sink_sent_total{sink=\"otlp\"}";
+    static const char CUT[] = "logagent_otlp_records_cut_total{sink=\"otlp\"}";
+    char *line = malloc(LIMIT + 1);
+    CHECK(line);
+    if (!line)
+        goto done;
+    memset(line, 'a', LIMIT);
+    line[LIMIT / 2 - 512] = '\0';
+    CHECK(it_append_cri(log, TS, "stdout", "F", line) == 0);
+    CHECK(it_append_cri(log, TS, "stdout", "F", line) == 0);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, SENT, 2, 15000));
+    CHECK_U64(it_stub_requests(&stub), 2);
+
+    // Above 2 MiB all enclosing lengths have the same protobuf width.
+    // Measure the overhead so the exact boundary is independent of path length.
+    unsigned long long before = it_stub_body_bytes(&stub);
+    memset(line, 'a', LIMIT);
+    line[2 * MIB] = '\0';
+    CHECK(it_append_cri(log, TS, "stdout", "F", line) == 0);
+    CHECK(it_wait_metric(e.port, SENT, 3, 15000));
+    unsigned long long overhead = it_stub_body_bytes(&stub) - before - 2 * MIB;
+    CHECK(overhead > 16 * 1024 && overhead < MIB);
+    if (overhead < MIB) {
+        for (unsigned i = 0; i < 3; i++) {
+            before = it_stub_body_bytes(&stub);
+            memset(line, 'a', LIMIT);
+            // First, one UTF-8 replacement makes the body fit exactly.
+            // Then a single extra byte requires a truncation marker.
+            if (i != 2)
+                line[0] = (char)0xff;
+            line[i == 2 ? LIMIT : LIMIT - overhead - 2 + i] = '\0';
+            CHECK(it_append_cri(log, TS, "stdout", "F", line) == 0);
+            CHECK(it_wait_metric(e.port, SENT, 4 + i, 15000));
+            CHECK_U64(it_stub_body_bytes(&stub) - before, LIMIT);
+            unsigned long long cuts = 0;
+            CHECK(it_metric(e.port, CUT, &cuts));
+            CHECK_U64(cuts, i);
+        }
+    }
+    env_stop(&e);
+    free(line);
+done:
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_otlp_sends_a_record_heavier_than_a_batch(void)
 {
     enum { MIB = 1024 * 1024 };
@@ -29578,6 +29777,23 @@ static void scenario_otlp_sends_a_record_heavier_than_a_batch(void)
                              5000));
     }
     CHECK(agent_said(&e, "cut to fit", "prod/api-0/app"));
+
+    // One invalid byte grows by two bytes on the wire. The whole line still fits.
+    memset(line, 'x', 3 * MIB / 2);
+    memcpy(line, "\xff\xe2\x82\xac", 4);
+    line[3 * MIB / 2] = '\0';
+    it_append_cri(log, TS, "stdout", "F", line);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 2 + _Countof(HEAVY),
+                         15000));
+    CHECK(it_metric(e.port, "logagent_otlp_records_cut_total{sink=\"otlp\"}", &cut));
+    CHECK_U64(cut, _Countof(HEAVY));
+    size_t   len = it_stub_last_body(&stub, line, sizeof(line));
+    pb_field group, scope, rec, body;
+    CHECK(pb_first(line, len, OT_RESOURCE_LOGS, &group) &&
+          pb_first(group.data, group.len, OT_SCOPE_LOGS, &scope) &&
+          ot_record(&scope, 0, &rec) && ot_body(&rec, &body) &&
+          body.len == 3 * MIB / 2 + 2 && memcmp(body.data, "\xef\xbf\xbd\xe2\x82\xac", 6) == 0);
+
     unsigned long long dropped = 1;
     CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", &dropped));
     CHECK_U64(dropped, 0);
@@ -31590,7 +31806,7 @@ static void scenario_loki_istio_logfmt_access_lines(void)
     CHECK(it_stub_start(&stub, port, e.root, 204));
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "istio-proxy", "0.log");
     loki_config(&e, port,
-                "    batch_entries: 4\n"
+                "    batch_entries: 6\n"
                 "    label_fields: [response_code]\n"
                 "parse:\n"
                 "  multiline: { default: auto, flush_timeout: 100ms }\n"
@@ -31600,15 +31816,21 @@ static void scenario_loki_istio_logfmt_access_lines(void)
     // The last two path pairs have 123 and 124 bytes of key and value.
     static const struct {
         int code, path_len;
-    } rows[] = { { 200, 12 }, { 200, 119 }, { 503, 120 } };
-    char paths[_Countof(rows)][121], lines[_Countof(rows)][512];
+    } rows[] = { { 200, 12 }, { 200, 63 }, { 200, 64 }, { 200, 119 }, { 503, 120 } };
+    char paths[_Countof(rows)][121], lines[_Countof(rows)][640];
+    char key[62], value[64];
+    memset(key, 'k', sizeof(key) - 1);
+    key[sizeof(key) - 1] = '\0';
+    memset(value, 'v', sizeof(value) - 1);
+    value[sizeof(value) - 1] = '\0';
     for (size_t i = 0; i < _Countof(rows); i++) {
         snprintf(paths[i], sizeof(paths[i]), "/items/%0*d", rows[i].path_len - 7, 42);
         snprintf(lines[i], sizeof(lines[i]),
                  "start_time=" TS " method=GET path=\"%s\" protocol=HTTP/1.1 response_code=%d "
                  "bytes_sent=128 time=17ms user_agent=\"%s\" upstream_host=10.244.0.26:8080 "
-                 "upstream_cluster=inbound|8080|| route_name=default",
-                 paths[i], rows[i].code, i == 2 ? "client \\\"test\\\"" : "demo client");
+                 "upstream_cluster=inbound|8080|| route_name=default %s=%s",
+                 paths[i], rows[i].code, rows[i].code == 503 ? "client \\\"test\\\"" : "demo client",
+                 i == 0 ? key : key + 1, value);
         it_append_cri(log, TS, "stdout", "F", lines[i]);
     }
     env_start_config(&e);
@@ -31619,13 +31841,15 @@ static void scenario_loki_istio_logfmt_access_lines(void)
     buf    by = BUF_INIT;
     CHECK(n > 0 && loki_lines_by_stream(body, n, &by));
     for (size_t i = 0; i < _Countof(rows); i++) {
-        char want[640];
+        char want[768];
         snprintf(want, sizeof(want), "response_code=\"%d\"}\t%s\n", rows[i].code, lines[i]);
         CHECK(by.p && strstr(by.p, want));
         CHECK_U64(loki_metadata_count(body, n, "path", paths[i]), 1);
     }
     CHECK_U64(loki_metadata_count(body, n, "start_time", TS), _Countof(rows));
     CHECK_U64(loki_metadata_count(body, n, "time", "17ms"), _Countof(rows));
+    CHECK_U64(loki_metadata_count(body, n, key, value), 1);
+    CHECK_U64(loki_metadata_count(body, n, key + 1, value), _Countof(rows) - 1);
     CHECK_U64(loki_metadata_count(body, n, "user_agent", "client \"test\""), 1);
     buf_free(&by);
     env_stop(&e);
@@ -32922,6 +33146,7 @@ int main(int argc, char **argv)
     test_run("otlp halves a request called too large",
              scenario_otlp_halves_a_request_called_too_large);
     test_run("otlp drops a record too large alone", scenario_otlp_drops_a_record_too_large_alone);
+    test_run("otlp sizes the resource and body together", scenario_otlp_sizes_resource_and_body);
     test_run("otlp sends a record heavier than a batch",
              scenario_otlp_sends_a_record_heavier_than_a_batch);
     test_run("otlp ceiling climbs back after a 413",
@@ -32942,6 +33167,8 @@ int main(int argc, char **argv)
     test_run("sinks share one stream window", scenario_sinks_share_one_stream_window);
     test_run("otlp sink promotes trace ids", scenario_otlp_trace_ids);
     test_run("otlp sink body message", scenario_otlp_body_message);
+    test_run("otlp sink body message retains a restamped access time",
+             scenario_otlp_body_message_restamped_access);
     test_run("otlp sink body message keeps joined frames", scenario_otlp_body_message_keeps_joined_frames);
     test_run("otlp sink body message keeps a line a rule gave a field",
              scenario_otlp_body_message_keeps_a_line_a_rule_gave_a_field);
@@ -33143,6 +33370,8 @@ int main(int argc, char **argv)
              scenario_a_freeze_does_not_count_against_a_removed_sink);
     test_run("reload hands a changed sink's lines to the new one",
              scenario_reload_hands_a_changed_sinks_lines_to_the_new_one);
+    test_run("reload enables document IDs for queued records",
+             scenario_reload_enables_document_ids_for_queued_records);
     test_run("reload then stop keeps what a replaced sink held",
              scenario_reload_then_stop_keeps_what_a_replaced_sink_held);
     test_run("reload: a replaced sink's batch is in its gauges",

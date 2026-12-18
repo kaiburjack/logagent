@@ -13,6 +13,7 @@
 #include "loop.h"
 #include "memstat.h"
 #include "metrics.h"
+#include "proto.h"
 #include "record.h"
 #include "route.h"
 #include "sink.h"
@@ -783,7 +784,7 @@ static void give_fields(source *src, size_t value_len)
     source_resolve_fields(src, &m, FIELDS, _Countof(FIELDS), 1);
 }
 
-static int answer_by_size(int listener, evloop *l, sink *s, size_t limit, size_t *raw)
+static int answer_by_size(int listener, evloop *l, sink *s, size_t limit, size_t *raw, buf *push)
 {
     int fd = -1;
     for (int i = 0; i < 200 && fd < 0; i++) {
@@ -804,6 +805,12 @@ static int answer_by_size(int listener, evloop *l, sink *s, size_t limit, size_t
         req[have] = '\0';
         const char *end = strstr(req, "\r\n\r\n");
         if (end && have >= (size_t)(end + 4 - req) + 5) {
+            if (push) {
+                const char *cl = strstr(req, "Content-Length: ");
+                if (!cl || have - (size_t)(end + 4 - req) < strtoul(cl + 16, nullptr, 10))
+                    continue;
+                CHECK(snappy_ref_uncompress(end + 4, have - (size_t)(end + 4 - req), push));
+            }
             body = end + 4;
             break;
         }
@@ -836,7 +843,7 @@ static int answer_by_size(int listener, evloop *l, sink *s, size_t limit, size_t
 
 enum { FIELDS_LOKI_LIMIT = 64 * 1024 };
 
-static sink *loki_for_fields(evloop *l, int listener, bool promote)
+static sink *loki_for_fields(evloop *l, int listener, bool promote, bool lift_nulls)
 {
     struct sockaddr_in at   = { 0 };
     socklen_t          alen = sizeof(at);
@@ -851,6 +858,7 @@ static sink *loki_for_fields(evloop *l, int listener, bool promote)
         .labels              = SINK_LABEL_NAMESPACE | SINK_LABEL_CONTAINER,
         .label_fields        = { "f0" },
         .label_field_count   = promote ? 1u : 0u,
+        .lift_nulls          = lift_nulls,
         .structured_metadata = true,
         .queue_records       = 512,
         .queue_bytes         = 4u << 20,
@@ -872,7 +880,7 @@ static void deliver_by_size(int listener, evloop *l, sink *s, source *src, uint6
     for (int i = 0; i < 64 && src->safe_offset < end; i++) {
         size_t raw = 0;
         sink_request_flush(s);
-        int got = answer_by_size(listener, l, s, FIELDS_LOKI_LIMIT, &raw);
+        int got = answer_by_size(listener, l, s, FIELDS_LOKI_LIMIT, &raw, nullptr);
         if (got < 0)
             break;
         if (got)
@@ -886,12 +894,105 @@ static void deliver_by_size(int listener, evloop *l, sink *s, source *src, uint6
     CHECK(contains(text, "logagent_sink_dropped_total{sink=\"loki\",reason=\"rejected\"} 0\n"));
 }
 
+static void test_loki_promoted_label_streams(void)
+{
+    setup();
+    evloop *l        = loop_new();
+    int     listener = listen_loopback();
+    sink   *s        = l && listener >= 0 ? loki_for_fields(l, listener, true, true) : nullptr;
+    source *other    = source_new("/var/log/pods/web_app-1_uid2/app/0.log", 1, 2, 64);
+    CHECK(s && other && g_src);
+    if (s && other && g_src) {
+        char long_value[129];
+        memset(long_value, 'x', sizeof(long_value));
+        long_value[128] = '\0';
+        const struct {
+            source     *src;
+            const char *expected;
+            log_field   first;
+            log_field   second;
+        } rows[] = {
+            { g_src, "200", { "f0", 2, "200", 3 }, { 0 } },
+            { g_src, "200", { "f1", 2, "500", 3 }, { "f0", 2, "200", 3 } },
+            { g_src, "201", { "f0", 2, "201", 3 }, { "f0", 2, "200", 3 } },
+            { g_src, "", { "f1", 2, "201", 3 }, { 0 } },
+            { g_src, "201", { "f0", 2, "null", 4 }, { "f0", 2, "201", 3 } },
+            { g_src, "", { 0 }, { 0 } },
+            { g_src, "", { "f0", 2, "", 0 }, { "f0", 2, "201", 3 } },
+            { g_src, "a_b", { "f0", 2, "a\0b", 3 }, { 0 } },
+            { g_src, "a_c", { "f0", 2, "a\0c", 3 }, { 0 } },
+            { g_src, "0123456789abcdef", { "f0", 2, "0123456789abcdef", 16 }, { 0 } },
+            { g_src, "0123456789abcdef", { "f0", 2, "0123456789abcdef", 16 }, { 0 } },
+            { g_src, "0123456789abcdef0", { "f0", 2, "0123456789abcdef0", 17 }, { 0 } },
+            { g_src, "0123456789abcdef1", { "f0", 2, "0123456789abcdef1", 17 }, { 0 } },
+            { g_src, long_value, { "f0", 2, long_value, 128 }, { 0 } },
+            { g_src, long_value, { "f0", 2, long_value, 127 }, { 0 } },
+            { g_src, "200", { "f0", 2, "200", 3 }, { 0 } },
+            { other, "200", { "f0", 2, "200", 3 }, { 0 } },
+            { other, "vv", { "f0", 2, "200", 3 }, { 0 } },
+        };
+        for (size_t i = 0; i < _Countof(rows); i++) {
+            if (i + 1 == _Countof(rows))
+                give_fields(other, 2);
+            source     *src      = rows[i].src;
+            log_field   fields[] = { rows[i].first, rows[i].second };
+            const char *v        = rows[i].expected;
+            char msg[256];
+            snprintf(msg, sizeof(msg), "{namespace=\"%s\",container=\"app\"%s%.127s%s}",
+                     src->pod.namespace_, *v ? ",f0=\"" : "", v, *v ? "\"" : "");
+            record_spec spec = { .src         = src,
+                                 .msg         = msg,
+                                 .msg_len     = strlen(msg),
+                                 .ts_ns       = 1,
+                                 .fields      = fields,
+                                 .field_count = fields[1].key ? 2u : fields[0].key ? 1u : 0u };
+            CHECK(source_track(src, i + 1, &spec.seq));
+            record *r = record_new(&spec);
+            CHECK(r && sink_submit(s, r));
+            (void)sink_tick(s, now_mono_ms());
+        }
+        sink_request_flush(s);
+        buf    push = { 0 };
+        size_t raw = 0, lines = 0;
+        CHECK(answer_by_size(listener, l, s, FIELDS_LOKI_LIMIT, &raw, &push) == 1);
+        CHECK_U64(push.len, raw);
+        CHECK_U64(metric_get(s->m.fields_cut), 1);
+        pb_reader batch, stream, entry;
+        pb_field  st, labels, item, f;
+        pb_read_init(&batch, push.p ? push.p : "", push.len);
+        while (pb_read(&batch, &st)) {
+            pb_read_init(&stream, st.data, st.len);
+            if (!pb_read(&stream, &labels) || labels.field != 1)
+                break;
+            while (pb_read(&stream, &item)) {
+                pb_read_init(&entry, item.data, item.len);
+                while (pb_read(&entry, &f))
+                    if (f.field == 2) {
+                        CHECK(labels.len == f.len && memcmp(labels.data, f.data, f.len) == 0);
+                        lines++;
+                    }
+            }
+        }
+        CHECK_U64(lines, _Countof(rows));
+        buf_free(&push);
+    }
+    if (s)
+        sink_destroy(s);
+    if (other)
+        source_release(other);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
 static void test_loki_counts_pod_fields_in_a_push(void)
 {
     setup();
     evloop *l        = loop_new();
     int     listener = listen_loopback();
-    sink   *s        = l && listener >= 0 ? loki_for_fields(l, listener, true) : nullptr;
+    sink   *s        = l && listener >= 0 ? loki_for_fields(l, listener, true, false) : nullptr;
     source *src      = source_new("/var/log/pods/ns_big-0_uid9/app/0.log", 1, 9, 512);
     CHECK(s != nullptr && src != nullptr);
     if (s && src) {
@@ -927,7 +1028,7 @@ static void test_loki_cuts_a_push_that_outgrew_its_estimate(void)
     setup();
     evloop *l        = loop_new();
     int     listener = listen_loopback();
-    sink   *s        = l && listener >= 0 ? loki_for_fields(l, listener, false) : nullptr;
+    sink   *s        = l && listener >= 0 ? loki_for_fields(l, listener, false, false) : nullptr;
     source *src      = source_new("/var/log/pods/ns_big-0_uid9/app/0.log", 1, 9, 512);
     CHECK(s != nullptr && src != nullptr);
     if (s && src) {
@@ -953,6 +1054,178 @@ static void test_loki_cuts_a_push_that_outgrew_its_estimate(void)
         sink_destroy(s);
     if (src)
         source_release(src);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+static void test_loki_estimates_do_not_drop_records(void)
+{
+    enum { LIMIT = 16384 };
+    setup();
+    evloop *l        = loop_new();
+    int     listener = listen_loopback();
+    sink   *s        = l && listener >= 0 ? loki_at(l, listener, 2, 1, 60000) : nullptr;
+    CHECK(s && g_src);
+    if (s && g_src) {
+        size_t raw = 0;
+        for (uint64_t i = 1; i <= 2; i++) {
+            record *r = sized_record(g_src, i, 9000);
+            CHECK(r && sink_submit(s, r));
+        }
+        CHECK(answer_by_size(listener, l, s, LIMIT, &raw, nullptr) == 0 && raw > LIMIT);
+        for (int i = 0; i < 2; i++) {
+            sink_request_flush(s);
+            CHECK(answer_by_size(listener, l, s, LIMIT, &raw, nullptr) == 1);
+        }
+        CHECK_U64(g_src->safe_offset, 2);
+
+        record *large = sized_record(g_src, 3, LIMIT - 512);
+        CHECK(large && sink_submit(s, large));
+        sink_request_flush(s);
+        CHECK(answer_by_size(listener, l, s, LIMIT, &raw, nullptr) == 1);
+        CHECK(raw > LIMIT - 512 && raw <= LIMIT);
+
+        static char value[9000];
+        log_field field = { "detail", 6, value, sizeof(value) };
+        record_spec spec = { .src = g_src, .ts_ns = 1, .msg = "ok", .msg_len = 2,
+                             .fields = &field, .field_count = 1 };
+        for (uint64_t i = 4; i <= 5; i++) {
+            CHECK(source_track(g_src, i, &spec.seq));
+            record *r = record_new(&spec);
+            CHECK(r && sink_submit(s, r));
+        }
+        CHECK(answer_by_size(listener, l, s, LIMIT, &raw, nullptr) == 1);
+        CHECK(raw < sizeof(value));
+        CHECK_U64(g_src->safe_offset, 5);
+        CHECK_U64(metric_get(s->m.sent), 5);
+        CHECK_U64(metric_get(s->m.dropped[SINK_DROP_TOO_LARGE]), 0);
+        check_sink(s, __LINE__);
+    }
+    if (s)
+        sink_destroy(s);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+static const char CLIPPED_LOKI_SIZE_ERROR[] =
+    "grpc: received message after decompression larger than max (13000 vs. 8";
+
+static void test_loki_refusals_near_the_push_floor(void)
+{
+    static const struct {
+        int         status;
+        size_t      bytes;
+        size_t      limit;
+        bool        grow, split;
+        const char *reason;
+    } cases[] = {
+        { 413, 2700, 4096, false, true, "" },
+        { 413, 10, 4096, true, true, "" },
+        { 413, 100, 4096, false, false, "" },
+        { 413, 2700, 4096, false, true, "proxy: request too large (6 KB vs. 4 KB)" },
+        { 413, 2700, 4096, false, true, "larger than max (5600 vs. 4 KiB)" },
+        { 413, 2700, 4096, false, true, "grpc: received message larger than max (5600 vs. 4" },
+        { 413, 2700, 4096, false, true, "larger than max (3 vs. 4)" },
+        { 413, 2700, 4096, false, true, "proxy: request count larger than max (6 vs. 4)" },
+        { 400, 6500, 8192, false, true, CLIPPED_LOKI_SIZE_ERROR },
+        { 400, 6500, 8192, false, true, "grpc: received message larger than max" },
+        { 400, 6500, 8192, false, true, "grpc: received message after decompression larger than max" },
+        { 400, 6500, 8192, false, true, "rpc: Message Larger Than Max\n" },
+        { 500, 6500, 8192, false, true,
+          "grpc: received message after decompression larger than max (13000 vs. 8192)" },
+    };
+    for (size_t c = 0; c < _Countof(cases); c++) {
+        setup();
+        evloop *l        = loop_new();
+        int     listener = listen_loopback();
+        sink   *s = l && listener >= 0 ? loki_for_fields(l, listener, false, false) : nullptr;
+        CHECK(s && g_src);
+        if (s && g_src) {
+            for (uint64_t i = 1; i <= 2; i++) {
+                record *r = sized_record(g_src, i, cases[c].bytes);
+                CHECK(r && sink_submit(s, r));
+            }
+            (void)sink_tick(s, now_mono_ms());
+            if (cases[c].grow)
+                give_fields(g_src, 256);
+            sink_request_flush(s);
+            CHECK(answer_with(listener, l, s, cases[c].status, cases[c].reason));
+            CHECK_U64(metric_get(s->m.split), cases[c].split ? 1 : 0);
+            if (cases[c].split && !sink_quiet(s)) {
+                CHECK_U64(g_src->safe_offset, 0);
+                for (uint64_t i = 1; i <= 2; i++) {
+                    sink_request_flush(s);
+                    size_t raw = 0;
+                    CHECK(answer_by_size(listener, l, s, cases[c].limit, &raw, nullptr) == 1);
+                    CHECK_U64(g_src->safe_offset, i);
+                }
+            }
+            CHECK_U64(metric_get(s->m.sent), cases[c].split ? 2 : 0);
+            if (*cases[c].reason) {
+                // A partial number in the diagnostic must not become a
+                // byte limit for future records.
+                record *r = sized_record(g_src, 3, 100);
+                CHECK(r && sink_submit(s, r));
+                sink_request_flush(s);
+                (void)sink_tick(s, now_mono_ms());
+                if (!sink_quiet(s))
+                    CHECK(answer_one(listener, l, s, 204));
+                CHECK_U64(metric_get(s->m.sent), 3);
+                CHECK_U64(g_src->safe_offset, 3);
+            }
+            CHECK_U64(metric_get(s->m.dropped[SINK_DROP_TOO_LARGE]), cases[c].split ? 0 : 2);
+            check_sink(s, __LINE__);
+        }
+        if (s)
+            sink_destroy(s);
+        if (listener >= 0)
+            close(listener);
+        if (l)
+            loop_free(l);
+        teardown();
+    }
+}
+
+static void test_loki_transient_responses_keep_the_push(void)
+{
+    setup();
+    evloop *l        = loop_new();
+    int     listener = listen_loopback();
+    sink   *s        = l && listener >= 0 ? loki_at(l, listener, 1, 1, 60000) : nullptr;
+    CHECK(s && g_src);
+    if (s && g_src) {
+        static const char rate[] = "request rate larger than maximum";
+        static const struct {
+            int         status;
+            const char *reason;
+        } cases[] = {
+            { 429, rate }, { 408, rate }, { 307, rate }, { 503, rate },
+            { 503, "message larger than maximum rate" },
+            { 503, "message larger than max_rate" },
+            { 429, CLIPPED_LOKI_SIZE_ERROR }, { 408, CLIPPED_LOKI_SIZE_ERROR },
+        };
+        for (size_t i = 0; i < _Countof(cases); i++) {
+            record *r = sized_record(g_src, i + 1, 100);
+            CHECK(r && sink_submit(s, r));
+            CHECK(answer_with(listener, l, s, cases[i].status, cases[i].reason));
+            CHECK(sink_retrying(s));
+            CHECK_U64(g_src->safe_offset, i);
+            CHECK_U64(metric_get(s->m.dropped[SINK_DROP_TOO_LARGE]), 0);
+            if (!sink_quiet(s))
+                CHECK(answer_one(listener, l, s, 204));
+            CHECK_U64(metric_get(s->m.sent), i + 1);
+            CHECK_U64(g_src->safe_offset, i + 1);
+            check_sink(s, __LINE__);
+        }
+    }
+    if (s)
+        sink_destroy(s);
     if (listener >= 0)
         close(listener);
     if (l)
@@ -1539,7 +1812,8 @@ static void test_loki_lane_adopts_the_named_limit(void)
         }
         sink_request_flush(s);
         CHECK(answer_with(listener, l, s, 413,
-                          "grpc: received message larger than max (8400 vs. 6000)"));
+                          "proxy (1 vs. 9999): grpc: received message larger than max "
+                          "(8400 vs. 6000)"));
         CHECK(answer_one(listener, l, s, 204));
         check_sink(s, __LINE__);
 
@@ -2372,8 +2646,13 @@ void suite_sink(void)
     test_run("sink/a-request-never-sent-has-not-ended", test_a_request_never_sent_has_not_ended);
     test_run("sink/loki-streams-hold-what-a-prefix-left", test_loki_streams_hold_what_a_prefix_left);
     test_run("sink/loki-counts-pod-fields-in-a-push", test_loki_counts_pod_fields_in_a_push);
+    test_run("sink/loki-promoted-label-streams", test_loki_promoted_label_streams);
     test_run("sink/loki-cuts-a-push-that-outgrew-its-estimate",
              test_loki_cuts_a_push_that_outgrew_its_estimate);
+    test_run("sink/loki-estimates-do-not-drop-records", test_loki_estimates_do_not_drop_records);
+    test_run("sink/loki-refusals-near-the-push-floor", test_loki_refusals_near_the_push_floor);
+    test_run("sink/loki-transient-responses-keep-the-push",
+             test_loki_transient_responses_keep_the_push);
     test_run("sink/loki-lane-adopts-the-named-limit", test_loki_lane_adopts_the_named_limit);
     test_run("sink/loki-pushes-a-tenant-at-a-time", test_loki_pushes_a_tenant_at_a_time);
     test_run("sink/loki-tenants-what-comes-behind-waits",

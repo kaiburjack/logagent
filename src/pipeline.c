@@ -1152,7 +1152,8 @@ static constexpr uint64_t BELIEVED_AFTER_NS  = UINT64_C(5) * 60 * 1000000000;
 
 static void restore_time_field(parsed_line *pl, const json_parse_config *cfg)
 {
-    if (!cfg->lift_fields || pl->ts_val_len > cfg->max_field_bytes) {
+    if (!cfg->lift_fields || !pl->ts_key_len || pl->ts_key_len > PARSE_MAX_KEY_BYTES ||
+        pl->ts_val_len > cfg->max_field_bytes) {
         pl->lift_incomplete = true;
         return;
     }
@@ -1189,6 +1190,9 @@ static uint64_t believed_time(pipeline *p, parsed_line *pl, const entry *e, bool
     *restamped = true;
     if (pl->ts_key)
         restore_time_field(pl, &p->cfg->json);
+    else if (pl->msg == e->msg && pl->msg_len == e->msg_len)
+        // A positional access timestamp now survives only in the raw line.
+        pl->lift_incomplete = true;
     return e->ts_ns;
 }
 
@@ -1253,6 +1257,7 @@ static void parse_event(pipeline *p, const entry *e, parsed_line *pl, parse_stat
         (void)text_mode_for(p, e->src);
     const format_program *prog = selected ? p->tmemo_program : nullptr;
     if (e->made) {
+        arena_reset(&p->scratch);
         parsed_line_reset(pl);
         pl->severity = e->severity;
         for (uint32_t i = 0; i < e->field_count && i < PARSE_MAX_FIELDS; i++)

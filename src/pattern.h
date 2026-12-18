@@ -34,7 +34,7 @@ typedef struct pat_match {
     pat_value values[PAT_MAX_CAPTURES];
 } pat_match;
 
-typedef struct {
+typedef struct pat_context {
     const char *raw;
     size_t len;
     const char *event;
@@ -53,6 +53,7 @@ typedef struct {
     const pat_match *head;
     const parsed_line *result;
     const pat_match *cached;
+    const struct pat_context *detail_parent; // Keeps the event's last line while previous advances.
 } pat_context;
 
 typedef struct {

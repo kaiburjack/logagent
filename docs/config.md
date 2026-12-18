@@ -226,6 +226,14 @@ A key is letters, digits, `_`, `.` and `-`, with at least one letter or digit. S
 `bytes -= n` in a program's output is not lifted as a pair with the key `-`. No destination
 can name that field, and one rejects the whole request containing it.
 
+Native logfmt preserves keys longer than 128 bytes. JSON and configured map
+projections limit field names to 128 bytes. When the native parser retains the raw
+line, a longer key also keeps that line in OTLP's `body: message` mode.
+
+On tab-separated Istio diagnostics, explicit tags take priority over the
+implicit `scope` field. A quoted phrase such as `reason="bad gateway"` in
+the final column stays in the message if the tags cannot be lifted in full.
+
 **An access log gets the severity its status code implies**, because neither Envoy nor nginx
 writes one. `5xx` becomes `ERROR`, `4xx` becomes `WARNING`, `2xx` and `3xx` become `INFO`.
 Otherwise every access line would show as "unknown".
@@ -1000,14 +1008,18 @@ of Loki's limit:
     max_push_bytes: 12MB      # Loki runs with grpc_server_max_recv_msg_size: 16777216
 ```
 
-**The setting is only where the ceiling starts.** Loki's too-large refusal names its
-limit: the second number in `larger than max (5242880 vs. 4194304)`. The sink lowers
-the ceiling to three quarters of that, and below the refused push, and re-cuts the
-batch to fit. A `413` names no limit, so the ceiling halves from the push's size
-until a push fits. Only a record Loki refuses in a push of its own is lost: it is
-dropped, counted, and logged once with its container. A refused push under 4 KB is
-dropped like any `4xx`, so a proxy that sends `413` for everything cannot trap the
-sink in a loop.
+**The setting is only where the ceiling starts.** The second byte count in a
+gRPC error such as `received message larger than max (5242880 vs. 4194304)`
+gives Loki's limit. The sink lowers the ceiling to three quarters of that limit
+and below the refused push, then splits the batch to fit. Unrelated comparisons,
+counts with units and incomplete limits do not set a byte limit. HTTP 408 and
+429 trigger a retry. For a `413` or an explicit gRPC message size refusal
+without a complete limit, the sink tries half the push
+size, down to 4 KiB. If the estimate would send the same records again, it
+halves the record count. The sink skips an unsent record only when its message
+alone exceeds a limit Loki has named. A size refusal for a single record or
+a push below 4 KiB causes the sink to count and drop the refused records. This
+keeps a proxy that sends `413` for everything from trapping the sink in a loop.
 
 After five seconds without a refusal the ceiling doubles, and again every five
 seconds, up to three quarters of Loki's named limit, or the setting if none was
@@ -2102,8 +2114,15 @@ fields hold the whole line. A line no parser recognised keeps its text, which is
 does a line whose fields hold less than it: a value cut at `max_field_bytes`, members past
 `max_fields`, a key that is repeated, empty or over 128 bytes, a second `msg` or `time`.
 The body also stays for joined records, when OTLP cuts an attribute at 1,024 bytes, when
-logfmt leaves text outside the pairs, or when an Envoy access log contains a value the parser
-skips. Fields from a header can leave out the stack frames that follow it.
+logfmt leaves text outside the pairs, a quoted value is unfinished, or an access log
+contains a value the parser skips. A configured format keeps the raw body unless
+an imported map or one explicit field spans the event. Even if several explicit
+fields together cover the input, the agent conservatively keeps that text.
+OTLP keeps the raw text when it omits a
+field spelling `null` under `lift_nulls`, or when an access log's original
+timestamp falls outside the trust window and cannot be restored as an attribute.
+HAProxy traffic lines retain the client address, local clock and timing columns
+in the body.
 
 #### Compression
 
@@ -2208,14 +2227,16 @@ This set differs from the Cloud Logging sink's on purpose: the two APIs disagree
 codes. A call with no `grpc-status` at all is not a refusal. Something on the way ended it, so the
 batch is held and sent again.
 
-**A record larger than a request may be is cut to fit, and marked.** A request is kept to 3 MiB,
-under the 4 MiB a collector takes by default. A record up to that goes whole, alone if needed. A
-larger one gets through only when `input.max_line_bytes` or `input.max_record_bytes` is raised well
-past its 256 KiB. That takes some 3 MiB of line or joined record, or 1 MiB of bytes that are not
-UTF-8, which are sent as three bytes each. Such a record goes alone, with as much of its body as
-fits and with `log.record.truncated: "true"`, as a line cut at `input.max_line_bytes` has. It is
-counted in `logagent_otlp_records_cut_total{sink}` and logged as a warning naming its namespace, pod
-and container.
+**The uncompressed request limit is 3 MiB.** If the encoded batch exceeds this
+limit, the sink splits it before sending. For a large record sent alone, the
+sink measures the encoded attributes and framing to find how much room remains
+for the body. Each malformed UTF-8 byte needs three bytes for its replacement.
+Valid text keeps its original byte length.
+
+If the body still exceeds the space available, the sink cuts it at a character
+boundary and includes `log.record.truncated: "true"`. It counts each cut in
+`logagent_otlp_records_cut_total{sink}` and logs a warning naming the namespace,
+pod and container.
 
 **A request refused as too large is halved, not dropped.** An ingress taking one megabyte in front
 of a collector taking four responds `413`. A gRPC server responds `RESOURCE_EXHAUSTED` with a
@@ -3439,9 +3460,8 @@ have seen. On one line from a live mesh, fifty-three of eighty-nine fields were 
 entry's bytes on sinks billed by the byte.
 
 Turn it on when a fixed downstream schema needs every entry in the same shape, whatever headers a
-request carried. Each sink then writes what it can: Cloud Logging and Elasticsearch a real `null`,
-Loki nothing, as its label and metadata values are strings by protocol and it could only send a
-null's text.
+request carried. Cloud Logging and Elasticsearch write a real `null`. Loki and OTLP omit the
+field. With `body: message`, OTLP keeps the original line if no message was selected.
 
 The decision is made at the lift, the last place the *type* is known: after it, a null and the
 string `"null"` are the same four bytes. So the setting is passed to the sinks, not guessed there.
@@ -3498,7 +3518,8 @@ collect their trace lines.
 Use explicit `timestamp` mode if unindented pairs are part of the preceding record.
 
 On a timestamped stream, `auto` also recognises NGINX, HAProxy and bracketed Envoy access
-logs, klog headers, PostgreSQL details and Node error stacks. A klog header includes a date,
+logs, klog headers, PostgreSQL details and Node error stacks. HAProxy traffic lines
+can start with an IPv4 or IPv6 client address. A klog header includes a date,
 clock and caller. If the process ID is absent, the caller must include a filename and line
 number. An application error code such as `E1001` alone cannot select klog.
 
@@ -4607,6 +4628,12 @@ A reload compares each sink, setting by setting, with the old sink of the same n
 - **Changed**: created anew with the new settings. The new sink takes as much of the old queue
   as fits, at once, and everything read after. The old sink delivers what it has in hand and
   what did not fit, under the old settings, then closes. Counters continue under the name.
+
+When a replacement sink uses Elasticsearch document IDs or Cloud Logging, some queued
+records may lack a file position because no previous destination needed it. These records
+get a temporary ID ending in `q<time>-<sequence>`. Retries in the same process reuse
+that ID. A restart that replays one of those records from disk can produce a duplicate.
+Newly read records use the usual file position.
 
 A leaving sink whose destination accepts nothing for `shutdown.drain_timeout` releases what it
 holds and logs a warning. The records go to the sink that took its name, while it has room.

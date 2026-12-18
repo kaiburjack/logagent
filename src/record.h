@@ -40,6 +40,13 @@ typedef struct {
     uint32_t    val_len;
 } log_field;
 
+static inline bool log_field_in_message(const log_field *f, const char *msg, size_t len)
+{
+    uintptr_t key = (uintptr_t)f->key - (uintptr_t)msg;
+    uintptr_t val = (uintptr_t)f->val - (uintptr_t)msg;
+    return key <= len && f->key_len <= len - key && val <= len && f->val_len <= len - val;
+}
+
 static constexpr size_t RECORD_PLAIN_MAX = 64;
 
 static inline bool record_name_is_plain(const char *k, size_t len)
@@ -57,12 +64,14 @@ static inline bool record_name_is_plain(const char *k, size_t len)
 }
 
 typedef enum : uint8_t {
-    FIELD_WIDTH_8         = 1,
-    FIELD_WIDTH_16        = 2,
-    FIELD_WIDTH_32        = 4,
-    FIELD_VALUES_INDEXED  = 5,
-    FIELD_VALUES_PREFIXED = 6,
-    FIELD_IN_MESSAGE      = 7,
+    FIELD_IN_MESSAGE_DELTA = 0,
+    FIELD_WIDTH_8          = 1,
+    FIELD_WIDTH_16         = 2,
+    FIELD_IN_MESSAGE_SHORT = 3,
+    FIELD_WIDTH_32         = 4,
+    FIELD_VALUES_INDEXED   = 5,
+    FIELD_VALUES_PREFIXED  = 6,
+    FIELD_IN_MESSAGE       = 7,
 } record_width;
 
 typedef enum : uint8_t {
@@ -150,6 +159,37 @@ static inline const char *record_blob(const record *r)
     return r->msg + r->msg_len + (r->extra == UINT8_MAX ? sizeof(uint32_t) : 0);
 }
 
+static inline bool record_fields_in_message(const record *r)
+{
+    return r->field_width == FIELD_IN_MESSAGE || r->field_width == FIELD_IN_MESSAGE_SHORT ||
+           (r->field_width == FIELD_IN_MESSAGE_DELTA && r->field_count);
+}
+
+static constexpr unsigned RECORD_SHORT_PAIR_MAX   = 123;
+static constexpr unsigned RECORD_SHORT_OFFSET_MAX = 1023;
+static constexpr unsigned RECORD_SHORT_LENGTH_MAX = 63;
+static constexpr unsigned RECORD_GAP_MAX          = 3;
+
+// Each span follows the previous span by zero to three bytes. The first
+// gap is relative to the message start, subsequent ones to the value end.
+static inline log_field record_delta_field(const char **at, const char *p)
+{
+    unsigned k = (uint8_t)p[0], v = (uint8_t)p[1];
+    const char *key = *at + (k >> 6);
+    const char *val = key + (k & RECORD_SHORT_LENGTH_MAX) + (v >> 6);
+    *at = val + (v & RECORD_SHORT_LENGTH_MAX);
+    return (log_field){ key, k & RECORD_SHORT_LENGTH_MAX, val, v & RECORD_SHORT_LENGTH_MAX };
+}
+
+static inline log_field record_short_field(const char *msg, const char *p)
+{
+    uint32_t word = load_u32(p);
+    return (log_field){
+        msg + (word & RECORD_SHORT_OFFSET_MAX), (word >> 10) & RECORD_SHORT_LENGTH_MAX,
+        msg + ((word >> 16) & RECORD_SHORT_OFFSET_MAX), word >> 26,
+    };
+}
+
 static inline bool record_indexed(const record *r)
 {
     return r->field_width == FIELD_VALUES_INDEXED || r->field_width == FIELD_VALUES_PREFIXED;
@@ -161,6 +201,8 @@ static inline size_t record_message_len(const record *r)
 }
 
 void record_write_message(char *out, const record *r);
+static constexpr size_t RECORD_ID_SUFFIX_MAX = 1 + 16 + 1 + 20;
+size_t record_write_id_suffix(char *out, const record *r);
 // Consumes the original on success. A null result leaves it untouched.
 record *record_for_handoff(record *r);
 
@@ -222,7 +264,7 @@ void record_abandon(record *r);
 typedef struct {
     const char  *p;
     const char  *end;
-    const char  *keys; // Key table, or the message base for FIELD_IN_MESSAGE.
+    const char  *keys; // Key table, or the message base for borrowed spans.
     record_width width;
 } record_field_iter;
 
@@ -236,7 +278,7 @@ static inline uint16_t record_key_length_bit(size_t len)
 
 static inline size_t record_field_data_bytes(const record *r)
 {
-    if (r->field_width == FIELD_IN_MESSAGE)
+    if (record_fields_in_message(r))
         return load_u32(record_blob(r));
     if (r->shared_keys)
         return record_blob_len(r) + record_shared_bytes(r) - r->field_count;
@@ -245,6 +287,25 @@ static inline size_t record_field_data_bytes(const record *r)
 
 void record_fields_begin(const record *r, record_field_iter *it);
 bool record_field_next(record_field_iter *it, log_field *out);
+
+// For records with shared_keys, the names and values are parallel runs of
+// byte-length-prefixed strings. A shared final value follows the last name.
+static inline bool record_shared_next(record_field_iter *it, log_field *out)
+{
+    if (it->p == it->end)
+        return false;
+    out->key_len = (uint8_t)*it->keys++;
+    out->key     = it->keys;
+    it->keys += out->key_len;
+    out->val_len = (uint8_t)*it->p++;
+    if (it->p == it->end && out->val_len) {
+        out->val = it->keys;
+    } else {
+        out->val = it->p;
+        it->p += out->val_len;
+    }
+    return true;
+}
 
 uint64_t record_live_bytes(void);
 uint64_t record_live_count(void);

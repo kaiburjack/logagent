@@ -70,7 +70,7 @@ to decline a format rule if the priority is invalid. The
 | `klog_header(raw)` | A Kubernetes klog prefix includes the level, date, time and caller. |
 | `nginx_access(raw)` | The NGINX access probe recognizes the header through the status and byte count. |
 | `haproxy_access(raw)` | The HAProxy HTTP or TCP traffic probe recognizes the entry through the byte count. |
-| `envoy_access(raw)` | A bracketed RFC3339 timestamp precedes a quoted request and numeric status. This includes Envoy's zero status. |
+| `envoy_access(raw)` | A bracketed RFC3339 timestamp precedes a quoted request and a numeric status token. The probe accepts zero, other digit counts, and quoted or bracketed numbers. The native parser infers HTTP severity only for three digits. |
 | `is_http_status(code)` | Exactly three decimal digits in the range 100–599. |
 | `is_http_error(code)` | An HTTP status in the range 400–599. |
 | `is_http_server_error(code)` | An HTTP status in the range 500–599. |

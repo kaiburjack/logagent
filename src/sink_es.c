@@ -405,12 +405,9 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
         return -1;
     es->doc_cuts = es->id_cut;
     if (es->id_split) {
-        record_origin origin = record_origin_of(r);
-        char          stamp[9];
-        size_t        sn = hex64_put(stamp, origin.stamp);
-        stamp[sn++] = '-';
-        if (buf_append(b, es->id_memo.p, es->id_split) != 0 || buf_append(b, stamp, sn) != 0 ||
-            put_u64(b, origin.end_offset) != 0 ||
+        char   suffix[RECORD_ID_SUFFIX_MAX];
+        size_t sn = record_write_id_suffix(suffix, r);
+        if (buf_append(b, es->id_memo.p, es->id_split) != 0 || buf_append(b, suffix, sn) != 0 ||
             buf_append(b, es->id_memo.p + es->id_split, es->id_memo.len - es->id_split) != 0)
             return -1;
     } else if (buf_append(b, es->id_memo.p, es->id_memo.len) != 0) {

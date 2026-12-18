@@ -109,6 +109,62 @@ static void test_plain_words_and_keys(void)
     CHECK_MASKED(&r, "9token=abc 1=2 a=b", "9token=abc 1=2 a=b", 0);
 }
 
+static void test_borrowed_fields_agree_with_copies(void)
+{
+    static const struct {
+        const char *line;
+        const char *key;
+        const char *value;
+        const char *want;
+    } cases[] = {
+        { "id=7 path=/items/123", "path", "/items/123", "/items/123" },
+        { "id=7 env.Api-Key=x", "env.Api-Key", "x", REDACT_MASK },
+        { "id=7 code=none", "code", "none", "none" },
+        { "id=7 a=next", "token", "next", REDACT_MASK },
+        { "id=7 code=none", "code", "token=abc", "token=" REDACT_MASK },
+        { "id=7 token", "token", "7", REDACT_MASK },
+        { "id=7 value=xtoken=abc", "value", "token=abc", "token=" REDACT_MASK },
+        { "id=7 path=foo", "path", "", "" },
+    };
+    redact_rule rule = std_rule();
+    redact_plan plan;
+    redact_plan_init(&plan, &rule);
+    for (size_t i = 0; i < _Countof(cases); i++) {
+        const char *line = cases[i].line;
+        const char *key = strstr(line, cases[i].key);
+        const char *value = strstr(line, cases[i].value);
+        char key_copy[48], value_copy[48];
+        snprintf(key_copy, sizeof(key_copy), "%s", cases[i].key);
+        snprintf(value_copy, sizeof(value_copy), "%s", cases[i].value);
+        log_field fields[] = {
+            { line, 2, line + 3, 1 },
+            { key ? key : key_copy, (uint32_t)strlen(key_copy),
+              value ? value : value_copy, (uint32_t)strlen(value_copy) }
+        };
+        log_field copies[] = { fields[0], fields[1] };
+        char first[] = "id";
+        copies[0].key = first;
+        copies[1].key = key_copy;
+        copies[1].val = value_copy;
+        const char *a = line, *b = line;
+        size_t an = strlen(a), bn = an;
+        buf out = BUF_INIT;
+        uint32_t na = redact_apply_plan(&plan, scratch(), &out, &a, &an, fields, 2);
+        uint32_t nb = redact_apply_plan(&plan, scratch(), &g_out, &b, &bn, copies, 2);
+        CHECK_U64(na, nb);
+        CHECK(an == bn && memcmp(a, b, an) == 0);
+        CHECK_MEM(fields[1].val, fields[1].val_len, cases[i].want);
+        CHECK_MEM(copies[1].val, copies[1].val_len, cases[i].want);
+        buf_free(&out);
+    }
+
+    const char *short_msg = "authx";
+    size_t len = 5;
+    log_field short_field = { short_msg, 4, short_msg + 4, 1 };
+    CHECK_U64(redact_apply_plan(&plan, scratch(), &g_out, &short_msg, &len, &short_field, 1), 1);
+    CHECK_MEM(short_field.val, short_field.val_len, REDACT_MASK);
+}
+
 static void test_plan_is_the_rule(void)
 {
     static const char *const LINES[] = {
@@ -423,6 +479,21 @@ static void test_short_values(void)
 static void test_shortest_matches(void)
 {
     redact_rule r = { .shapes = REDACT_SHAPE_BEARER };
+    CHECK_MASKED(&r, "Basic YTpi", "Basic [REDACTED]", 1);
+    CHECK_MASKED(&r, "via BASIC\tYTpi today", "via BASIC\t[REDACTED] today", 1);
+    CHECK_MASKED(&r, "Basic YTo\\/", "Basic [REDACTED]", 1);
+    CHECK_MASKED(&r, "Basic YTo\\u002F", "Basic [REDACTED]", 1);
+    CHECK_MASKED(&r, "Basic YTo\\u002b", "Basic [REDACTED]", 1);
+    CHECK_MASKED(&r, "Basic YTp4eA=\\u003D", "Basic [REDACTED]", 1);
+    CHECK_MASKED(&r, "{\"h\":\"Basic YTo\\/eA\\u003d=\"}", "{\"h\":\"Basic [REDACTED]\"}", 1);
+    CHECK_MASKED(&r, "Basic auth", "Basic auth", 0);
+    CHECK_MASKED(&r, "Basic YWJj", "Basic YWJj", 0);
+    CHECK_MASKED(&r, "Basic YTo=", "Basic YTo=", 0);
+    CHECK_MASKED(&r, "Basic YTo\\u003d", "Basic YTo\\u003d", 0);
+    CHECK_MASKED(&r, "Basic YWI\\/", "Basic YWI\\/", 0);
+    CHECK_MASKED(&r, "Basic YTo\\u002", "Basic YTo\\u002", 0);
+    CHECK_MASKED(&r, "Bearer YTpi", "Bearer YTpi", 0);
+    CHECK_MASKED(&r, "Bearer YTo\\u002F", "Bearer YTo\\u002F", 0);
     CHECK_MASKED(&r, "Basic dTpwYXNz", "Basic [REDACTED]", 1);
     r.keys[r.key_count++] = "token";
     r.keys[r.key_count++] = "id";
@@ -622,6 +693,25 @@ static void test_where_a_key_begins_and_ends(void)
     snprintf(want, sizeof(want), "{\"%s\":\"[REDACTED]\"}", name);
     CHECK_MASKED(&r, in, want, 1);
     CHECK_MASKED(&r, "the token's owner: bob", "the token's owner: bob", 0);
+}
+
+static void test_long_key_suffix(void)
+{
+    redact_rule r = std_rule();
+    char name[301], in[384], want[384];
+    memset(name, 'x', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    snprintf(in, sizeof(in), "%s.password=value end", name);
+    snprintf(want, sizeof(want), "%s.password=[REDACTED] end", name);
+    CHECK_MASKED(&r, in, want, 1);
+    snprintf(in, sizeof(in), "{\"%s-Api-Key\":\"value\"}", name);
+    snprintf(want, sizeof(want), "{\"%s-Api-Key\":\"[REDACTED]\"}", name);
+    CHECK_MASKED(&r, in, want, 1);
+    snprintf(in, sizeof(in), "%s.AKIAIOSFODNN7EXAMPLE_secret=value", name);
+    snprintf(want, sizeof(want), "%s.[REDACTED]_secret=[REDACTED]", name);
+    CHECK_MASKED(&r, in, want, 2);
+    snprintf(in, sizeof(in), "%spassword=value end", name);
+    CHECK_MASKED(&r, in, in, 0);
 }
 
 static void test_short_basic_and_pgp_armor(void)
@@ -1108,6 +1198,7 @@ void suite_redact(void)
     test_run("redact/shape_after_a_long_token", test_shape_after_a_long_token);
     test_run("redact/plain_words_and_keys", test_plain_words_and_keys);
     test_run("redact/plan_is_the_rule", test_plan_is_the_rule);
+    test_run("redact/borrowed-fields-agree-with-copies", test_borrowed_fields_agree_with_copies);
     test_run("redact/near_misses_cost_a_walk", test_near_misses_cost_a_walk);
     test_run("redact/a_wrapped_value_is_masked_whole", test_a_wrapped_value_is_masked_whole);
     test_run("redact/a_header_value_is_masked_whole", test_a_header_value_is_masked_whole);
@@ -1115,6 +1206,7 @@ void suite_redact(void)
              test_a_value_ends_where_the_next_pair_begins);
     test_run("redact/blanks_round_the_separator", test_blanks_round_the_separator);
     test_run("redact/where_a_key_begins_and_ends", test_where_a_key_begins_and_ends);
+    test_run("redact/long_key_suffix", test_long_key_suffix);
     test_run("redact/short_basic_and_pgp_armor", test_short_basic_and_pgp_armor);
     test_run("redact/a_match_hides_nothing", test_a_match_hides_nothing);
     test_run("redact/a_key_is_a_tokens_tail", test_a_key_is_a_tokens_tail);
