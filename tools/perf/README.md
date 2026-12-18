@@ -346,6 +346,34 @@ CPU time over ten runs per binary and input. Repeated JSON keys went
 from 229 to 224 ms and access logs from 463 to 429 ms. Changing the
 last key went from 264 to 266 ms. Plain text stayed at 209 ms.
 
+On `f638db4`, task-clock samples put Snappy at 13–20% of user-space
+samples across these four inputs. Checking short matches eight bytes
+at a time reduced native compression time on 6.7 MB of captured Loki
+protobuf from 1,065 to 986 µs. These are medians of three runs of the
+stream benchmark with 250 iterations per input. The compressed output
+matched byte for byte on all four inputs and 13 other request bodies.
+
+The following comparison includes the changes to Snappy, JSON prefix
+comparisons, in-order acknowledgements and text detection. On arm64,
+`drills/loki-cpu.py --rounds 7` delivered 1.28 million records per run,
+14 runs per binary and input. CPU times are medians. A separate Callgrind
+run used the same inputs with 4,000 lines per file and waited four seconds
+before polling for delivery to avoid counting repeated metrics scrapes.
+
+| Input | CPU on `f638db4` | CPU after | Instructions before | Instructions after |
+|---|---:|---:|---:|---:|
+| Repeated JSON keys | 208.3 ms | 207.4 ms | 233.6 M | 232.3 M |
+| JSON access logs | 396.0 ms | 392.2 ms | 407.5 M | 401.6 M |
+| Changing last key | 278.6 ms | 270.4 ms | 261.9 M | 260.1 M |
+| Plain text | 219.7 ms | 207.7 ms | 208.6 M | 196.7 M |
+
+With the agent pinned to one virtual CPU, a separate comparison measured
+5.6% lower CPU time for plain text and 0.6–2.1% lower for JSON. These
+times include the Python launcher that sets CPU affinity. Small differences
+are sensitive to host load. Peak RSS and RSS with 65,536
+records queued were within 4 KiB of baseline. Live record bytes were
+identical in all three `queued.py` cases.
+
 ## experiments/
 
 Changes measured but not taken, each with what it is waiting on.

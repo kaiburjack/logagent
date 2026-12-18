@@ -461,6 +461,15 @@ static void test_node_mode(void)
 
     CHECK(multiline_node_evidence(head, strlen(head)));
     CHECK(multiline_node_evidence("TypeError: no", 13));
+    CHECK(line_error_led("Error:", 6));
+    CHECK(!line_error_led("Error", 5));
+    char name[52];
+    memset(name, 'A', sizeof(name));
+    name[0] = ' ';
+    memcpy(name + 43, "Error:", 6);
+    CHECK(line_error_led(name, 49));
+    memcpy(name + 44, "Error:", 6);
+    CHECK(!line_error_led(name, 50));
     CHECK(multiline_node_evidence(frame, strlen(frame)));
     CHECK(!multiline_node_evidence(prose, strlen(prose)));
 

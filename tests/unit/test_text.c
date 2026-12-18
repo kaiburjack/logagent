@@ -1571,6 +1571,12 @@ static void test_morgan_dash_placeholder(void)
     CHECK(pl.matched);
     CHECK(!field_is(&pl, "bytes", "-"));
     CHECK(field_is(&pl, "response_code", "304"));
+    pl = run(TEXT_NODE, "CONNECT /x 200 1.234 ms - 42");
+    CHECK(field_is(&pl, "method", "CONNECT"));
+    pl = run(TEXT_NODE, "Connect /x 200 1.234 ms - 42");
+    CHECK(!pl.matched);
+    pl = run(TEXT_NODE, "G");
+    CHECK(!pl.matched);
 }
 
 static void test_logfmt_escapes_decode(void)

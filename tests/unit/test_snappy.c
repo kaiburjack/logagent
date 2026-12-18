@@ -134,6 +134,15 @@ static void test_log_lines(void)
 static void test_short_literals(void)
 {
     char data[1024];
+    for (size_t i = 0; i < 80; i++)
+        data[i] = (char)i;
+    for (size_t match = 4; match <= 76; match++) {
+        memcpy(data + 80, data, match);
+        memset(data + 80 + match, 0xff, 16);
+        round_trip("match followed by a mismatch", data, 96 + match);
+        round_trip("match at the input margin", data, 80 + match);
+    }
+
     for (size_t lit = 1; lit <= 20; lit++) {
         size_t n = 0;
         memset(data + n, 'r', 60);

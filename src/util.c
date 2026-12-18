@@ -1321,11 +1321,11 @@ bool line_v8_frame(const char *s, size_t len)
 
 bool line_error_led(const char *s, size_t len)
 {
-    size_t i = 0;
-    while (i < len && s[i] == ' ')
-        i++;
-    size_t tok = i;
-    size_t stop = tok + 48 < len ? tok + 48 : len;
+    size_t tok  = len && s[0] == ' ' ? swar_skip_byte(s, 1, len, ' ') : 0;
+    size_t stop = len - tok > 48 ? tok + 48 : len;
+    if (stop - tok < 6 || !mem_find(s + tok, 'E', stop - tok - 5))
+        return false;
+    size_t i = tok;
     while (i < stop &&
            ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') ||
             (s[i] >= '0' && s[i] <= '9') || s[i] == '_'))

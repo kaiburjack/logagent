@@ -142,6 +142,14 @@ static void test_ring_full_is_backpressure(void)
     source_ack(s, seq[0]);
     CHECK(!source_ring_full(s));
     CHECK(source_track(s, 50, &extra));
+    source_ack(s, extra);
+    source_ack(s, seq[2]);
+    source_ack(s, seq[1]);
+    CHECK_U64(s->safe_offset, 30);
+    CHECK_U64(source_inflight(s), 2);
+    source_ack(s, seq[3]);
+    CHECK_U64(s->safe_offset, 50);
+    CHECK_U64(source_inflight(s), 0);
 
     source_release(s);
 }

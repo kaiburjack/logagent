@@ -552,22 +552,22 @@ void source_ack(source *src, uint64_t seq)
     inflight_slot *slot = &src->ring[seq & (src->ring_cap - 1)];
     if (!(*slot & INFLIGHT_USED))
         return;
-    *slot |= INFLIGHT_DONE;
-
-    while (src->ring_head < src->ring_tail) {
-        inflight_slot *head = &src->ring[src->ring_head & (src->ring_cap - 1)];
-        if (!(*head & INFLIGHT_DONE))
-            break;
-        uint64_t end = *head & INFLIGHT_OFFSET;
-        if (end > src->safe_offset) {
-            src->safe_offset = end;
-        }
-        *head = 0;
-        src->ring_head++;
+    if (seq != src->ring_head) {
+        *slot |= INFLIGHT_DONE;
+        return;
     }
 
-    if (src->ring_head == src->ring_tail)
-        ring_decay(src);
+    do {
+        uint64_t end = *slot & INFLIGHT_OFFSET;
+        if (end > src->safe_offset)
+            src->safe_offset = end;
+        *slot = 0;
+        if (++src->ring_head == src->ring_tail) {
+            ring_decay(src);
+            return;
+        }
+        slot = &src->ring[src->ring_head & (src->ring_cap - 1)];
+    } while (*slot & INFLIGHT_DONE);
 }
 
 void source_rest(source *src)

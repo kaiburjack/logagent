@@ -844,6 +844,15 @@ bool json_key_prefix_init(json_key_prefix *prefix, const char *key, size_t len, 
     return true;
 }
 
+static inline bool prefix_matches(const char *a, const char *b, size_t width)
+{
+    if (width <= 8)
+        return load_u32(a) == load_u32(b) && load_u32(a + width - 4) == load_u32(b + width - 4);
+    if (width <= 16)
+        return load_u64(a) == load_u64(b) && load_u64(a + width - 8) == load_u64(b + width - 8);
+    return mem_eq(a, b, width);
+}
+
 int json_scan_prefixed(json_scan *sc, json_scan_member *out, uint32_t max, uint32_t *count,
                        const json_key_prefix *prefixes, uint32_t expected, uint32_t *matched)
 {
@@ -857,7 +866,7 @@ int json_scan_prefixed(json_scan *sc, json_scan_member *out, uint32_t max, uint3
     for (; n < expected; n++) {
         const json_key_prefix *prefix = &prefixes[n];
         size_t                 width  = (size_t)prefix->len + 4;
-        if (sc->len - i <= width || !mem_eq(prefix->text, s + i, width) ||
+        if (sc->len - i <= width || !prefix_matches(prefix->text, s + i, width) ||
             (unsigned char)s[i + width] <= ' ')
             break;
         out[n].key     = s + i + 2;

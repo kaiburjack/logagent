@@ -506,6 +506,23 @@ static void test_json_prefix_fallback(void)
 {
     setup();
     parse_config_index(&g_cfg);
+    for (int len = 1; len <= 32; len++) {
+        char line[64];
+        snprintf(line, sizeof(line), "{\"%.*s\":1}", len, "abcdefghijklmnopqrstuvwxyz012345");
+        parse_layout prefix = { 0 };
+        check_cached(&prefix, line);
+        CHECK_U64(prefix.prefix_count, 1);
+        check_cached(&prefix, line);
+        for (int i = 0; i < len; i++) {
+            parse_layout changed = prefix;
+            char save = line[i + 2];
+            line[i + 2] = 'X';
+            check_cached(&changed, line);
+            CHECK_U64(changed.prefix_count, 0);
+            line[i + 2] = save;
+        }
+    }
+
     static const char first[] = "{\"level\":\"info\",\"msg\":\"ok\",\"a\":1}";
     static const char *const next[] = {
         " \t{\"level\":\"warn\",\"msg\":\"test\",\"a\":2} \n",

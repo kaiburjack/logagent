@@ -1346,6 +1346,8 @@ static bool node_morgan_dev(arena *scratch, const json_parse_config *cfg, const 
 {
     static const char *const METHODS[] = { "GET",    "HEAD",    "POST",  "PUT",   "DELETE",
                                            "PATCH",  "OPTIONS", "TRACE", "CONNECT" };
+    if (len < 5 || line[1] < 'A' || line[1] > 'Z')
+        return false;
     size_t i = 0, m = 0;
     bool   found = false;
     for (size_t t = 0; t < _Countof(METHODS) && !found; t++) {

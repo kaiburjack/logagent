@@ -76,9 +76,11 @@ static char *emit_copy64(char *op, size_t offset, size_t len)
     return op;
 }
 
+static constexpr size_t SN_SPLIT_AT = 68;
+
 static char *emit_copy(char *op, size_t offset, size_t len)
 {
-    while (len >= 68) {
+    while (len >= SN_SPLIT_AT) {
         op = emit_copy64(op, offset, 64);
         len -= 64;
     }
@@ -97,6 +99,23 @@ static char *emit_copy(char *op, size_t offset, size_t len)
 
 static constexpr size_t SN_MAX_OFFSET = 65535u;
 static_assert((SN_MAX_OFFSET & (SN_MAX_OFFSET + 1)) == 0, "a mask: one less than a power of two");
+
+static inline size_t match_length(const char *a, const char *b, size_t n)
+{
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    static_assert(SN_INPUT_MARGIN >= 12, "a match starts with at least twelve bytes available");
+    size_t i = 4;
+    do {
+        uint64_t diff = load_u64(a + i) ^ load_u64(b + i);
+        if (diff)
+            return i + ((size_t)__builtin_ctzll(diff) >> 3);
+        i += 8;
+    } while (i < SN_SPLIT_AT && n - i >= 8);
+    return i + mem_same(a + i, b + i, n - i);
+#else
+    return 4 + mem_same(a + 4, b + 4, n - 4);
+#endif
+}
 
 [[gnu::always_inline]] static inline char *compress_block(char *op, const char *base, size_t n,
                                                           uint16_t *table, uint32_t shift)
@@ -135,7 +154,7 @@ static_assert((SN_MAX_OFFSET & (SN_MAX_OFFSET + 1)) == 0, "a mask: one less than
 
             do {
                 const char *match_start = ip;
-                size_t matched = 4 + mem_same(ip + 4, candidate + 4, (size_t)(ip_end - ip - 4));
+                size_t matched = match_length(ip, candidate, (size_t)(ip_end - ip));
                 ip += matched;
 
                 op        = emit_copy(op, (size_t)(match_start - candidate), matched);

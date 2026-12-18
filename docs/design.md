@@ -55,9 +55,11 @@ lines would overtake the old backlog, and Loki would refuse the backlog as too f
 
 **At-least-once is enforced by an in-flight ring per file.** Records leave a file in increasing
 offset order but are acknowledged out of order, because one record can go to two sinks with
-different speeds. Each record takes a ring slot. The *safe offset* is the end of the longest fully
-acknowledged prefix. It is the only thing written to the position file. A restart replays from the
-last byte every sink confirmed: it can duplicate, never lose.
+different speeds. Each record takes a ring slot. Acknowledging the head retires it immediately
+along with any consecutive slots already marked done. Only out-of-order acknowledgements need
+to set that marker. The *safe offset* is the end of the longest fully acknowledged prefix.
+It is the only thing written to the position file. A restart replays from the last byte
+every sink confirmed so it can duplicate records without losing any.
 
 **Backpressure is a refusal, not a buffer.** When a sink queue or the in-flight ring is full, the
 pipeline refuses the record. The tailer stops mid-file and keeps its read offset. The kubelet's
@@ -70,9 +72,10 @@ the safe offset cannot pass them. After a crash, the agent re-reads the group fr
 **Repeated JSON keys can share one layout.** The pipeline uses 1,232 bytes on a 64-bit build
 to remember the ordered names and roles of a complete, flat object with fewer than 32 members.
 Each name must fit in 32 bytes and be safe to write between quotes without escaping. The scanner
-compares each key together with its quotes, colon and opening brace or comma. It parses every
-value anew. If a comparison fails, ordinary scanning resumes at that member. This also handles
-extra whitespace and escaped keys.
+compares each key together with its quotes, colon and opening brace or comma. For prefixes up
+to 16 bytes, two word comparisons cover the whole prefix, overlapping when necessary.
+It parses every value anew. If a comparison fails, ordinary scanning resumes at that member.
+This also handles extra whitespace and escaped keys.
 
 The message, severity and timestamp keys must match in order and the values must still qualify.
 After a matching prefix, ordinary field names can change. The parser checks each changed name
@@ -98,6 +101,11 @@ their names need no changes and none can be omitted, the record already gives th
 With identity and severity available in the sink cache and no extra record markers, the encoder
 can reserve the entire entry once and write the final length up front. It can do the same when
 structured metadata is off. Other entries still have their length filled in after encoding.
+
+Snappy finds a candidate by matching four bytes. On little-endian machines it compares the
+next eight bytes at a time until the match ends or reaches 68 bytes, enough for a full
+64-byte copy and at least four more bytes. Longer runs still use the wider comparison loop.
+The input margin guarantees room for the first eight-byte comparison.
 
 **The network never blocks, and never buffers without a bound.** A sink hands its batch to a
 non-blocking connection and gets "not now" until epoll reports it ready. A TLS handshake that must
