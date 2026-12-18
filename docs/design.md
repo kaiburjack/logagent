@@ -255,13 +255,19 @@ After eight consecutive collisions where neither slot fits, the agent stores the
 unique request IDs. Four-field combinations up to 32 bytes with a shared last value
 use a separate fast path and keep checking the table during this pause.
 
-Combinations up to 47 bytes leave room in the slot for the first 48 bytes of a message.
-For records routed to a single Loki sink, the first message long enough sets the prefix.
-Each exact match stores only the suffix in the record. A shorter message or a mismatch
-stays intact. The prefix can end inside a UTF-8 character since the encoder copies both
-parts directly into the same protobuf string. It uses the complete length when sizing
-the push. If a replacement sink takes over queued or in-flight records on reload, it
-gets contiguous messages again.
+Combinations up to 79 bytes leave at least 16 bytes free in the slot. For a record
+routed to a single Loki sink, this space can hold 16 to 56 bytes of the message
+in eight-byte increments. When at least 48 bytes are available, the agent waits
+for a message at least that long before setting the prefix. This keeps a short
+first message from limiting the saving for every subsequent record.
+
+Each later record can reuse as many complete blocks as match, with a minimum
+of two. The low five bits of the index select the slot and the high three bits
+count the blocks this record shares. The table stores the available prefix length
+once per slot. The prefix can end inside a UTF-8 character since the encoder copies
+both parts into the same protobuf string. It uses the complete length when sizing
+the push. If a replacement sink takes over queued or in-flight records on reload,
+it gets contiguous messages again.
 
 The table remains valid through configuration changes and pipeline shutdown until the last
 record releases it. Live record bytes count the table once while in use. Queues charge each

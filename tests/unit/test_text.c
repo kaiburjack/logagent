@@ -355,6 +355,57 @@ static void test_logfmt_changing_layouts(void)
     CHECK(!text_logfmt_record(tab, strlen(tab), &(logfmt_scan){ 0 }));
 }
 
+static void test_logfmt_cached_key_boundaries(void)
+{
+    // Include '=' in the width. Corrupt each byte of a learned key,
+    // including the overlap and final byte of both word comparisons.
+    const unsigned widths[] = { 7, 8, 9, 15, 16, 17, 24, 31, 32, 33 };
+    for (unsigned w = 0; w < _Countof(widths); w++) {
+        unsigned width = widths[w];
+        char line[128];
+        memset(line, 'z', width - 1);
+        static const char REST[] = "=ok b=2 c=3 d=4 e=5 f=6";
+        memcpy(line + width - 1, REST, sizeof(REST));
+        size_t len = width - 1 + sizeof(REST) - 1;
+        log_field fields[6];
+        bool plain;
+        for (unsigned i = 0; i < 24; i++)
+            CHECK_U64(text_scan_fields(line, len, fields, 6, &plain), 6);
+        for (unsigned i = 0; i < width; i++) {
+            char save = line[i];
+            line[i] = '!';
+            CHECK_U64(text_scan_fields(line, len, fields, 6, &plain), 0);
+            line[i] = save;
+            CHECK_U64(text_scan_fields(line, len, fields, 6, &plain), 6);
+        }
+    }
+}
+
+static void test_logfmt_first_delimiter(void)
+{
+    // A word subtraction can mark both a delimiter and the following
+    // byte. The scanner must stop at the first one in every byte lane.
+    for (unsigned n = 0; n < 24; n++) {
+        char value[24], line[96];
+        memset(value, 'a', n);
+        value[n] = '\0';
+        snprintf(line, sizeof(line), "a=%s ! b=after c=last", value);
+        parsed_line pl = run(TEXT_LOGFMT, line);
+        CHECK(field_is(&pl, "a", value) && field_is(&pl, "b", "after"));
+        snprintf(line, sizeof(line), "a=\"%s\"# b=after c=last", value);
+        pl = run(TEXT_LOGFMT, line);
+        CHECK(field_is(&pl, "a", value) && field_is(&pl, "b", "after"));
+        snprintf(line, sizeof(line), "a=\"%s\\]tail\" b=after c=last", value);
+        pl = run(TEXT_LOGFMT, line);
+        char expected[32];
+        snprintf(expected, sizeof(expected), "%s\\]tail", value);
+        CHECK(field_is(&pl, "a", expected) && field_is(&pl, "b", "after"));
+        snprintf(line, sizeof(line), "a=%s\t\bb=after c=last", value);
+        pl = run(TEXT_LOGFMT, line);
+        CHECK(field_is(&pl, "a", value) && field_is(&pl, "c", "last"));
+    }
+}
+
 static void test_logfmt_direct_projection(void)
 {
     static const char line[] =
@@ -3674,6 +3725,8 @@ void suite_text(void)
     test_run("text/logfmt-record-boundaries", test_logfmt_record_boundaries);
     test_run("text/logfmt-malformed-quotes", test_logfmt_malformed_quotes);
     test_run("text/logfmt-changing-layouts", test_logfmt_changing_layouts);
+    test_run("text/logfmt-cached-key-boundaries", test_logfmt_cached_key_boundaries);
+    test_run("text/logfmt-first-delimiter", test_logfmt_first_delimiter);
     test_run("text/logfmt-direct-projection", test_logfmt_direct_projection);
     test_run("text/logfmt-leading-message", test_logfmt_leading_message);
     test_run("text/logfmt-scan-capacity", test_logfmt_scan_capacity);

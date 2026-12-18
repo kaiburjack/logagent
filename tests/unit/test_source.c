@@ -1742,8 +1742,13 @@ static void test_record_shared_value_rows(void)
             if (!r)
                 continue;
             bool indexed = len >= 13 && len <= 92 && i != 4;
-            bool prefixed = indexed && len <= 44 && i >= 2;
+            // Three length bytes and the thread fill the start of the row.
+            // A prefix can use the remaining space down to 16 bytes.
+            bool prefixed = indexed && len + 3 + 16 <= 95 && i >= 2;
             CHECK((r->field_width == FIELD_VALUES_PREFIXED) == prefixed);
+            size_t room = 95 - (len + 3);
+            size_t limit = room < sizeof(message) - 1 ? room : sizeof(message) - 1;
+            CHECK_U64(record_prefix_len(r), prefixed ? limit / 8 * 8 : 0);
             CHECK_U64(record_message_len(r), sizeof(message) - 1);
             char full[sizeof(message) - 1];
             record_write_message(full, r);
@@ -1782,6 +1787,82 @@ static void test_record_shared_value_rows(void)
     }
     source_release(a);
     source_release(b);
+}
+
+static void test_record_variable_prefix(void)
+{
+    uint64_t before = record_live_bytes();
+    source *s = make_source(256);
+    s->ring_head = s->ring_tail = UINT64_C(1) << 34;
+    record_keys *keys = nullptr;
+    log_field fields[] = {
+        { "worker", 6, "worker-blue-0001", 16 },
+        { "logger", 6, "example.Listener", 16 },
+    };
+    char msg[72], out[sizeof(msg)];
+    memset(msg, 'a', sizeof(msg));
+    msg[23] = (char)0xc3;
+    msg[24] = (char)0xa9;
+    record_spec spec = { .src = s, .msg = msg, .share_prefix = true, .line_count = 2,
+                         .fields = fields, .field_count = _Countof(fields) };
+    // A short first message must not limit later matches to its length.
+    spec.msg_len = 16;
+    CHECK(source_track(s, 1, &spec.seq));
+    record *short_first = record_new_cached(&spec, &keys);
+    CHECK(short_first && record_prefix_len(short_first) == 0);
+    spec.msg_len = sizeof(msg);
+    CHECK(source_track(s, 2, &spec.seq));
+    record *first = record_new_cached(&spec, &keys);
+    CHECK(first && record_prefix_len(first) == RECORD_PREFIX);
+    if (!first)
+        goto done;
+    for (size_t i = 0; i <= sizeof(msg); i++) {
+        for (unsigned cut = 0; cut < 2; cut++) {
+            // Compare a shorter message and a mismatch at each byte, including
+            // a prefix ending between the bytes of a UTF-8 character.
+            spec.msg_len = cut ? i : sizeof(msg);
+            if (!cut && i < sizeof(msg))
+                msg[i] ^= 1;
+            spec.end_offset = 3 + 2 * i + cut;
+            CHECK(source_track(s, spec.end_offset, &spec.seq));
+            record *r = record_new_cached(&spec, &keys);
+            CHECK(r != nullptr);
+            if (!r)
+                goto done;
+            size_t same = i < RECORD_PREFIX ? i : RECORD_PREFIX;
+            size_t saved = same < 16 ? 0 : same / 8 * 8;
+            CHECK_U64(record_prefix_len(r), saved);
+            CHECK_U64(record_value_index(r), record_value_index(first));
+            CHECK_U64(r->msg_len + saved, spec.msg_len);
+            CHECK_U64(record_message_len(r), spec.msg_len);
+            record_write_message(out, r);
+            CHECK(!memcmp(out, msg, spec.msg_len));
+            uint64_t live = record_live_bytes();
+            record *full = record_for_handoff(r);
+            CHECK(full != nullptr);
+            if (full) {
+                CHECK_U64(record_live_bytes(), live + saved);
+                CHECK_U64(record_prefix_len(full), 0);
+                CHECK_U64(record_value_index(full), record_value_index(first));
+                CHECK_U64(full->msg_len, spec.msg_len);
+                CHECK(!memcmp(full->msg, msg, spec.msg_len));
+                CHECK_U64(record_origin_of(full).end_offset, spec.end_offset);
+                CHECK_U64(record_origin_of(full).line_count, 2);
+            }
+            record_release(full ? full : r);
+            if (!cut && i < sizeof(msg))
+                msg[i] ^= 1;
+        }
+    }
+    record_write_message(out, first);
+    CHECK(!memcmp(out, msg, sizeof(msg)));
+done:
+    record_keys_release(keys);
+    record_release(first);
+    record_release(short_first);
+    CHECK_U64(s->safe_offset, spec.end_offset);
+    CHECK_U64(record_live_bytes(), before);
+    source_release(s);
 }
 
 static void test_record_rows_with_short_last_values(void)
@@ -2257,6 +2338,7 @@ void suite_source(void)
     test_run("record/sources-hold-queued-field-names", test_sources_hold_their_queued_field_names);
     test_run("record/shared-last-value", test_record_shared_last_value);
     test_run("record/shared-value-rows", test_record_shared_value_rows);
+    test_run("record/variable-prefix", test_record_variable_prefix);
     test_run("record/rows-with-short-last-values", test_record_rows_with_short_last_values);
     test_run("record/shared-table-limit", test_record_shared_table_limit);
     test_run("record/shared-keys-with-wide-value", test_record_shared_keys_with_a_wide_value);

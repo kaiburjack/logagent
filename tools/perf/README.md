@@ -180,6 +180,8 @@ compare them only with each other.
   the buffer and queue limits to 128 MB to fit the larger records.
   Use `--short-logfmt` to hold 24 fields with changing six-digit values
   and measure the choice between packed values and offsets.
+  Use `--loggen build/loggen` to hold Spring messages with changing paths,
+  worker names and sequence numbers.
   Both binaries run in turn for three rounds per shape. Use
   `--files 512 --lines 4` for many lightly loaded files or
   `--files 8 --lines 8192` to fill eight files to their limits. Compare
@@ -937,6 +939,35 @@ Repeating the task-clock profile gave 8,762 `istio-msg` samples.
 The three functions above each fell outside the top 15. The direct
 parser accounted for 5.3% and the value scanner for 8.1%. Snappy
 accounted for 15.7% here and 25.1% on Istio logfmt without `msg`.
+
+### Partial message prefixes and token scanning
+
+On `2fd5ca1`, task-clock samples attributed 6.9% of Istio logfmt time to
+the delimiter search and 4.7% to byte comparisons. The scanner can use a
+first-match byte mask on little-endian machines. Cached logfmt names and
+Spring timestamps of 8 to 32 bytes need only two overlapping comparisons.
+
+For messages sharing an indexed row, the first 48 bytes used to have to
+match exactly. The next build shares 16 to 56 matching bytes. The index
+still fits in one byte. Tracking the available lengths adds 28 bytes per
+active table. In three runs of `drills/queued.py --loggen build/loggen`
+with 65,536 Spring records, live storage fell from 3,877,112 to 3,305,748
+bytes and median RSS from 7,708 to 7,044 KiB. On plain text, the two JSON
+inputs and both logfmt inputs, live storage changed by at most 28 bytes.
+
+These are median CPU times and peak RSS for eight interleaved runs per
+static ARM64 musl binary with a single input file and a local Loki receiver.
+
+| Input | Lines | CPU on `2fd5ca1` | CPU after | Peak RSS before | Peak RSS after |
+|---|---:|---:|---:|---:|---:|
+| Spring | 1,200,000 | 311.3 ms | 301.5 ms | 3,184 KiB | 3,060 KiB |
+| Istio logfmt | 200,000 | 222.0 ms | 218.6 ms | 8,304 KiB | 8,308 KiB |
+| Istio logfmt with `msg` | 200,000 | 204.8 ms | 203.6 ms | 5,872 KiB | 5,876 KiB |
+
+The small proxy timing differences may be noise. The 17 non-Spring
+comparisons matched all 892 compressed requests byte for byte. Spring
+batch boundaries varied across builds. The decoded entries and stream
+labels matched in order.
 
 ## experiments/
 

@@ -262,11 +262,17 @@ static const char *logfmt_unescape(arena *scratch, const char *s, size_t *len)
     return dst;
 }
 
-static inline size_t pair_stop(const char *s, size_t i, size_t len, char a, char b)
+[[gnu::always_inline]] static inline size_t pair_stop(const char *s, size_t i, size_t len,
+                                                      char a, char b)
 {
     while (len - i >= sizeof(uint64_t)) {
         uint64_t word = load_u64(s + i);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        // Borrow can mark a later byte too, but the first match is exact.
+        uint64_t stop = swar_has_byte(word, (unsigned char)a) | swar_has_byte(word, (unsigned char)b);
+#else
         uint64_t stop = swar_is_byte(word, (unsigned char)a) | swar_is_byte(word, (unsigned char)b);
+#endif
         if (stop)
             return i + swar_first(stop);
         i += sizeof(uint64_t);
@@ -1216,12 +1222,23 @@ static bool parse_nginx_line(arena *scratch, const json_parse_config *cfg, const
     return parse_nginx_access(scratch, cfg, line, len, out);
 }
 
+// Compare cached timestamps and keys. Two overlapping words cover the
+// common widths without a loop or a call to memcmp.
+[[gnu::always_inline]] static inline bool cached_equal(const char *a, const char *b, size_t n)
+{
+    if (n >= 8 && n <= 16)
+        return load_u64(a) == load_u64(b) && load_u64(a + n - 8) == load_u64(b + n - 8);
+    if (n > 16 && n <= 32)
+        return memcmp(a, b, 16) == 0 && memcmp(a + n - 16, b + n - 16, 16) == 0;
+    return mem_eq(a, b, n);
+}
+
 static size_t spring_timestamp(const char *line, size_t len, uint64_t *ts_ns, bool *zoned)
 {
     static char     last[48];
     static size_t   width;
     static uint64_t ns;
-    if (width && len > width && line[width] == ' ' && mem_eq(line, last, width)) {
+    if (width && len > width && line[width] == ' ' && cached_equal(line, last, width)) {
         *ts_ns = ns;
         return width;
     }
@@ -2841,7 +2858,7 @@ static void remember_pairs(const logfmt_pair *pairs, const log_field *fields, un
     for (unsigned j = skip_first; j < g_pairs.count; j++) {
         size_t width = g_pairs.widths[j];
         const char *key = s + i;
-        if (len - i < width || !mem_eq(key, g_pairs.names + off, width))
+        if (len - i < width || !cached_equal(key, g_pairs.names + off, width))
             return false;
         i += width;
         off += width;

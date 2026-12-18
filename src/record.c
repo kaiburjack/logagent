@@ -170,7 +170,7 @@ bool record_cache_use(bool on)
 // enough space at the end for a shared message prefix.
 static constexpr size_t ROW_BYTES = 95;
 static constexpr size_t MIN_SHARED_TAIL = 16;
-static constexpr size_t PREFIX_AT = ROW_BYTES - RECORD_PREFIX;
+static constexpr size_t MIN_PREFIX = 16;
 static_assert(RECORD_PREFIX <= ROW_BYTES && ROW_BYTES <= UINT8_MAX);
 
 typedef struct {
@@ -189,7 +189,7 @@ struct record_keys {
     uint8_t       tail_len;
     uint16_t      lengths;
     uint32_t      rows_used;
-    uint32_t      prefixes_used;
+    uint8_t       prefix_len[RECORD_ROWS];
     unsigned      row_misses;
     char          names[512];
     value_row     rows[RECORD_ROWS];
@@ -381,9 +381,9 @@ static bool share_tail(record_keys *keys, const log_field *last)
     size_t used = (size_t)keys->bytes + keys->count;
     char  *tail = keys->names + used;
     if (!keys->sources) {
-        keys->rows_used     = 0;
-        keys->prefixes_used = 0;
-        keys->row_misses    = 0;
+        keys->rows_used  = 0;
+        keys->row_misses = 0;
+        memset(keys->prefix_len, 0, sizeof(keys->prefix_len));
         if (last->val_len < MIN_SHARED_TAIL || last->val_len > sizeof(keys->names) - used) {
             keys->tail_len = 0;
             return false;
@@ -473,15 +473,28 @@ static bool row_matches(const value_row *row, const char *data, size_t len)
 }
 
 // A row's prefix stays immutable until the last record using this table drains.
-static bool share_prefix(record_keys *keys, unsigned row, const char *msg)
+static size_t share_prefix(record_keys *keys, unsigned row, const char *msg, size_t len)
 {
-    char    *prefix = keys->rows[row].data + PREFIX_AT;
-    uint32_t bit    = 1u << row;
-    if (keys->prefixes_used & bit)
-        return memcmp(prefix, msg, RECORD_PREFIX) == 0;
-    memcpy(prefix, msg, RECORD_PREFIX);
-    keys->prefixes_used |= bit;
-    return true;
+    value_row *values = &keys->rows[row];
+    char      *prefix = values->data + values->len;
+    size_t     saved  = keys->prefix_len[row];
+    if (saved) {
+        if (saved == RECORD_PREFIX && len >= RECORD_PREFIX && !memcmp(prefix, msg, RECORD_PREFIX))
+            return RECORD_PREFIX;
+        size_t same = mem_same(prefix, msg, len < saved ? len : saved);
+        return same >= MIN_PREFIX ? same & ~(size_t)7 : 0;
+    }
+    size_t room = ROW_BYTES - values->len;
+    // Keep room for the original 48-byte match when the first event is
+    // short. Once learned, shorter messages can share a partial match.
+    if (room >= 48 && len < 48)
+        return 0;
+    if (len > room)
+        len = room;
+    len = len > RECORD_PREFIX ? RECORD_PREFIX : len & ~(size_t)7;
+    memcpy(prefix, msg, len);
+    keys->prefix_len[row] = (uint8_t)len;
+    return len;
 }
 
 record *record_new(const record_spec *spec)
@@ -529,10 +542,11 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
             pack = false;
         if (row >= 0) {
             width = FIELD_VALUES_INDEXED;
-            if (blob <= PREFIX_AT && spec->share_prefix && spec->msg_len >= RECORD_PREFIX &&
-                share_prefix(keys, (unsigned)row, spec->msg)) {
-                prefix = RECORD_PREFIX;
-                width  = FIELD_VALUES_PREFIXED;
+            if (blob <= ROW_BYTES - MIN_PREFIX && spec->share_prefix && spec->msg_len >= MIN_PREFIX)
+                prefix = share_prefix(keys, (unsigned)row, spec->msg, spec->msg_len);
+            if (prefix) {
+                row |= (int)((prefix / 8) << RECORD_ROW_BITS);
+                width = FIELD_VALUES_PREFIXED;
             }
             blob = 1;
         }
@@ -625,8 +639,13 @@ static const value_row *record_row(const record *r)
 void record_write_message(char *out, const record *r)
 {
     if (r->field_width == FIELD_VALUES_PREFIXED) {
-        memcpy(out, r->src->field_keys->rows[record_value_index(r)].data + PREFIX_AT, RECORD_PREFIX);
-        out += RECORD_PREFIX;
+        const value_row *row = record_row(r);
+        size_t           len = record_prefix_len(r);
+        if (len == RECORD_PREFIX)
+            memcpy(out, row->data + row->len, RECORD_PREFIX);
+        else
+            record_copy_message(out, row->data + row->len, len);
+        out += len;
     }
     record_copy_message(out, r->msg, r->msg_len);
 }
@@ -640,16 +659,19 @@ record *record_for_handoff(record *r)
         return r;
     if (r->refs != 1)
         return nullptr;
-    size_t bytes = record_footprint(r);
-    record *full = block_take(bytes + RECORD_PREFIX);
+    size_t           bytes  = record_footprint(r);
+    size_t           prefix = record_prefix_len(r);
+    const value_row *row    = record_row(r);
+    record          *full   = block_take(bytes + prefix);
     if (!full)
         return nullptr;
     *full = *r;
     full->field_width = FIELD_VALUES_INDEXED;
-    full->msg_len += RECORD_PREFIX;
-    memcpy(full->msg, record_row(r)->data + PREFIX_AT, RECORD_PREFIX);
-    memcpy(full->msg + RECORD_PREFIX, r->msg, bytes - sizeof(*r));
-    g_live_bytes += RECORD_PREFIX;
+    full->msg_len += (uint32_t)prefix;
+    memcpy(full->msg, row->data + row->len, prefix);
+    memcpy(full->msg + prefix, r->msg, bytes - sizeof(*r));
+    full->msg[full->msg_len] = (char)record_value_index(r);
+    g_live_bytes += prefix;
     block_give(r, bytes);
     return full;
 }

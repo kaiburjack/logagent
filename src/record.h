@@ -91,7 +91,8 @@ static_assert(LOG_SEV_FATAL < 8, "record severity fits in three bits");
 static constexpr uint32_t RECORD_WIDE_SEQ = (1u << 24) - 1;
 static constexpr unsigned RECORD_ROW_BITS = 5;
 static constexpr unsigned RECORD_ROWS     = 1u << RECORD_ROW_BITS;
-static constexpr size_t   RECORD_PREFIX   = 48;
+static constexpr size_t   RECORD_PREFIX   = 56;
+static_assert(RECORD_ROW_BITS == 5 && RECORD_PREFIX == 7 * 8);
 
 typedef struct {
     uint64_t     ts_ns;
@@ -195,9 +196,18 @@ static inline bool record_indexed(const record *r)
     return r->field_width == FIELD_VALUES_INDEXED || r->field_width == FIELD_VALUES_PREFIXED;
 }
 
+// Five bits identify the shared values. A prefixed record uses the top
+// three bits of that same byte for up to seven blocks of eight bytes.
+static inline size_t record_prefix_len(const record *r)
+{
+    return r->field_width == FIELD_VALUES_PREFIXED
+               ? ((uint8_t)r->msg[r->msg_len] >> RECORD_ROW_BITS) * 8u
+               : 0;
+}
+
 static inline size_t record_message_len(const record *r)
 {
-    return (size_t)r->msg_len + (r->field_width == FIELD_VALUES_PREFIXED ? RECORD_PREFIX : 0);
+    return (size_t)r->msg_len + record_prefix_len(r);
 }
 
 void record_write_message(char *out, const record *r);
@@ -222,7 +232,7 @@ static inline size_t record_footprint(const record *r)
 
 static inline uint8_t record_value_index(const record *r)
 {
-    return (uint8_t)r->msg[r->msg_len];
+    return (uint8_t)r->msg[r->msg_len] & (RECORD_ROWS - 1);
 }
 
 static inline record_origin record_origin_of(const record *r)
