@@ -196,6 +196,65 @@ static void test_logfmt_crlf(void)
     }
 }
 
+static void test_logfmt_record_boundaries(void)
+{
+    // A standalone record ends a group. An indented or unfinished pair must
+    // not split a trace even if the permissive text parser could lift it.
+    static const struct {
+        const char *line;
+        bool        standalone;
+    } cases[] = {
+        { "_trace=77 path=\"/ready now\"", true },
+        { "method=GET  path=  response_code=204  \r", true },
+        { "a=\"\" b=\"a=b\"", true },
+        { "a=x b=\"two words\"c=z", false },
+        { "a=x b=\"two words", false },
+        { "a=x b=y trailing", false },
+        { "a=x b=y ...=z", false },
+        { "a=x\tb=y c=z", false },
+        { " a=x b=y", false },
+        { "\ta=x b=y", false },
+        { "2024-02-29T23:00:00Z INFO a=x b=y", false },
+    };
+    for (size_t i = 0; i < _Countof(cases); i++) {
+        const char *line = cases[i].line;
+        logfmt_scan scan;
+        CHECK(text_logfmt_record(line, strlen(line), &scan) == cases[i].standalone);
+    }
+}
+
+static void test_logfmt_scan_capacity(void)
+{
+    // The pair causing overflow supplies the message. Falling back to a
+    // rescan must preserve the role keys and decode each escape exactly once.
+    arena            *a   = scratch_arena();
+    json_parse_config cfg = limits();
+    cfg.max_fields = 2;
+    logfmt_scan scan;
+    const size_t room = _Countof(scan.pairs);
+    for (size_t total = room - 1; total <= room + 1; total++) {
+        char line[4 * _Countof(scan.pairs) + 128] = "path=\"/a b\" id=7 ";
+        size_t used = strlen(line);
+        for (size_t k = 2; k < total - 2; k++) {
+            memcpy(line + used, "k=x ", 4);
+            used += 4;
+        }
+        str_copy(line + used, sizeof(line) - used, "level=warn msg=\"retry\\nfailed\"\r");
+        size_t n = strlen(line);
+        CHECK(text_logfmt_record(line, n, &scan));
+        CHECK_U64(scan.count, total > room ? 0 : total);
+        for (unsigned cached = 0; cached < 2; cached++) {
+            parsed_line pl = { 0 };
+            arena_reset(a);
+            CHECK(text_parse_logfmt_scan(a, &cfg, line, n, &pl, cached ? &scan : nullptr));
+            CHECK(pl.matched && pl.severity == LOG_SEV_WARN && pl.lift_incomplete);
+            CHECK_MEM(pl.msg, pl.msg_len, "retry\nfailed");
+            CHECK_U64(pl.field_count, 2);
+            CHECK(field_is(&pl, "path", "/a b") && field_is(&pl, "id", "7"));
+        }
+    }
+}
+
 static void test_logfmt_a_key_is_a_name(void)
 {
     parsed_line pl = run(TEXT_LOGFMT,
@@ -766,6 +825,45 @@ static void test_envoy_severity_from_status(void)
     CHECK(field_is(&pl, "response_code", "404"));
 }
 
+static void test_envoy_crlf_boundaries(void)
+{
+    static const struct {
+        const char *line;
+        const char *flags;
+    } access[] = {
+        { "[2026-12-18T14:31:06Z] \"GET /ok HTTP/1.1\" 200\r", nullptr },
+        { "[2026-12-18T14:31:06Z] \"GET /ok HTTP/1.1\" 200 -\r", nullptr },
+        { "[2026-12-18T14:31:06Z] \"GET /ok HTTP/1.1\" 200 UF\r", "UF" },
+    };
+    for (size_t i = 0; i < _Countof(access); i++) {
+        const char *line = access[i].line;
+        CHECK(text_envoy_access(line, strlen(line)));
+        parsed_line pl = run(TEXT_ENVOY, line);
+        CHECK(pl.matched && pl.has_ts && pl.severity == LOG_SEV_INFO);
+        CHECK_MEM(pl.msg, pl.msg_len, line);
+        CHECK(field_is(&pl, "response_code", "200"));
+        CHECK(field_is(&pl, "path", "/ok"));
+        if (access[i].flags)
+            CHECK(field_is(&pl, "response_flags", access[i].flags));
+        else
+            CHECK(field(&pl, "response_flags", &(size_t){0}) == nullptr);
+    }
+
+    // CR is neither a message after a level nor a missing token in an access log.
+    static const char *const incomplete[] = {
+        "[INFO]\r", "[2026-12-18T14:31:06Z]\r",
+        "[2026-12-18T14:31:06Z] \"GET /ok HTTP/1.1\"\r",
+        "[2026-12-18T14:31:06Z] \"GET /ok HTTP/1.1\" 200x\r",
+    };
+    for (size_t i = 0; i < _Countof(incomplete); i++) {
+        const char *line = incomplete[i];
+        CHECK(!text_envoy_access(line, strlen(line)));
+        parsed_line pl = run(TEXT_ISTIO, line);
+        CHECK(!pl.matched && !pl.has_ts && pl.field_count == 0);
+        CHECK_MEM(pl.msg, pl.msg_len, line);
+    }
+}
+
 static void test_envoy_own_and_bracket_severity(void)
 {
     parsed_line own = run(TEXT_ENVOY,
@@ -1217,6 +1315,48 @@ static void test_nginx_access_log(void)
              "127.0.0.1 - - [24/Aug/2026:10:49:01 +0000 junk] \"GET / HTTP/1.1\" 200 1 \"-\" "
              "\"-\" \"-\"");
     CHECK(!pl.matched);
+}
+
+static void test_nginx_offset_boundaries(void)
+{
+    // The probe used for joining and the parser must agree across the UTC day
+    // boundary, including the earliest instant our nanosecond clock can hold.
+    static const struct {
+        const char *local;
+        const char *utc;
+    } cases[] = {
+        { "01/Mar/2024:04:45:00 +0545", "2024-02-29T23:00:00Z" },
+        { "29/Feb/2024:19:30:00 -0330", "2024-02-29T23:00:00Z" },
+        { "31/Dec/1969:19:00:00 -0500", "1970-01-01T00:00:00Z" },
+        { "01/Jan/1970:01:00:00 +0100", "1970-01-01T00:00:00Z" },
+        { "01/Jan/1970:00:59:59 +0100", nullptr },
+        { "29/Feb/2023:19:30:00 -0330", nullptr },
+        { "01/Mar/2024:04:45:00 +0560", nullptr },
+        { "01/Mar/2024:04:45:00 -2400", nullptr },
+        { "01/Mar/2024:04:45:00  0100", nullptr },
+    };
+    for (size_t i = 0; i < _Countof(cases); i++) {
+        char line[160];
+        snprintf(line, sizeof(line),
+                 "2001:db8::1 - jane [%s] \"HEAD /ready?full=1 HTTP/2\" 304 -\r", cases[i].local);
+        bool valid = cases[i].utc != nullptr;
+        CHECK(text_nginx_access(line, strlen(line)) == valid);
+        parsed_line pl = run(TEXT_NGINX, line);
+        CHECK(pl.matched == valid && pl.has_ts == valid);
+        CHECK_MEM(pl.msg, pl.msg_len, line);
+        if (!valid) {
+            CHECK(pl.field_count == 0 && pl.severity == LOG_SEV_UNKNOWN);
+            continue;
+        }
+        uint64_t expected = 0;
+        CHECK(rfc3339_parse(cases[i].utc, strlen(cases[i].utc), &expected));
+        CHECK_U64(pl.ts_ns, expected);
+        CHECK(pl.severity == LOG_SEV_INFO);
+        CHECK(field_is(&pl, "remote_addr", "2001:db8::1"));
+        CHECK(field_is(&pl, "user", "jane"));
+        CHECK(field_is(&pl, "path", "/ready?full=1"));
+        CHECK(field(&pl, "bytes", &(size_t){0}) == nullptr);
+    }
 }
 
 static void test_logfmt_keys_rank_like_json(void)
@@ -2064,6 +2204,52 @@ static void test_morgan_dash_placeholder(void)
     CHECK(!pl.matched);
 }
 
+static void test_morgan_crlf_bytes(void)
+{
+    static const struct {
+        const char *line;
+        const char *bytes;
+    } cases[] = {
+        { "GET /ok 200 1.2 ms - 42\r", "42" },
+        { "GET /ok 200 1.2 ms - 0\r\n\tat handler", "0" },
+        { "GET /ok 200 1.2 ms - -\r", nullptr },
+        { "GET /ok 200 1.2 ms - -\r\n\tat handler", nullptr },
+    };
+    for (size_t i = 0; i < _Countof(cases); i++) {
+        parsed_line pl = run(TEXT_NODE, cases[i].line);
+        CHECK(pl.matched && pl.severity == LOG_SEV_INFO);
+        CHECK_MEM(pl.msg, pl.msg_len, cases[i].line);
+        CHECK(field_is(&pl, "duration_ms", "1.2"));
+        if (cases[i].bytes)
+            CHECK(field_is(&pl, "bytes", cases[i].bytes));
+        else
+            CHECK(field(&pl, "bytes", &(size_t){0}) == nullptr);
+    }
+}
+
+static void test_zerolog_standalone_crlf(void)
+{
+    // A CR at the end of the record belongs to the original line, never a field.
+    static const char *const bodies[] = {
+        "failed id=q\r",
+        "failed id=\"q\"\r",
+        "\x1b[31mfailed\x1b[0m id=q\r",
+        "failed id=\x1b[33m\"q\"\x1b[0m\r",
+    };
+    for (size_t i = 0; i < _Countof(bodies); i++) {
+        char line[128];
+        snprintf(line, sizeof(line), "2026-12-18T14:31:06Z ERR %s", bodies[i]);
+        parsed_line pl = run(TEXT_ZEROLOG, line);
+        CHECK(pl.matched && pl.has_ts && pl.severity == LOG_SEV_ERROR);
+        CHECK_U64(pl.field_count, 1);
+        CHECK(field_is(&pl, "id", "q"));
+        CHECK_MEM(pl.msg, pl.msg_len, "failed");
+    }
+    parsed_line pl = run(TEXT_ZEROLOG, "2026-12-18T14:31:06Z ERR failed\r");
+    CHECK(pl.matched && pl.field_count == 0);
+    CHECK_MEM(pl.msg, pl.msg_len, "failed\r");
+}
+
 static void test_logfmt_escapes_decode(void)
 {
     parsed_line pl = run(TEXT_LOGFMT, "level=info msg=\"a\\nb\\tc\" q=1");
@@ -2544,6 +2730,199 @@ static void test_varnish_console(void)
     CHECK(!run(TEXT_VARNISH, "Notice: nothing varnish would ever say").matched);
 }
 
+static void test_field_limit_keeps_roles(void)
+{
+    // A cap on lifted fields must not change the message, timestamp or level.
+    // Exercise fixed field layouts, named fields and scanned pairs.
+    static const struct {
+        text_mode   mode;
+        const char *line;
+        const char *first_key;
+        const char *first_value;
+    } cases[] = {
+        { TEXT_SPRING, "2024-02-29T23:00:00Z ERROR 15 --- [orders] [main] a.App : stopped",
+          "pid", "15" },
+        { TEXT_ENVOY, "[2024-02-29T23:00:00Z] \"GET /items HTTP/2\" 503 UF", "method", "GET" },
+        { TEXT_NGINX, "10.1.2.3 - - [29/Feb/2024:23:00:00 +0000] \"GET /items HTTP/2\" 503 2",
+          "remote_addr", "10.1.2.3" },
+        { TEXT_LOGFMT, "order=51 tenant=one msg=stopped time=2024-02-29T23:00:00Z level=error",
+          "order", "51" },
+        { TEXT_ZEROLOG, "2024-02-29T23:00:00Z ERR api.go:28 > stopped order=51 tenant=one",
+          "caller", "api.go:28" },
+    };
+    uint64_t expected = 0;
+    CHECK(rfc3339_parse("2024-02-29T23:00:00Z", 20, &expected));
+    arena            *a   = scratch_arena();
+    json_parse_config cfg = limits();
+    for (size_t i = 0; i < _Countof(cases); i++) {
+        const char *line = cases[i].line;
+        bool raw = cases[i].mode == TEXT_NGINX || cases[i].mode == TEXT_ENVOY;
+        for (uint32_t cap = 0; cap <= 1; cap++) {
+            arena_reset(a);
+            parsed_line pl = { 0 };
+            cfg.max_fields = cap;
+            CHECK(text_parse(cases[i].mode, a, &cfg, line, strlen(line), &pl));
+            CHECK(pl.matched && pl.has_ts && pl.severity == LOG_SEV_ERROR);
+            CHECK_U64(pl.ts_ns, expected);
+            CHECK_MEM(pl.msg, pl.msg_len, raw ? line : "stopped");
+            CHECK(pl.lift_incomplete);
+            CHECK_U64(pl.field_count, cap);
+            if (cap)
+                CHECK(field_is(&pl, cases[i].first_key, cases[i].first_value));
+        }
+    }
+}
+
+static void test_auto_hint_transitions(void)
+{
+    // Follow one stream, including misses. A hit can keep a broader mode than
+    // the one a fresh probe of this line alone would have selected.
+    static const struct {
+        const char  *line;
+        text_mode    mode;
+        log_severity sev;
+        const char  *msg;
+        const char  *key;
+        const char  *value;
+    } lines[] = {
+        { "[2026-12-18T14:31:06Z] \"PATCH /v2 HTTP/2\" 429 -", TEXT_ISTIO,
+          LOG_SEV_WARN, nullptr, "method", "PATCH" },
+        { "2026/12/18 14:31:07 INFO warming cache shard=7", TEXT_ISTIO,
+          LOG_SEV_INFO, "warming cache shard=7", "shard", "7" },
+        { "msg=not-enough", TEXT_NONE, LOG_SEV_UNKNOWN, nullptr, nullptr, nullptr },
+        { "msg=\"cache hit\" level=debug id=a", TEXT_ISTIO, LOG_SEV_DEBUG, "cache hit", "id", "a" },
+        { "2026-12-18T14:31:08Z\twarn\tads\tqueue full\tdepth=9", TEXT_ISTIO,
+          LOG_SEV_WARN, "queue full", "scope", "ads" },
+        { "[14:31:09.123] TRACE (7 on edge): receiving", TEXT_NODE,
+          LOG_SEV_TRACE, "receiving", "process", "7 on edge" },
+        { "info: just a sentence", TEXT_NONE, LOG_SEV_UNKNOWN, nullptr, nullptr, nullptr },
+        { "OPTIONS /health 204 0.001 ms - -", TEXT_NODE, LOG_SEV_INFO,
+          nullptr, "duration_ms", "0.001" },
+        { "2026/12/18 14:31:10 ERROR lost leader node=old", TEXT_GO,
+          LOG_SEV_ERROR, "lost leader node=old", "node", "old" },
+        { "msg=elected level=info node=new", TEXT_GO, LOG_SEV_INFO, "elected", "node", "new" },
+        { "10.0.0.1 - - [18/Dec/2026:14:31:11 +0000] \"GET / HTTP/1.1\" 302 0 "
+          "\"-\" \"-\" 6 \"api@docker\" \"http://10.0.0.2:80\" 2ms",
+          TEXT_ZEROLOG, LOG_SEV_INFO, nullptr, "router", "api@docker" },
+        { "10.0.0.1 - - [18/Dec/2026:14:31:12 +0000] \"GET /login HTTP/1.1\" 200 11",
+          TEXT_ZEROLOG, LOG_SEV_INFO, nullptr, "path", "/login" },
+        { "2026-12-18T14:31:13Z FTL listener stopped port=443", TEXT_ZEROLOG,
+          LOG_SEV_FATAL, "listener stopped", "port", "443" },
+        { "level=info msg=restarted port=80", TEXT_LOGFMT, LOG_SEV_INFO,
+          "restarted", "port", "80" },
+        { "msg=still-not-enough", TEXT_NONE, LOG_SEV_UNKNOWN, nullptr, nullptr, nullptr },
+    };
+    arena            *a    = scratch_arena();
+    json_parse_config cfg  = limits();
+    text_mode         hint = TEXT_NONE;
+    for (size_t i = 0; i < _Countof(lines); i++) {
+        const char *line = lines[i].line;
+        parsed_line pl = { .msg = line, .msg_len = strlen(line) };
+        arena_reset(a);
+        text_mode won = text_detect(a, &cfg, line, strlen(line), &pl, hint);
+        if (won != lines[i].mode)
+            fprintf(stderr, "  hint %d for %s\n", (int)hint, line);
+        CHECK_U64(won, lines[i].mode);
+        CHECK(pl.matched == (won != TEXT_NONE));
+        CHECK_U64(pl.severity, lines[i].sev);
+        CHECK_MEM(pl.msg, pl.msg_len, lines[i].msg ? lines[i].msg : line);
+        if (lines[i].key)
+            CHECK(field_is(&pl, lines[i].key, lines[i].value));
+        else
+            CHECK(!pl.has_ts && pl.field_count == 0);
+        if (won != TEXT_NONE)
+            hint = won;
+    }
+}
+
+static void test_local_clocks_and_console_tags(void)
+{
+    // None of these clocks includes a zone. Keep CRI time and treat any
+    // level-looking words in the message as ordinary text.
+    static const struct {
+        text_mode    mode;
+        const char  *line;
+        log_severity sev;
+        const char  *msg;
+    } cases[] = {
+        { TEXT_NATS, "[133] 2024/02/29 23:59:59.999999 [TRC] [ERR] reply",
+          LOG_SEV_TRACE, "[ERR] reply" },
+        { TEXT_NATS, "[1] 2024/03/01 00:00:00.000000 [WRN] retry\r\n\t[INF] backoff",
+          LOG_SEV_WARN, "retry\r\n\t[INF] backoff" },
+        { TEXT_NATS, "[1] 2024/03/01 00:00:00.000001 [FTL] no routes",
+          LOG_SEV_FATAL, "no routes" },
+        { TEXT_REDIS, "9:X 1 Dec 2024 00:00:00.000 . sentinel running",
+          LOG_SEV_DEBUG, "sentinel running" },
+        { TEXT_REDIS, "77:S 29 Feb 2024 23:59:59.999 # master unavailable\r",
+          LOG_SEV_WARN, "master unavailable\r" },
+        { TEXT_HAPROXY, "[DIAG] 060/235959 (27) : [ALERT] sample",
+          LOG_SEV_DEBUG, "[ALERT] sample" },
+        { TEXT_HAPROXY, "[ALERT] 001/000000 (27) : binding failed\n\tport in use",
+          LOG_SEV_FATAL, "binding failed\n\tport in use" },
+    };
+    arena            *a   = scratch_arena();
+    json_parse_config cfg = limits();
+    for (size_t i = 0; i < _Countof(cases); i++) {
+        const char *line = cases[i].line;
+        parsed_line pl = { 0 };
+        arena_reset(a);
+        text_mode won = text_detect(a, &cfg, line, strlen(line), &pl, TEXT_GO);
+        CHECK_U64(won, cases[i].mode);
+        CHECK(pl.matched && !pl.has_ts);
+        CHECK_U64(pl.severity, cases[i].sev);
+        CHECK_MEM(pl.msg, pl.msg_len, cases[i].msg);
+    }
+}
+
+static void test_console_near_misses(void)
+{
+    // Even a remembered parser must validate the complete prefix before
+    // assigning the severity or publishing fields.
+    static const struct {
+        text_mode   mode;
+        const char *line;
+    } cases[] = {
+        { TEXT_NATS, "[] 2024/02/29 23:59:59.123456 [ERR] missing PID" },
+        { TEXT_NATS, "[3] 2024/02/29 23:59:59.12345 [INF] short fraction" },
+        { TEXT_NATS, "[3] 2024/02/29 24:00:00.123456 [WRN] bad clock" },
+        { TEXT_NATS, "[3] 2024/02/29 23:59:59.123456 [PNC] unknown tag" },
+        { TEXT_REDIS, "7:X 0 Mar 2024 01:02:03.456 * bad day" },
+        { TEXT_REDIS, "7:S 12 May 2024 01:60:03.456 # bad clock" },
+        { TEXT_REDIS, "7:M 9 Xxx 2024 01:02:03.456 - bad month" },
+        { TEXT_REDIS, "7:C 9 May 2024 01:02:03.45 # short fraction" },
+        { TEXT_NODE, "[10:20:30.405] ERROR (7 on worker: unclosed process" },
+        { TEXT_NODE, "PATCH /items 42 1.0 ms - 7" },
+        { TEXT_NODE, "OPTIONS /items 200 0.02 s - 7" },
+        { TEXT_NODE, "\x1b[32mHEAD\x1b[0m /items 200 0.02 ms - " },
+        { TEXT_NODE, "GET /items 200 1.0 ms - \r\n\tat handler" },
+        { TEXT_KLOG, "E0120 04:32:11.111555 server.go:x] missing line number" },
+        { TEXT_KLOG, "W0101 04:32:11.111555 server:23] no file suffix" },
+        { TEXT_HAPROXY, "[DIAG] 001/00000 (27) : short clock" },
+        { TEXT_HAPROXY, "[DIAG] (worker) : missing numeric PID" },
+        { TEXT_ZEROLOG, "\x1b[90m2024-02-29T10:00:00Z\x1b[0m WRNG not a tag" },
+        { TEXT_ISTIO, "2024-02-29T10:00:00Z\terror\r\n\tbody starts on next line" },
+    };
+    arena            *a   = scratch_arena();
+    json_parse_config cfg = limits();
+    for (size_t i = 0; i < _Countof(cases); i++) {
+        const char *line = cases[i].line;
+        parsed_line pl = run(cases[i].mode, line);
+        if (pl.matched)
+            fprintf(stderr, "  unexpected match for %s\n", line);
+        CHECK(!pl.matched && !pl.has_ts && pl.severity == LOG_SEV_UNKNOWN);
+        CHECK(pl.field_count == 0 && !pl.lift_incomplete);
+        CHECK_MEM(pl.msg, pl.msg_len, line);
+        arena_reset(a);
+        pl = (parsed_line){ .msg = line, .msg_len = strlen(line) };
+        text_mode won = text_detect(a, &cfg, line, strlen(line), &pl, cases[i].mode);
+        if (won != TEXT_NONE)
+            fprintf(stderr, "  mode %d claimed %s\n", (int)won, line);
+        CHECK(won == TEXT_NONE && !pl.matched && !pl.has_ts);
+        CHECK(pl.field_count == 0 && pl.severity == LOG_SEV_UNKNOWN);
+        CHECK_MEM(pl.msg, pl.msg_len, line);
+    }
+}
+
 static void test_varnishncsa_reads_as_nginx(void)
 {
     arena *a = scratch_arena();
@@ -2563,6 +2942,10 @@ static void test_varnishncsa_reads_as_nginx(void)
 
 void suite_text(void)
 {
+    test_run("text/field-limit-keeps-roles", test_field_limit_keeps_roles);
+    test_run("text/auto-hint-transitions", test_auto_hint_transitions);
+    test_run("text/local-clocks-and-console-tags", test_local_clocks_and_console_tags);
+    test_run("text/console-near-misses", test_console_near_misses);
     test_run("text/spring-default-layout", test_spring_default_layout);
     test_run("text/spring-repeated-timestamp", test_spring_repeated_timestamp);
     test_run("text/literal-names-are-plain", test_literal_names_are_plain);
@@ -2596,6 +2979,7 @@ void suite_text(void)
     test_run("text/nextjs-glyph-lines", test_nextjs_glyph_lines);
     test_run("text/nextjs-error-stack", test_nextjs_error_stack);
     test_run("text/nginx-access-log", test_nginx_access_log);
+    test_run("text/nginx-offset-boundaries", test_nginx_offset_boundaries);
     test_run("text/nginx-access-probe", test_nginx_access_probe);
     test_run("text/istio-decline-leaves-no-trace", test_istio_decline_leaves_no_trace);
     test_run("text/logfmt-keys-rank-like-json", test_logfmt_keys_rank_like_json);
@@ -2611,6 +2995,8 @@ void suite_text(void)
     test_run("text/logfmt-indexed-fields", test_logfmt_indexed_fields);
     test_run("text/logfmt-probe", test_logfmt_probe);
     test_run("text/logfmt-crlf", test_logfmt_crlf);
+    test_run("text/logfmt-record-boundaries", test_logfmt_record_boundaries);
+    test_run("text/logfmt-scan-capacity", test_logfmt_scan_capacity);
     test_run("text/logfmt-joined-detail", test_logfmt_joined_detail);
     test_run("text/logfmt-long-key", test_logfmt_long_key);
     test_run("text/logfmt-repeated-key", test_logfmt_repeated_key);
@@ -2635,6 +3021,7 @@ void suite_text(void)
     test_run("text/every-voice-after-every-other", test_every_voice_after_every_other);
     test_run("text/envoy-access-log", test_envoy_access_log);
     test_run("text/envoy-severity", test_envoy_severity_from_status);
+    test_run("text/envoy-crlf-boundaries", test_envoy_crlf_boundaries);
     test_run("text/envoy-own-voice", test_envoy_own_and_bracket_severity);
     test_run("text/envoy-vanilla-order", test_envoy_vanilla_field_order);
     test_run("text/envoy-joined-detail", test_envoy_joined_detail);
@@ -2642,6 +3029,8 @@ void suite_text(void)
     test_run("text/varnish-relay-detected", test_varnish_relay_detected);
     test_run("text/istio-tab-chunk-stays", test_istio_tab_chunk_stays);
     test_run("text/morgan-dash-placeholder", test_morgan_dash_placeholder);
+    test_run("text/morgan-crlf-bytes", test_morgan_crlf_bytes);
+    test_run("text/zerolog-standalone-crlf", test_zerolog_standalone_crlf);
     test_run("text/logfmt-escapes", test_logfmt_escapes_decode);
     test_run("text/klog-bare-pair", test_klog_bare_pair_value);
     test_run("text/winston-minor-levels", test_winston_minor_levels);

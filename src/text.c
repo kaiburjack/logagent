@@ -656,6 +656,8 @@ static constexpr int ENVOY_MAX_TOKENS = 32;
 
 static uint32_t tokenize(const char *line, size_t len, token *out, uint32_t cap)
 {
+    // Both the access probe and the parser must see the same last token.
+    len = without_cr(line, len);
     uint32_t n = 0;
     for (size_t i = 0; i < len && n < cap;) {
         while (i < len && line[i] == ' ')
@@ -1362,7 +1364,8 @@ static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, con
     } else if (head < len)
         head = without_cr(line, head);
     size_t full = len;
-    len = head;
+    // Keep a standalone CR in the message, outside any trailing field value.
+    len = head == full ? without_cr(line, head) : head;
 
     const char *sp = mem_find(line, ' ', len < 48 ? len : 48);
     if (!sp)
@@ -1408,7 +1411,7 @@ static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, con
         }
     }
 
-    size_t msg_end = run;
+    size_t msg_end = run == len ? head : run;
     while (msg_end > i && line[msg_end - 1] == ' ')
         msg_end--;
     if (run < len)
@@ -1604,9 +1607,10 @@ static bool node_morgan_dev(arena *scratch, const json_parse_config *cfg, const 
     size_t by = i;
     while (i < len && line[i] != ' ' && line[i] != '\n')
         i++;
-    if (by == i)
-        return false;
     if (i != len && line[i] != '\n')
+        return false;
+    size_t bytes = without_cr(line + by, i - by);
+    if (!bytes)
         return false;
 
     add_named(scratch, out, cfg, "method", line, m);
@@ -1614,8 +1618,8 @@ static bool node_morgan_dev(arena *scratch, const json_parse_config *cfg, const 
     if (!no_status)
         add_named(scratch, out, cfg, "response_code", line + st, st_len);
     add_named(scratch, out, cfg, "duration_ms", line + tm, tm_len);
-    if (!is_dash(line + by, i - by))
-        add_named(scratch, out, cfg, "bytes", line + by, i - by);
+    if (!is_dash(line + by, bytes))
+        add_named(scratch, out, cfg, "bytes", line + by, bytes);
     char c = line[st];
     return accept(out,
                   no_status || c < '4' ? LOG_SEV_INFO
