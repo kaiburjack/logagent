@@ -8505,6 +8505,7 @@ static void churn_bare(env *e, const churn_stubs *s)
                "  start_position: beginning\n"
                "  scan_interval: 300ms\n"
                "  skip_unrouted: false\n"
+               "checkpoint: { interval: 200ms }\n"
                "enrich:\n" CHURN_KUBERNETES
                "sinks:\n"
                "  - { name: out, type: stdout, path: \"%s\" }\n"
