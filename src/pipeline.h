@@ -45,6 +45,6 @@ void pipeline_set_pod_meta(pipeline *p, const pod_meta *meta);
 bool pipeline_needs_pod_metadata(const pipeline *p);
 bool pipeline_has_pod_metadata(const pipeline *p);
 
-void pipeline_set_self(pipeline *p, const char *namespace_, const char *pod);
+void pipeline_set_self(pipeline *p, char *namespace_, char *pod);
 
 #endif

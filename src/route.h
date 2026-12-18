@@ -136,6 +136,7 @@ typedef enum {
     FILTER_REJECT,
     FILTER_UNKNOWN,
     FILTER_SUPPRESS,
+    FILTER_SELF,
 } filter_result;
 
 filter_result filter_check(const filter_set *f, const pod_identity *id, const pod_meta *meta);

@@ -742,8 +742,9 @@ static filter_result verdict_of(const watcher *w, const pod_identity *pod, bool 
 
 static bool discarded(const watcher *w, const pod_identity *pod)
 {
-    bool unroutable;
-    return verdict_of(w, pod, &unroutable) == FILTER_SUPPRESS || unroutable;
+    bool          unroutable;
+    filter_result verdict = verdict_of(w, pod, &unroutable);
+    return unroutable || verdict == FILTER_SUPPRESS || verdict == FILTER_SELF;
 }
 
 static void note_lift(watcher *w, source *src, const struct stat *st)
@@ -1080,10 +1081,12 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
         return;
     }
 
-    if (verdict == FILTER_REJECT) {
+    if (verdict == FILTER_REJECT || verdict == FILTER_SELF) {
         w->scan.filtered++;
         deferred_remove(w, st->st_dev, st->st_ino);
-        if (!w->initial_scan_done && w->cfg.start_at_end && !checkpoint_existed(w->cp))
+        if (verdict == FILTER_SELF)
+            checkpoint_skip(w->cp, st->st_dev, st->st_ino, birth, path);
+        else if (!w->initial_scan_done && w->cfg.start_at_end && !checkpoint_existed(w->cp))
             hold_start(w, st, birth, (uint64_t)st->st_size, path);
         log_debug("watcher: %s excluded by a filter", path);
         return;
@@ -1294,7 +1297,7 @@ static bool rotated_waits(watcher *w, const char *path, const struct stat *st,
 
     bool          unroutable;
     filter_result verdict = rotated_verdict(w, path, &unroutable);
-    if (unroutable || verdict == FILTER_SUPPRESS) {
+    if (unroutable || verdict == FILTER_SUPPRESS || verdict == FILTER_SELF) {
         checkpoint_skip(w->cp, st->st_dev, st->st_ino, birth, path);
         return false;
     }
@@ -1538,7 +1541,7 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
     if (stopped) {
         if (verdict == FILTER_UNKNOWN)
             return;
-    } else if (unroutable || verdict == FILTER_SUPPRESS) {
+    } else if (unroutable || verdict == FILTER_SUPPRESS || verdict == FILTER_SELF) {
         checkpoint_skip(w->cp, st->st_dev, st->st_ino, birth, path);
         return;
     } else if (verdict != FILTER_ACCEPT) {
@@ -2104,6 +2107,11 @@ void watcher_scan(watcher *w)
 
             bool          unroutable;
             filter_result v = verdict_of(w, &src->pod, &unroutable);
+            if (v == FILTER_SELF) {
+                stop_by_rule(w, src);
+                metric_inc(w->m.retired_by_filter);
+                continue;
+            }
             if (unroutable || v == FILTER_SUPPRESS) {
                 log_info(unroutable ? "watcher: every record from %s is discarded by the rules, "
                                       "stopping it"

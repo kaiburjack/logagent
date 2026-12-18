@@ -12782,6 +12782,47 @@ static void scenario_collect_self_off(void)
     env_done(&e);
 }
 
+static void scenario_collect_self_off_across_rollout(void)
+{
+    env e;
+    env_init(&e);
+    char *old = it_make_container_dir(e.root, "logs", "agent-old", UID_A, "agent", "0.log");
+    write_lines(old, 2, "previous agent starting");
+    env_config(&e,
+               "input: { start_position: beginning }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [out] }\n",
+               e.out);
+    setenv("POD_NAMESPACE", "logs", 1);
+    setenv("POD_NAME", "agent-old", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_self_logs_skipped_total", 1, 3000));
+    env_stop(&e);
+
+    write_lines(old, 1, "previous agent shutting down");
+    char *mine = it_make_container_dir(e.root, "logs", "agent-new", UID_B, "agent", "0.log");
+    char *other = it_make_container_dir(e.root, "logs", "agent-control", UID_C, "agent", "0.log");
+    write_lines(mine, 1, "new agent starting");
+    write_lines(other, 1, "control plane starting");
+    setenv("POD_NAME", "agent-new", 1);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_self_logs_skipped_total", 1, 3000));
+    CHECK(expect_lines(&e, 1, 5000));
+    env_stop(&e);
+    it_lines got = it_read_lines(e.out);
+    CHECK_U64(got.count, 1);
+    CHECK(has_message(&got, "control plane starting"));
+    it_free_lines(&got);
+    unsetenv("POD_NAME");
+    unsetenv("POD_NAMESPACE");
+    free(old);
+    free(mine);
+    free(other);
+    env_done(&e);
+}
+
 static void scenario_file_sink_inside_the_tree(void)
 {
     env e;
@@ -32472,6 +32513,7 @@ int main(int argc, char **argv)
     test_run("max_record_bytes bounds a join", scenario_max_record_bytes);
     test_run("collect_self on", scenario_collect_self_on);
     test_run("collect_self off skips by identity", scenario_collect_self_off);
+    test_run("collect_self off across a rollout", scenario_collect_self_off_across_rollout);
     test_run("file sink inside the tree is skipped", scenario_file_sink_inside_the_tree);
     test_run("foreign paths are ignored", scenario_ignores_foreign_paths);
     test_run("checkpoint is written periodically", scenario_checkpoint_written_periodically);

@@ -3448,10 +3448,17 @@ feedback loop, unbounded with a file sink (every record written becomes a line t
 skipped by default. Two independent guards:
 
 - **By identity.** `POD_NAMESPACE` and `POD_NAME` from the Downward API name the agent's pod, whose
-  logs are skipped unless `input.collect_self: true`.
+  logs are skipped unless `input.collect_self: true`. When Kubernetes metadata identifies both
+  owners, this also skips other pods of the same DaemonSet in the same namespace.
 - **By inode.** The device and inode of the agent's stdout, stderr and any local-file sink are
   compared with every candidate. This needs no configuration and catches a sink pointed into the log
   tree, however redirected.
+
+The watcher marks each file skipped by identity in the positions file. A replacement agent can
+then skip the old contents, including shutdown lines, even if the old pod has disappeared from
+Kubernetes. If the file becomes eligible for collection, reading starts at its current end.
+On the first upgrade from a version that left no mark, identifying an old pod requires its owner
+metadata. A similar pod name alone never excludes a file.
 
 ## Restarts
 

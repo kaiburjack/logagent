@@ -265,6 +265,42 @@ static bool emit_line(pipeline *p, source *src, uint64_t end, const char *msg)
     return pipeline_emit(p, &e);
 }
 
+static const char *agent_owner(void *ud, const pod_identity *id)
+{
+    if (strcmp(id->pod, "agent-new") == 0)
+        return "DaemonSet/agent";
+    return *(const char **)ud;
+}
+
+static void test_collect_self_checks_the_daemonset(void)
+{
+    rig r;
+    if (!rig_up(&r, "sinks:\n"
+                    "  - { name: a, type: stdout, path: /dev/null }\n"
+                    "routes:\n"
+                    "  - { match: {}, sinks: [a] }\n", nullptr))
+        return;
+    char ns[] = "logs", other[] = "other", current[] = "agent-new", previous[] = "agent-old";
+    pipeline_set_self(r.pipe, ns, current);
+    pod_identity old = { .namespace_ = ns, .pod = previous };
+    CHECK(pipeline_accept_file(r.pipe, &old) == FILTER_ACCEPT);
+    const char *owner = "DaemonSet/agent";
+    pod_meta    meta  = { .owner = agent_owner, .ud = &owner };
+    pipeline_set_pod_meta(r.pipe, &meta);
+    CHECK(pipeline_accept_file(r.pipe, &old) == FILTER_SELF);
+    r.cfg->input.collect_self = true;
+    CHECK(pipeline_accept_file(r.pipe, &old) == FILTER_ACCEPT);
+    r.cfg->input.collect_self = false;
+    old.namespace_ = other;
+    CHECK(pipeline_accept_file(r.pipe, &old) == FILTER_ACCEPT);
+    old.namespace_ = ns;
+    owner = "DaemonSet/agent-other";
+    CHECK(pipeline_accept_file(r.pipe, &old) == FILTER_ACCEPT);
+    owner = "Deployment/agent";
+    CHECK(pipeline_accept_file(r.pipe, &old) == FILTER_ACCEPT);
+    rig_down(&r);
+}
+
 static void test_drops_behind_a_full_ring(void)
 {
     rig r;
@@ -1155,6 +1191,7 @@ void suite_matching(void)
     test_run("matching/pod-check-leaves-it-alone", test_pod_check_leaves_the_expression_alone);
     test_run("matching/filter-defers-on-expression", test_filter_defers_on_an_expression);
     test_run("matching/filter-with-an-or", test_filter_with_an_or);
+    test_run("matching/collect-self-daemonset", test_collect_self_checks_the_daemonset);
     test_run("matching/merge-can-orphan-a-rule", test_merge_can_place_a_rule_out_of_reach);
     test_run("matching/drops-behind-a-full-ring", test_drops_behind_a_full_ring);
     test_run("matching/a-pods-own-sinks-are-names-across-a-reload",

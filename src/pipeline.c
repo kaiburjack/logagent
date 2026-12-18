@@ -64,9 +64,8 @@ struct pipeline {
     bool       routes_per_file;
     uint32_t    merged_gen;
 
-    const char *self_namespace;
-    const char *self_pod;
-    bool        self_warned;
+    pod_identity self;
+    bool         self_warned;
 
     arena        scratch;
     parse_layout layout;
@@ -710,17 +709,26 @@ void pipeline_set_clock(pipeline *p, const evloop *loop)
     p->clock = loop;
 }
 
-void pipeline_set_self(pipeline *p, const char *namespace_, const char *pod)
+void pipeline_set_self(pipeline *p, char *namespace_, char *pod)
 {
-    p->self_namespace = namespace_;
-    p->self_pod       = pod;
+    p->self.namespace_ = namespace_;
+    p->self.pod        = pod;
 }
 
 static bool is_self(const pipeline *p, const pod_identity *id)
 {
-    if (!p->self_namespace || !p->self_pod || !id->namespace_ || !id->pod)
+    if (!p->self.namespace_ || !p->self.pod || !id->namespace_ || !id->pod ||
+        strcmp(p->self.namespace_, id->namespace_) != 0)
         return false;
-    return strcmp(p->self_namespace, id->namespace_) == 0 && strcmp(p->self_pod, id->pod) == 0;
+    if (strcmp(p->self.pod, id->pod) == 0)
+        return true;
+    if (!p->meta.owner)
+        return false;
+    const char *owner = p->meta.owner(p->meta.ud, id);
+    if (!owner || strncmp(owner, "DaemonSet/", sizeof("DaemonSet/") - 1) != 0)
+        return false;
+    const char *ours = p->meta.owner(p->meta.ud, &p->self);
+    return ours && strcmp(ours, owner) == 0;
 }
 
 bool pipeline_routes_nowhere(void *ud, const pod_identity *id)
@@ -835,7 +843,7 @@ filter_result pipeline_accept_file(void *ud, const pod_identity *id)
                      "override",
                      id->namespace_, id->pod);
         }
-        return FILTER_REJECT;
+        return FILTER_SELF;
     }
 
     uint32_t            cn = 0;
