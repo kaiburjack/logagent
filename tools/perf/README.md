@@ -109,8 +109,9 @@ binary on it: absolute numbers move with the workstation's load.
   and what making the program costs. `edit/cg.sh <tag> <scenario> [mode]`
   says where one scenario's go, by function.
 - `parse-diff/run.sh [rev] [arch] [secs]` compares `parse_line` at a revision
-  with the working tree's parser under ASan. It feeds the current parser
-  each input twice to exercise layout reuse, then compares every field.
+  with the working tree's parser under ASan. It primes the current parser
+  with the same input or a copy with a changed field name, then compares
+  every field on the original input.
   When an input cannot teach a layout, a fixed object primes the cache
   before the second parse to exercise fallback on malformed input.
 - `size/variants.sh [arch...]` (builder) -- the release binary, and beside it
@@ -131,6 +132,14 @@ compare them only with each other.
 
 ## drills/ -- the shapes production has (builder)
 
+- `python3 tools/perf/drills/loki-cpu.py <old binary> <new binary>` compares
+  repeated JSON keys, JSON access logs, a changing final key and plain text.
+  Use an isolated Linux container with loopback ports 19701 and 19864 free.
+  Each round runs the pair in both orders against the same files and checks
+  that every record reached the local Loki stub. The drill reports median
+  agent CPU seconds, peak RSS and compressed bytes. Defaults are five rounds
+  and 80,000 lines per file across 16 files. Use `--rounds` and `--lines`
+  for shorter runs.
 - `python3 tools/perf/drills/queued.py <old binary> <new binary>` holds
   65,536 records behind a local Loki listener that never replies. It prints
   live record bytes and process RSS in KiB for plain text and two JSON
@@ -304,6 +313,38 @@ uses 1,232 bytes per pipeline, including 128 bytes for the latest change.
 | JSON access logs | 636 ms | 503 ms | 1,996 KiB | 2,108 KiB |
 | Changing last key | 302 ms | 288 ms | 1,740 KiB | 1,748 KiB |
 | Plain text | 216 ms | 217 ms | 1,740 KiB | 1,748 KiB |
+
+In a separate comparison against `b88e877`, `drills/loki-cpu.py` ran both
+arm64 release binaries ten times per shape. Each run delivered 1.28 million
+records. The new encoder reserves space once when the entry size is known.
+The parser can reuse roles across changes to ordinary field names.
+
+| Input | CPU before | CPU after | Median peak RSS for both | Compressed bytes change |
+|---|---:|---:|---:|---:|
+| Repeated JSON keys | 233 ms | 224 ms | 1,840 KiB | −0.61% |
+| JSON access logs | 483 ms | 455 ms | 2,096 KiB | +0.30% |
+| Changing last key | 270 ms | 263 ms | 1,840 KiB | −0.24% |
+| Plain text | 213 ms | 207 ms | 1,840 KiB | −0.04% |
+
+Batch boundaries vary between runs. On the fixed 40,000-record JSON
+workload above, Callgrind measured 159.3 million instructions before
+and 151.2 million after.
+
+To isolate the cost of sharing field names, both arm64 binaries in the
+next comparison include the parser and encoder changes above. With a
+stalled Loki receiver, `drills/queued.py` held 65,536 records in memory.
+The table gives median RSS over two runs per binary and input.
+
+| Input | Live record bytes before | Live record bytes after | RSS before | RSS after |
+|---|---:|---:|---:|---:|
+| Plain text | 5,308,416 | 5,308,416 | 9,012 KiB | 9,024 KiB |
+| Five JSON fields | 9,371,648 | 7,471,657 | 13,688 KiB | 11,194 KiB |
+| Twelve JSON fields | 15,532,032 | 10,420,826 | 21,500 KiB | 15,936 KiB |
+
+With the receiver accepting writes, `drills/loki-cpu.py` measured median
+CPU time over ten runs per binary and input. Repeated JSON keys went
+from 229 to 224 ms and access logs from 463 to 429 ms. Changing the
+last key went from 264 to 266 ms. Plain text stayed at 209 ms.
 
 ## experiments/
 

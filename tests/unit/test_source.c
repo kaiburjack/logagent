@@ -1095,6 +1095,83 @@ static void test_record_field_blob_round_trip(void)
     source_release(s);
 }
 
+static void test_record_shared_keys(void)
+{
+    source      *s = make_source(8);
+    uint64_t     before = record_live_bytes();
+    record_keys *keys = nullptr;
+    char         name[] = "duration";
+    log_field fields[] = {
+        { .key = "status", .key_len = 6, .val = "200", .val_len = 3 },
+        { .key = name, .key_len = 8, .val = "", .val_len = 0 },
+    };
+    record_spec spec = { .src = s, .msg = "odd", .msg_len = 3, .fields = fields, .field_count = 2 };
+    CHECK(source_track(s, 1, &spec.seq));
+    record *a = record_new_cached(&spec, &keys);
+    uint64_t first = record_live_bytes();
+    fields[0].val = "503";
+    CHECK(source_track(s, 2, &spec.seq));
+    record *b = record_new_cached(&spec, &keys);
+    uint64_t second = record_live_bytes();
+    name[0] = 'x';
+    CHECK(source_track(s, 3, &spec.seq));
+    record *c = record_new_cached(&spec, &keys);
+    CHECK(a && b && c);
+    if (!a || !b || !c) {
+        record_release(a);
+        record_release(b);
+        record_release(c);
+        record_keys_release(keys);
+        source_release(s);
+        return;
+    }
+    CHECK_U64(a->shared_key_bytes, 14);
+    CHECK_U64(b->shared_key_bytes, 14);
+    CHECK_U64(c->shared_key_bytes, 0);
+    CHECK_U64(record_field_data_bytes(a), 17);
+    CHECK(first > before + record_footprint(a));
+    CHECK_U64(second, first + record_footprint(b));
+    CHECK(record_footprint(c) > record_footprint(b));
+    CHECK_U64(record_field_data_bytes(c), 17);
+    record_release(b);
+    record_release(c);
+    CHECK_U64(record_live_bytes(), first);
+    CHECK_U64(s->safe_offset, 0);
+
+    record_field_iter it;
+    log_field         field;
+    record_fields_begin(a, &it);
+    CHECK(record_field_next(&it, &field));
+    CHECK_MEM(field.key, field.key_len, "status");
+    CHECK_MEM(field.val, field.val_len, "200");
+    CHECK(record_field_next(&it, &field));
+    CHECK_MEM(field.key, field.key_len, "duration");
+    CHECK_U64(field.val_len, 0);
+    CHECK(!record_field_next(&it, &field));
+    record_release(a);
+    CHECK_U64(record_live_bytes(), before);
+    CHECK_U64(s->safe_offset, 3);
+
+    CHECK(source_track(s, 4, &spec.seq));
+    record *d = record_new_cached(&spec, &keys);
+    record_keys_release(keys);
+    CHECK(d != nullptr);
+    if (!d) {
+        source_release(s);
+        return;
+    }
+    CHECK_U64(d->shared_key_bytes, 14);
+    record_fields_begin(d, &it);
+    CHECK(record_field_next(&it, &field));
+    CHECK_MEM(field.val, field.val_len, "503");
+    CHECK(record_field_next(&it, &field));
+    CHECK_MEM(field.key, field.key_len, "xuration");
+    record_abandon(d);
+    CHECK_U64(record_live_bytes(), before);
+    CHECK_U64(s->safe_offset, 3);
+    source_release(s);
+}
+
 static void test_record_field_length_boundaries(void)
 {
     static char data[65536];
@@ -1366,6 +1443,7 @@ void suite_source(void)
     test_run("record/told-apart-by-its-stamp", test_a_record_is_told_apart_by_its_stamp);
     test_run("record/keeps-its-own-offset", test_record_keeps_its_own_offset);
     test_run("record/field-blob-round-trip", test_record_field_blob_round_trip);
+    test_run("record/shared-keys", test_record_shared_keys);
     test_run("record/field-length-boundaries", test_record_field_length_boundaries);
     test_run("record/severity-names-numbers", test_severity_names_and_numbers);
     test_run("record/severity-vocabulary", test_severity_vocabulary);

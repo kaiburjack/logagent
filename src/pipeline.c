@@ -67,6 +67,7 @@ struct pipeline {
 
     arena        scratch;
     parse_layout layout;
+    record_keys *keys;
     buf          rendered;
     buf          redacted;
 
@@ -520,6 +521,7 @@ void pipeline_free(pipeline *p)
     if (!p)
         return;
     arena_free(&p->scratch);
+    record_keys_release(p->keys);
     buf_free(&p->rendered);
     buf_free(&p->redacted);
     free(p->merge_buf);
@@ -1304,7 +1306,7 @@ bool pipeline_emit(void *ud, const entry *e)
         .field_count = pl.field_count,
     };
 
-    record *rec = record_new(&spec);
+    record *rec = record_new_cached(&spec, pl.keys_plain ? &p->keys : nullptr);
     if (!rec) {
         source_ack(e->src, seq);
         metric_inc(pml(p, e->src, PM_DROPPED_OOM, pl.severity));

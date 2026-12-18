@@ -72,6 +72,7 @@ typedef struct {
     bool       msg_parsed : 1;
     bool       lift_incomplete : 1;
     bool       keys_plain : 1;
+    uint16_t   shared_key_bytes;
     char       msg[];
 } record;
 
@@ -103,7 +104,11 @@ static inline uint32_t record_stamp(uint64_t ns)
     return (uint32_t)((ns * 0x9e3779b97f4a7c15ull) >> 32);
 }
 
+typedef struct record_keys record_keys;
+
 record *record_new(const record_spec *spec);
+record *record_new_cached(const record_spec *spec, record_keys **cache);
+void record_keys_release(record_keys *keys);
 
 void record_ref(record *r);
 void record_release(record *r);
@@ -113,11 +118,14 @@ void record_abandon(record *r);
 typedef struct {
     const char *p;
     const char *end;
+    const char *keys;
     uint8_t     width;
 } record_field_iter;
 
 static inline size_t record_field_data_bytes(const record *r)
 {
+    if (r->shared_key_bytes)
+        return r->blob_len - sizeof(record_keys *) - r->field_count + r->shared_key_bytes;
     return r->blob_len - 2u * r->field_width * r->field_count;
 }
 

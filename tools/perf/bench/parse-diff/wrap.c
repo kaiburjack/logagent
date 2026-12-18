@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include <string.h>
 #include "common.h"
 #include "parse.h"
@@ -42,6 +43,19 @@ void RUN(const dcfg *c, const char *line, size_t len, dres *r)
 #ifdef CACHED
     parse_layout layout = { 0 };
     parse_line_cached(&a, &rendered, &cfg, line, len, &pl, &layout);
+    if (layout.count > 1 && pl.field_count && (len & 1)) {
+        const char *key = pl.fields[pl.field_count - 1].key;
+        if ((uintptr_t)key >= (uintptr_t)line && (uintptr_t)key - (uintptr_t)line < len) {
+            char *warm = malloc(len);
+            if (!warm)
+                abort();
+            memcpy(warm, line, len);
+            warm[key - line] = key[0] == 'x' ? 'z' : 'x';
+            layout = (parse_layout){ 0 };
+            parse_line_cached(&a, &rendered, &cfg, warm, len, &pl, &layout);
+            free(warm);
+        }
+    }
     if (!layout.count) {
         static const char seed[] = "{\"level\":\"info\",\"msg\":\"ok\",\"a\":1}";
         layout = (parse_layout){ 0 };

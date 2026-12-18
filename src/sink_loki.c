@@ -628,15 +628,12 @@ static bool key_is_label(const char *k, size_t len)
     return true;
 }
 
-static bool put_metadata_raw_to(buf *b, const char *key, size_t key_len, const char *val,
-                                size_t val_len)
+static constexpr size_t SHORT_PAIR_MAX = 123;
+
+static inline char *write_short_pair(char *p, const char *key, size_t key_len, const char *val,
+                                     size_t val_len)
 {
-    if (key_len > 123 || val_len > 123 - key_len)
-        return put_large_metadata(b, key, key_len, val, val_len);
     size_t body = 4 + key_len + val_len;
-    if (buf_reserve(b, body + 2) != 0)
-        return false;
-    char *p = b->p + b->len;
     p[0] = (char)((PB_ENTRY_METADATA << 3) | PB_WIRE_LEN);
     p[1] = (char)body;
     p[2] = (char)((PB_LABELPAIR_NAME << 3) | PB_WIRE_LEN);
@@ -646,7 +643,19 @@ static bool put_metadata_raw_to(buf *b, const char *key, size_t key_len, const c
     p[0] = (char)((PB_LABELPAIR_VALUE << 3) | PB_WIRE_LEN);
     p[1] = (char)val_len;
     mem_copy(p + 2, val, val_len);
-    b->len += body + 2;
+    return p + 2 + val_len;
+}
+
+static bool put_metadata_raw_to(buf *b, const char *key, size_t key_len, const char *val,
+                                size_t val_len)
+{
+    if (key_len > SHORT_PAIR_MAX || val_len > SHORT_PAIR_MAX - key_len)
+        return put_large_metadata(b, key, key_len, val, val_len);
+    size_t need = 6 + key_len + val_len;
+    if (buf_reserve(b, need) != 0)
+        return false;
+    write_short_pair(b->p + b->len, key, key_len, val, val_len);
+    b->len += need;
     return true;
 }
 
@@ -720,6 +729,18 @@ static bool identity_metadata(loki_sink *ls, buf *w, const record *r)
     return buf_append(w, ls->id_memo.p, ls->id_memo.len) == 0;
 }
 
+static void write_short_metadata(char *p, const record *r, const buf *id, const buf *sev)
+{
+    record_field_iter it;
+    log_field         f;
+    for (record_fields_begin(r, &it); record_field_next(&it, &f);)
+        p = write_short_pair(p, f.key, f.key_len, f.val, f.val_len);
+    if (id->len)
+        memcpy(p, id->p, id->len);
+    if (sev->len)
+        memcpy(p + id->len, sev->p, sev->len);
+}
+
 static bool encode_entry(loki_sink *ls, buf *w, const record *r)
 {
     uint64_t secs  = r->ts_ns / 1000000000u;
@@ -727,24 +748,41 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r)
     size_t   tsb   = 1 + pb_varint_size(secs) + 1 + pb_varint_size(nanos);
     size_t   head  = 1 + pb_varint_size(tsb) + tsb + 1 + pb_varint_size(r->msg_len) + r->msg_len;
 
-    size_t at_least = head;
+    const buf *id  = &ls->id_memo;
+    const buf *sev = &ls->sev_memo[r->severity];
+    size_t     body = head;
+    bool       exact = !ls->structured_metadata;
     if (ls->structured_metadata) {
-        at_least += record_field_data_bytes(r) + 6u * r->field_count;
-        if (sink_memo_holds(&ls->id, r))
-            at_least += ls->id_memo.len;
-        if (r->severity != LOG_SEV_UNKNOWN)
-            at_least += ls->sev_memo[r->severity].len;
+        size_t bytes = record_field_data_bytes(r);
+        body += bytes + 6u * r->field_count + sev->len;
+        if (sink_memo_holds(&ls->id, r)) {
+            body += id->len;
+            bool simple = !r->field_count ||
+                          (r->keys_plain && !ls->lift_nulls && bytes <= SHORT_PAIR_MAX);
+            exact = simple && (r->severity == LOG_SEV_UNKNOWN || sev->len) &&
+                    !r->truncated && !r->reassembled && !r->joined;
+        }
     }
-    const bool big = at_least >= 128;
 
-    size_t e;
-    if ((big ? pb_begin_big(w, PB_STREAM_ENTRIES, &e)
-             : pb_begin(w, PB_STREAM_ENTRIES, &e)) != 0)
-        return false;
+    bool   big = body >= 128;
+    size_t e = 0;
+    char  *p;
+    if (exact) {
+        size_t need = 1 + pb_varint_size(body) + body;
+        if (buf_reserve(w, need) != 0)
+            return false;
+        p = w->p + w->len;
+        *p++ = (char)((PB_STREAM_ENTRIES << 3) | PB_WIRE_LEN);
+        p += pb_varint_put(p, body);
+        w->len += need;
+    } else {
+        if ((big ? pb_begin_big(w, PB_STREAM_ENTRIES, &e)
+                 : pb_begin(w, PB_STREAM_ENTRIES, &e)) != 0 || buf_reserve(w, head) != 0)
+            return false;
+        p = w->p + w->len;
+        w->len += head;
+    }
 
-    if (buf_reserve(w, head) != 0)
-        return false;
-    char *p = w->p + w->len;
     *p++ = (char)((PB_ENTRY_TIMESTAMP << 3) | PB_WIRE_LEN);
     p += pb_varint_put(p, tsb);
     *p++ = (char)((PB_TIMESTAMP_SECONDS << 3) | PB_WIRE_VARINT);
@@ -754,38 +792,40 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r)
     *p++ = (char)((PB_ENTRY_LINE << 3) | PB_WIRE_LEN);
     p += pb_varint_put(p, r->msg_len);
     memcpy(p, r->msg, r->msg_len);
-    w->len += head;
+    if (exact) {
+        if (ls->structured_metadata)
+            write_short_metadata(p + r->msg_len, r, id, sev);
+        return true;
+    }
 
-    if (ls->structured_metadata) {
-        record_field_iter it;
-        log_field         f;
-        const bool        plain = r->keys_plain;
-        for (record_fields_begin(r, &it); record_field_next(&it, &f);) {
-            if (ls->lift_nulls && log_field_is_null(f.val, f.val_len))
-                continue;
-            bool cut = false;
-            if (!(plain ? put_metadata_raw_to(w, f.key, f.key_len, f.val, f.val_len)
-                        : put_metadata(w, f.key, f.key_len, f.val, f.val_len, &cut)))
-                return false;
-            ls->enc_cuts += cut;
-        }
+    record_field_iter it;
+    log_field         f;
+    const bool        plain = r->keys_plain;
+    for (record_fields_begin(r, &it); record_field_next(&it, &f);) {
+        if (ls->lift_nulls && log_field_is_null(f.val, f.val_len))
+            continue;
+        bool cut = false;
+        if (!(plain ? put_metadata_raw_to(w, f.key, f.key_len, f.val, f.val_len)
+                    : put_metadata(w, f.key, f.key_len, f.val, f.val_len, &cut)))
+            return false;
+        ls->enc_cuts += cut;
+    }
 
-        if (!identity_metadata(ls, w, r))
-            return false;
+    if (!identity_metadata(ls, w, r))
+        return false;
 
-        if (r->severity != LOG_SEV_UNKNOWN && !put_severity(ls, w, r->severity))
+    if (r->severity != LOG_SEV_UNKNOWN && !put_severity(ls, w, r->severity))
+        return false;
+    if (r->truncated && !put_identity_lit(w, RECORD_MARK_TRUNCATED, "true"))
+        return false;
+    if (r->reassembled && !put_identity_lit(w, RECORD_MARK_REASSEMBLED, "true"))
+        return false;
+    if (r->joined) {
+        char lines[16];
+        int  n = snprintf(lines, sizeof(lines), "%u", r->line_count);
+        if (n < 0 || !put_metadata_raw_to(w, "" RECORD_MARK_JOINED,
+                                          sizeof(RECORD_MARK_JOINED) - 1, lines, (size_t)n))
             return false;
-        if (r->truncated && !put_identity_lit(w, RECORD_MARK_TRUNCATED, "true"))
-            return false;
-        if (r->reassembled && !put_identity_lit(w, RECORD_MARK_REASSEMBLED, "true"))
-            return false;
-        if (r->joined) {
-            char lines[16];
-            int  n = snprintf(lines, sizeof(lines), "%u", r->line_count);
-            if (n < 0 || !put_metadata_raw_to(w, "" RECORD_MARK_JOINED,
-                                              sizeof(RECORD_MARK_JOINED) - 1, lines, (size_t)n))
-                return false;
-        }
     }
 
     return (big ? pb_end_big(w, e) : pb_end(w, e)) == 0;

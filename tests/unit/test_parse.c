@@ -479,6 +479,12 @@ static void test_repeated_json_keys(void)
     }
 
     parse_layout layout = { 0 };
+    check_cached(&layout, first);
+    layout.roles[0] = UINT8_MAX;
+    check_cached(&layout, first);
+    CHECK(layout.count == 0 && layout.skip > 0);
+
+    layout = (parse_layout){ 0 };
     check_cached(&layout, "{\"a\":1,\"b\":2}");
     check_cached(&layout, "{\"a\":3,\"b\":4}");
     check_cached(&layout, "{\"a\":3,\"a\":4}");
@@ -526,9 +532,9 @@ static void test_json_prefix_fallback(void)
     parse_layout layout = { 0 };
     check_cached(&layout, first);
     check_cached(&layout, "{\"level\":\"info\",\"msg\":\"ok\",\"b\":2}");
-    CHECK(layout.count == 0 && layout.prefix_count == 2);
+    CHECK(layout.count == 3 && layout.skip == 0);
     check_cached(&layout, "{\"level\":\"warn\",\"msg\":\"err\",\"level\":\"info\"}");
-    CHECK_U64(layout.prefix_count, 2);
+    CHECK(layout.count == 0 && layout.prefix_count == 2);
     check_cached(&layout, "{\"level\":\"warn\",\"x\":3}");
     CHECK_U64(layout.prefix_count, 1);
     check_cached(&layout, "{\"y\":4}");
@@ -549,6 +555,41 @@ static void test_json_prefix_fallback(void)
                           "\"b4\":4,\"b5\":5,\"b6\":6,\"b7\":7,\"b8\":8,\"b9\":9,"
                           "\"c1\":1,\"c2\":2,\"c3\":3,\"c4\":4,\"c5\":5,\"c6\":6,"
                           "\"c7\":7,\"c8\":8,\"c9\":9,\"d1\":1,\"d2\":2,\"d3\":3}");
+    setup();
+}
+
+static void test_changing_json_fields(void)
+{
+    setup();
+    parse_config_index(&g_cfg);
+    static const char first[] = "{\"msg\":\"first\",\"x\":1,\"level\":\"info\",\"y\":2}";
+    parse_layout layout = { 0 };
+    check_cached(&layout, first);
+    check_cached(&layout, "{\"msg\":\"two\",\"user.name\":1,\"level\":\"warn\",\"y\":3}");
+    CHECK_U64(layout.count, 4);
+    check_cached(&layout, "{\"msg\":\"three\",\"a\":2,\"level\":\"err\",\"longer\":4}");
+    CHECK_U64(layout.count, 4);
+    check_cached(&layout, "{\"msg\":\"four\",\"x\":3,\"level\":\"info\",\"z\\u0031\":5}");
+    CHECK_U64(layout.count, 4);
+    check_cached(&layout, first);
+    CHECK(layout.count == 4 && layout.plain);
+
+    static const char *const fallback[] = {
+        "{\"msg\":\"dup\",\"y\":1,\"level\":\"info\",\"y\":2}",
+        "{\"msg\":\"dup\",\"a\":1,\"level\":\"info\",\"a\":2}",
+        "{\"msg\":\"time\",\"ts\":4,\"level\":\"info\",\"b\":2}",
+        "{\"msg\":\"sev\",\"severity\":\"warn\",\"level\":\"info\",\"b\":2}",
+        "{\"msg\":\"role\",\"a\":1,\"new\":\"info\",\"b\":2}",
+        "{\"msg\":\"empty\",\"\":1,\"level\":\"info\",\"y\":2}",
+        "{\"msg\":\"null\",\"a\":null,\"level\":\"info\",\"y\":2}",
+        "{\"msg\":\"object\",\"a\":{\"b\":2},\"level\":\"info\",\"y\":2}",
+    };
+    for (size_t i = 0; i < _Countof(fallback); i++) {
+        layout = (parse_layout){ 0 };
+        check_cached(&layout, first);
+        check_cached(&layout, fallback[i]);
+        CHECK(layout.count == 0 && layout.skip > 0);
+    }
     setup();
 }
 
@@ -900,6 +941,7 @@ void suite_parse(void)
     test_run("parse/indexed-config-agrees", test_indexed_config_agrees);
     test_run("parse/repeated-json-keys", test_repeated_json_keys);
     test_run("parse/json-prefix-fallback", test_json_prefix_fallback);
+    test_run("parse/changing-json-fields", test_changing_json_fields);
     test_run("parse/golden", test_golden);
     test_run("parse/key-candidates-by-prefix", test_key_candidates_by_prefix);
     test_run("parse/empty-candidate-matches-nothing", test_empty_candidate_matches_nothing);

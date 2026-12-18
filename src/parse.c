@@ -258,6 +258,22 @@ typedef struct {
     return true;
 }
 
+static bool column_role(const json_parse_config *cfg, const json_scan_member *m, uint8_t *role)
+{
+    const parse_role_slot *slot = &cfg->role_slot[role_slot_of(m->key, m->key_len)];
+    if (slot->count == PARSE_SLOT_WALK)
+        return false;
+    *role = PARSE_ROLE_FIELD;
+    for (uint8_t r = 0; r < slot->count; r++) {
+        if (slot->len[r] != m->key_len || !mem_eq(slot->name[r], m->key, m->key_len))
+            continue;
+        if (*role != PARSE_ROLE_FIELD)
+            return false;
+        *role = slot->role[r];
+    }
+    return true;
+}
+
 [[gnu::noinline]] static void remember_layout(parse_layout *layout, const json_parse_config *cfg,
                                               const json_scan_member *batch, uint32_t n,
                                               const parsed_line *out)
@@ -267,17 +283,8 @@ typedef struct {
         const json_scan_member *m = &batch[i];
         if (!m->val.s || !json_key_prefix_init(&layout->columns[i], m->key, m->key_len, i == 0))
             return;
-        const parse_role_slot *slot = &cfg->role_slot[role_slot_of(m->key, m->key_len)];
-        if (slot->count == PARSE_SLOT_WALK)
+        if (!column_role(cfg, m, &layout->roles[i]))
             return;
-        layout->roles[i] = PARSE_ROLE_FIELD;
-        for (uint8_t r = 0; r < slot->count; r++) {
-            if (slot->len[r] != m->key_len || !mem_eq(slot->name[r], m->key, m->key_len))
-                continue;
-            if (layout->roles[i] != PARSE_ROLE_FIELD)
-                return;
-            layout->roles[i] = slot->role[r];
-        }
         if (layout->roles[i] == PARSE_ROLE_FIELD)
             plain &= record_name_is_plain(m->key, m->key_len);
     }
@@ -288,21 +295,59 @@ typedef struct {
     layout->skip         = 0;
 }
 
-static bool apply_layout(const parse_layout *layout, const json_scan_member *batch,
-                         const json_parse_config *cfg, size_t cap, parsed_line *out, bool verified)
+[[gnu::noinline]] static bool check_remaining_keys(const parse_layout *layout,
+                                                    const json_scan_member *batch,
+                                                    const json_parse_config *cfg, uint32_t verified,
+                                                    parsed_line *out)
 {
+    bool changed = false;
+    for (uint32_t i = verified; i < layout->count; i++) {
+        const json_key_prefix  *col = &layout->columns[i];
+        const json_scan_member *m   = &batch[i];
+        if (m->key_len == col->len && mem_eq(col->text + 2, m->key, m->key_len))
+            continue;
+        uint8_t role;
+        if (!verified || layout->roles[i] != PARSE_ROLE_FIELD ||
+            !m->key_len || m->key_len > PARSE_MAX_KEY_BYTES ||
+            !column_role(cfg, m, &role) || role != PARSE_ROLE_FIELD)
+            return false;
+        out->keys_plain &= record_name_is_plain(m->key, m->key_len);
+        changed = true;
+    }
+    if (changed) {
+        uint64_t bloom = 0;
+        for (uint32_t i = 0; i < layout->count; i++) {
+            if (layout->roles[i] != PARSE_ROLE_FIELD)
+                continue;
+            uint64_t bit = key_bloom_bit(batch[i].key, batch[i].key_len);
+            if (bloom & bit)
+                return false;
+            bloom |= bit;
+        }
+        out->key_bloom = bloom;
+    }
+    return true;
+}
+
+static bool apply_layout(const parse_layout *layout, const json_scan_member *batch,
+                         const json_parse_config *cfg, size_t cap, parsed_line *out,
+                         uint32_t verified)
+{
+    out->key_bloom  = layout->key_bloom;
+    out->keys_plain = layout->plain;
+    if (verified != layout->count && !check_remaining_keys(layout, batch, cfg, verified, out))
+        return false;
     uint32_t field = 0;
     for (uint32_t i = 0; i < layout->count; i++) {
         const json_key_prefix  *col = &layout->columns[i];
         const json_scan_member *m   = &batch[i];
         const json_scalar      *v   = &m->val;
-        if (!verified && (m->key_len != col->len || !mem_eq(col->text + 2, m->key, m->key_len)))
-            return false;
         switch (layout->roles[i]) {
         case PARSE_ROLE_FIELD:
             if (!v->s || v->len > cap || (v->kind == JSON_NULL && !cfg->lift_nulls))
                 return false;
-            out->fields[field++] = (log_field){ m->key, col->len, v->s, (uint32_t)v->len };
+            out->fields[field++] =
+                (log_field){ m->key, (uint32_t)m->key_len, v->s, (uint32_t)v->len };
             break;
         case PARSE_ROLE_MESSAGE:
             if (v->kind != JSON_STRING)
@@ -323,11 +368,11 @@ static bool apply_layout(const parse_layout *layout, const json_scan_member *bat
             out->ts_val     = v->s;
             out->ts_val_len = (uint32_t)v->len;
             break;
+        default:
+            return false;
         }
     }
     out->field_count = field;
-    out->key_bloom   = layout->key_bloom;
-    out->keys_plain  = layout->plain;
     return true;
 }
 
@@ -384,7 +429,7 @@ bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *c
                 layout->skip--;
                 layout->prefix_count = (uint8_t)verified;
             } else if (layout->count == n &&
-                       apply_layout(layout, batch, cfg, cap, out, verified == n)) {
+                       apply_layout(layout, batch, cfg, cap, out, verified)) {
                 if (!out->msg) {
                     out->msg     = line;
                     out->msg_len = len;

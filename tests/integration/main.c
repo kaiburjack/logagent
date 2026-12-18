@@ -25555,6 +25555,48 @@ static void scenario_loki_structured_metadata_keys(void)
     env_done(&e);
 }
 
+static void scenario_loki_repeated_metadata(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "    batch_entries: 1\n");
+    env_start_config(&e);
+
+    char val[124], line[256];
+    memset(val, 'v', sizeof(val) - 1);
+    val[sizeof(val) - 1] = '\0';
+    snprintf(line, sizeof(line), "{\"level\":\"info\",\"msg\":\"ok\",\"a\":\"%.122s\"}", val);
+    char   first[4096], next[4096];
+    it_append_cri(log, TS, "stdout", "F", line);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 1, 5000));
+    size_t n = it_stub_last_body(&stub, first, sizeof(first));
+    it_append_cri(log, TS, "stdout", "F", line);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 5000));
+    size_t m = it_stub_last_body(&stub, next, sizeof(next));
+    CHECK(n > 0 && n == m && n <= sizeof(first) && memcmp(first, next, n) == 0);
+
+    snprintf(line, sizeof(line), "{\"level\":\"info\",\"msg\":\"ok\",\"b\":\"%s\"}", val);
+    it_append_cri(log, TS, "stdout", "F", line);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 3, 5000));
+    m = it_stub_last_body(&stub, next, sizeof(next));
+    CHECK(m > 0 && loki_metadata_is(next, m, "b", val));
+
+    it_append_cri(log, TS, "stdout", "F", "{\"level\":\"info\",\"msg\":\"ok\",\"c.d\":3}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 4, 5000));
+    m = it_stub_last_body(&stub, next, sizeof(next));
+    CHECK(m > 0 && loki_metadata_is(next, m, "c_d", "3"));
+    CHECK(!loki_metadata_is(next, m, "c.d", nullptr));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_loki_unlabellable_record(void)
 {
     env e;
@@ -32081,6 +32123,7 @@ int main(int argc, char **argv)
     test_run("loki holds a 401", scenario_loki_holds_a_401);
     test_run("loki holds a redirect", scenario_loki_holds_a_redirect);
     test_run("loki structured metadata keys", scenario_loki_structured_metadata_keys);
+    test_run("loki repeated metadata", scenario_loki_repeated_metadata);
     test_run("loki is sent no name without a letter or digit",
              scenario_loki_is_sent_no_name_without_a_letter_or_digit);
     test_run("loki a push called invalid is not sent for ever",

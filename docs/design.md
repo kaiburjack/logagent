@@ -74,10 +74,30 @@ compares each key together with its quotes, colon and opening brace or comma. It
 value anew. If a comparison fails, ordinary scanning resumes at that member. This also handles
 extra whitespace and escaped keys.
 
-The pipeline reuses roles only if all decoded names match in order and the values still qualify.
-Otherwise it selects fields normally and waits 64 eligible lines before learning another layout.
+The message, severity and timestamp keys must match in order and the values must still qualify.
+After a matching prefix, ordinary field names can change. The parser checks each changed name
+against the configured roles, updates whether the names need sanitising, and rebuilds the key
+filter from the current names. If two names set the same bit, normal field selection checks for
+duplicates. On fallback the pipeline waits 64 eligible lines before learning another layout.
 During that wait the scanner can still match the leading keys shared by successive records.
 Reloading the configuration discards the layout.
+
+**Queued records can share field names.** Each pipeline can hold one table with up to 512
+bytes of length-prefixed names. Records with at least two plain keys and one-byte field lengths
+can store a pointer to the table and keep just the values and their lengths. Every name and
+length must match in order. If a record using the table is still live, a different set of names
+stays in its own record. The same fallback handles large fields and allocation failure.
+
+The table remains valid through configuration changes and pipeline shutdown until the last
+record releases it. Live record bytes count the table once while in use. Queues charge each
+record for its own storage. Loki and OTLP still include the full names when sizing requests.
+
+**Loki can size a short entry before writing it.** A metadata pair with at most 123 bytes of
+key and value needs six bytes of protobuf framing. When all fields together fit that bound,
+their names need no changes and none can be omitted, the record already gives their total size.
+With identity and severity available in the sink cache and no extra record markers, the encoder
+can reserve the entire entry once and write the final length up front. It can do the same when
+structured metadata is off. Other entries still have their length filled in after encoding.
 
 **The network never blocks, and never buffers without a bound.** A sink hands its batch to a
 non-blocking connection and gets "not now" until epoll reports it ready. A TLS handshake that must
