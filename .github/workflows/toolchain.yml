@@ -34,7 +34,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      packages: read
+      packages: read # look up the toolchain tag in GHCR
     outputs:
       repo: ${{ steps.ref.outputs.repo }}
       tree: ${{ steps.ref.outputs.tree }}
@@ -104,7 +104,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
-      packages: write
+      packages: write # push the toolchain image and build cache when publishing
     strategy:
       fail-fast: false
       matrix:
@@ -195,7 +195,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
-      packages: write
+      packages: write # publish the multi-architecture image tag
     env:
       REPO: ${{ needs.resolve.outputs.repo }}
       TREE: ${{ needs.resolve.outputs.tree }}
@@ -229,7 +229,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
-      packages: read
+      packages: read # resolve the published tag to a digest
     outputs:
       image: ${{ steps.out.outputs.image }}
     steps:

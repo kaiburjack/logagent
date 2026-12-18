@@ -20,8 +20,8 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
-      contents: write
-      pull-requests: write
+      contents: write # enable or disable auto-merge
+      pull-requests: write # review and comment on Dependabot pull requests
     steps:
       - uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
         id: metadata

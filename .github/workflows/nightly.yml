@@ -26,7 +26,7 @@ jobs:
     uses: ./.github/workflows/toolchain.yml
     permissions:
       contents: read
-      packages: write
+      packages: write # match the reusable build job's permissions even when publishing is off
 
   fuzz-targets:
     name: List fuzz targets
@@ -57,7 +57,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: read
+      packages: read # pull the toolchain image
     strategy:
       fail-fast: false
       matrix:
@@ -151,7 +151,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-      packages: read
+      packages: read # pull the toolchain image
     strategy:
       fail-fast: false
       matrix:

@@ -47,8 +47,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      security-events: write
-      actions: read
+      security-events: write # upload zizmor results to code scanning
+      actions: read # read run metadata for the SARIF upload
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

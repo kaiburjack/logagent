@@ -27,9 +27,9 @@ jobs:
     timeout-minutes: 10
     environment: release
     permissions:
-      contents: write
-      pull-requests: write
-      issues: write
+      contents: write # create the release tag and draft release
+      pull-requests: write # open and update the release pull request
+      issues: write # manage release labels
     outputs:
       release_created: ${{ steps.release.outputs.release_created || steps.rebuild.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name || steps.rebuild.outputs.tag_name }}
@@ -77,7 +77,7 @@ jobs:
       publish: true
     permissions:
       contents: read
-      packages: write
+      packages: write # publish the toolchain image if missing
 
   binaries:
     name: Binaries
@@ -87,7 +87,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: read
+      packages: read # pull the toolchain image
     container:
       image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
       credentials:
@@ -141,9 +141,9 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: write # upload binaries and checksums to the draft release
+      id-token: write # sign with Sigstore and attest build provenance
+      attestations: write # store build provenance on GitHub
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -201,9 +201,9 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
-      packages: write
-      id-token: write
-      attestations: write
+      packages: write # push the container image and signatures to GHCR
+      id-token: write # sign with Sigstore and attest build provenance
+      attestations: write # store build provenance on GitHub
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
@@ -317,9 +317,9 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      packages: write
-      id-token: write
-      attestations: write
+      packages: write # push the Helm chart and signature to GHCR
+      id-token: write # sign with Sigstore and attest build provenance
+      attestations: write # store build provenance on GitHub
     outputs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
@@ -392,7 +392,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
-      contents: write
+      contents: write # update the release notes and publish the draft
     steps:
       - name: Registry names
         run: |

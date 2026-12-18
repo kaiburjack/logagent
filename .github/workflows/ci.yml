@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
-      pull-requests: read
+      pull-requests: read # list the files changed by the pull request
     outputs:
       c: ${{ github.event_name != 'pull_request' || steps.filter.outputs.c == 'true' }}
       image: ${{ github.event_name != 'pull_request' || steps.filter.outputs.image == 'true' }}
@@ -83,7 +83,7 @@ jobs:
       publish: ${{ github.event_name == 'push' }}
     permissions:
       contents: read
-      packages: write
+      packages: write # let the toolchain workflow publish on pushes to main
 
   toolchain-check:
     name: Toolchain (check)
@@ -94,7 +94,7 @@ jobs:
       check: true
     permissions:
       contents: read
-      packages: write
+      packages: write # match the reusable build job's permissions even when publishing is off
 
   build:
     name: Build and test (${{ matrix.arch }})
@@ -104,7 +104,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: read
+      packages: read # pull the toolchain image
     strategy:
       fail-fast: false
       matrix:
@@ -156,7 +156,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: read
+      packages: read # pull the toolchain image
     strategy:
       fail-fast: false
       matrix:
@@ -191,7 +191,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: read
+      packages: read # pull the toolchain image
     container:
       image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
       credentials:
@@ -218,7 +218,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: read
+      packages: read # pull the toolchain image
     container:
       image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
       credentials:
@@ -245,7 +245,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-      packages: read
+      packages: read # pull the toolchain image
     container:
       image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
       credentials:
@@ -290,7 +290,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: read
+      packages: read # pull the toolchain image
     container:
       image: ${{ needs.toolchain.outputs.image }} # zizmor: ignore[unpinned-images] tag@digest, see toolchain.yml
       credentials:
@@ -333,7 +333,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: read
+      packages: read # pull the toolchain image
     strategy:
       fail-fast: false
       matrix:
@@ -435,7 +435,7 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: read
-      packages: read
+      packages: read # pull the toolchain image
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
