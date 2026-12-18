@@ -84,6 +84,7 @@ typedef struct {
     bool         lift_incomplete : 1;
     bool         keys_plain : 1;
     bool         shared_keys : 1;
+    bool         shared_tail : 1;
     char         msg[];
 } record;
 
@@ -146,12 +147,18 @@ typedef struct {
     record_width width;
 } record_field_iter;
 
-size_t record_shared_key_bytes(const record *r);
+size_t record_shared_bytes(const record *r);
+uint16_t record_key_lengths(const record *r);
+
+static inline uint16_t record_key_length_bit(size_t len)
+{
+    return (uint16_t)(1u << (len & 15u));
+}
 
 static inline size_t record_field_data_bytes(const record *r)
 {
     if (r->shared_keys)
-        return r->blob_len - sizeof(record_keys *) - r->field_count + record_shared_key_bytes(r);
+        return r->blob_len - sizeof(record_keys *) - r->field_count + record_shared_bytes(r);
     return r->blob_len - 2u * r->field_width * r->field_count;
 }
 

@@ -70,6 +70,7 @@ typedef struct {
     size_t fixed_len;
 
     uint32_t label_mask;
+    uint16_t label_lengths;
     char    *label_fields[SINK_MAX_LABEL_FIELDS];
     size_t   label_field_lens[SINK_MAX_LABEL_FIELDS];
     uint32_t label_field_count;
@@ -311,6 +312,8 @@ static constexpr int STREAM_NO_LABELS    = -3;
 
 static bool names_a_label_field(const loki_sink *ls, const record *r)
 {
+    if (!(record_key_lengths(r) & ls->label_lengths))
+        return false;
     record_field_iter it;
     log_field         lf;
     for (record_fields_begin(r, &it); record_field_next(&it, &lf);)
@@ -1439,6 +1442,7 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
         if (!(ls->label_fields[i] = strdup(sc->label_fields[i])))
             goto fail;
         ls->label_field_lens[i] = strlen(ls->label_fields[i]);
+        ls->label_lengths |= record_key_length_bit(ls->label_field_lens[i]);
         ls->label_field_count++;
     }
     ls->structured_metadata = sc->structured_metadata;

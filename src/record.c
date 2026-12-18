@@ -170,6 +170,8 @@ struct record_keys {
     uint16_t count;
     uint16_t bytes;
     bool     detached;
+    uint8_t  tail_len;
+    uint16_t lengths;
     char     names[512];
 };
 
@@ -211,11 +213,13 @@ miss:
             return nullptr;
         *cache = keys;
     }
-    keys->count = (uint16_t)spec->field_count;
-    keys->bytes = (uint16_t)(bytes - spec->field_count);
+    keys->count   = (uint16_t)spec->field_count;
+    keys->bytes   = (uint16_t)(bytes - spec->field_count);
+    keys->lengths = 0;
     char *p = keys->names;
     for (uint32_t i = 0; i < spec->field_count; i++) {
         const log_field *f = &spec->fields[i];
+        keys->lengths |= record_key_length_bit(f->key_len);
         *p++ = (char)f->key_len;
         mem_copy(p, f->key, f->key_len);
         p += f->key_len;
@@ -223,20 +227,39 @@ miss:
     return keys;
 }
 
+static bool share_tail(record_keys *keys, const log_field *last)
+{
+    size_t used = (size_t)keys->bytes + keys->count;
+    char  *tail = keys->names + used;
+    if (!keys->live) {
+        if (last->val_len < 16 || last->val_len > sizeof(keys->names) - used) {
+            keys->tail_len = 0;
+            return false;
+        }
+        keys->tail_len = (uint8_t)last->val_len;
+        mem_copy(tail, last->val, last->val_len);
+        return true;
+    }
+    return keys->tail_len && keys->tail_len == last->val_len &&
+           mem_eq(tail, last->val, last->val_len);
+}
+
 static void store_fields(char *restrict p, const log_field *fields, uint32_t count,
-                         record_width width, record_keys *keys)
+                         record_width width, record_keys *keys, bool shared_tail)
 {
     if (keys) {
         if (keys->live++ == 0)
             g_live_bytes += sizeof(*keys);
         memcpy(p, &keys, sizeof(record_keys *));
         p += sizeof(record_keys *);
-        for (uint32_t i = 0; i < count; i++) {
+        for (uint32_t i = 0; i < count - shared_tail; i++) {
             const log_field *f = &fields[i];
             *p++ = (char)f->val_len;
             mem_copy(p, f->val, f->val_len);
             p += f->val_len;
         }
+        if (shared_tail)
+            *p = (char)keys->tail_len;
     } else {
         for (uint32_t i = 0; i < count; i++) {
             const log_field *f = &fields[i];
@@ -280,9 +303,12 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
                                                  : FIELD_WIDTH_32;
     record_keys *keys = cache && width == FIELD_WIDTH_8 && spec->field_count >= 2
                             ? shared_keys(cache, spec) : nullptr;
-    if (keys)
+    bool shared_tail = keys && share_tail(keys, &spec->fields[spec->field_count - 1]);
+    if (keys) {
         blob = blob - keys->bytes + sizeof(record_keys *) + spec->field_count;
-    else
+        if (shared_tail)
+            blob -= keys->tail_len;
+    } else
         blob += 2u * width * spec->field_count;
 
     size_t  footprint = sizeof(record) + spec->msg_len + blob;
@@ -311,10 +337,12 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
     r->lift_incomplete = spec->lift_incomplete;
     r->keys_plain      = spec->keys_plain;
     r->shared_keys     = keys != nullptr;
+    r->shared_tail     = shared_tail;
 
     record_copy_message(r->msg, spec->msg, spec->msg_len);
     if (spec->field_count)
-        store_fields(r->msg + spec->msg_len, spec->fields, spec->field_count, width, keys);
+        store_fields(r->msg + spec->msg_len, spec->fields, spec->field_count, width, keys,
+                     shared_tail);
 
     source_ref(spec->src);
     g_live_bytes += footprint;
@@ -335,9 +363,17 @@ static record_keys *keys_of(const record *r)
     return keys;
 }
 
-size_t record_shared_key_bytes(const record *r)
+size_t record_shared_bytes(const record *r)
 {
-    return r->shared_keys ? keys_of(r)->bytes : 0;
+    if (!r->shared_keys)
+        return 0;
+    const record_keys *keys = keys_of(r);
+    return keys->bytes + (r->shared_tail ? keys->tail_len : 0u);
+}
+
+uint16_t record_key_lengths(const record *r)
+{
+    return r->shared_keys ? keys_of(r)->lengths : UINT16_MAX;
 }
 
 static void record_drop(record *r, bool settle)
@@ -398,6 +434,10 @@ bool record_field_next(record_field_iter *it, log_field *out)
         out->key     = it->keys;
         it->keys += out->key_len;
         out->val_len = (uint8_t)*it->p++;
+        if (it->p == it->end && out->val_len) {
+            out->val = it->keys;
+            return true;
+        }
         out->val     = it->p;
         it->p += out->val_len;
         return true;

@@ -144,6 +144,13 @@ compare them only with each other.
   file, waiting for delivery between bursts. This mode uses a 262,144-slot
   queue and reports RSS from `smaps_rollup` after the last delivery.
   The burst size is fixed and ignores `--lines`.
+  With `--loggen build/loggen` the drill takes Spring lines from the dev
+  generator, fixes the timestamps and sequence numbers, and models one
+  busy pod with 10,000-entry Loki batches. Build it with `make build/loggen`.
+  Use `--lines 1200000 --rounds 4` to drain a backlog. To model one of
+  the three busy dev nodes, set `DELAY_MS=100` for the local receiver
+  and add `--paced --lines 300000 --rounds 2`. This feeds 300 lines
+  every 10 ms. Generating and feeding the file costs no agent CPU time.
 - `python3 tools/perf/drills/queued.py <old binary> <new binary>` holds
   65,536 records behind a local Loki listener that never replies. It prints
   live record bytes and process RSS in KiB for plain text and two JSON
@@ -449,6 +456,25 @@ Median peak RSS was unchanged in each pair. With 4,000 lines per file
 and the four-second wait, Callgrind measured 395.8 million instructions
 for access logs before and 377.7 million after. Plain text was within
 0.1% of baseline.
+
+On the dev Spring workload with `a1eefdb`, 5,677 task-clock samples
+put 21.3% in Snappy's `stream_run`, 7.8% in Loki's `cut_push`, 6.4%
+in `record_new_cached` and 3.1% in `parse_spring_line`. The table
+compares dynamically linked arm64 binaries using the `--loggen` drill
+above. Each row gives the median of eight runs per binary for backlog
+and four per binary for paced input.
+
+| Spring input | CPU on `a1eefdb` | CPU after | Peak RSS before | Peak RSS after |
+|---|---:|---:|---:|---:|
+| 1.2 million queued lines | 365.2 ms | 355.6 ms | 6,312 KiB | 6,060 KiB |
+| 300,000 lines at 30,000/s | 115.7 ms | 110.5 ms | 6,530 KiB | 6,300 KiB |
+
+With the receiver stalled at 16,384 live records, sharing the logger
+name saved 29 bytes per record. Live record storage fell from 3,029,413
+to 2,554,306 bytes and median RSS from 6,808 to 6,484 KiB. In a separate
+60,000-line replay Callgrind counted 335.0 million instructions before
+and 313.8 million after. A byte comparison of eight 10,000-entry
+compressed Loki requests found no differences.
 
 ## experiments/
 

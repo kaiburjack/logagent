@@ -768,6 +768,43 @@ static void test_spring_default_layout(void)
     CHECK(memcmp(pl.msg, "order 8411 accepted for customer cust-4", pl.msg_len) == 0);
 }
 
+static void test_spring_repeated_timestamp(void)
+{
+    const char *line = "2026-08-24T10:11:33.957+01:00  INFO 1 --- [app] [thread] dev.Log : one";
+    parsed_line first = run(TEXT_SPRING, line);
+    CHECK(first.matched && first.has_ts);
+    parsed_line next = run(TEXT_SPRING,
+                           "2026-08-24T10:11:33.957+01:00 ERROR 2 --- [main] other.Log : two");
+    CHECK(next.matched && next.has_ts && next.severity == LOG_SEV_ERROR);
+    CHECK_U64(next.ts_ns, first.ts_ns);
+    CHECK_U64(next.field_count, 3);
+    CHECK(field_is(&next, "logger", "other.Log"));
+    CHECK(!run(TEXT_SPRING, "2026-08-24T10:11:33.957+01:00").matched);
+    CHECK(!run(TEXT_SPRING,
+               "2026-08-24T10:11:33.957+01:00x INFO 1 --- [main] dev.Log : bad").matched);
+    next = run(TEXT_SPRING, "2026-08-24T10:11:33.958+01:00  INFO 1 --- [main] dev.Log : three");
+    CHECK_U64(next.ts_ns, first.ts_ns + 1000000);
+    next = run(TEXT_SPRING, "2026-08-24T10:11:33.957+02:00  INFO 1 --- [main] dev.Log : four");
+    CHECK_U64(next.ts_ns + UINT64_C(3600000000000), first.ts_ns);
+    next = run(TEXT_SPRING, "2026-08-24 10:11:33.957  INFO 1 --- [main] dev.Log : five");
+    CHECK(next.matched && !next.has_ts);
+
+    json_parse_config cfg = limits();
+    cfg.max_fields = 2;
+    parsed_line limited = { 0 };
+    CHECK(text_parse(TEXT_SPRING, scratch_arena(), &cfg, line, strlen(line), &limited));
+    CHECK(limited.lift_incomplete && limited.field_count == 2);
+    CHECK(field_is(&limited, "pid", "1"));
+    CHECK(field_is(&limited, "application", "app"));
+    cfg.max_fields = 4;
+    cfg.max_field_bytes = 5;
+    parsed_line_reset(&limited);
+    CHECK(text_parse(TEXT_SPRING, scratch_arena(), &cfg, line, strlen(line), &limited));
+    CHECK(limited.lift_incomplete && limited.field_count == 4);
+    CHECK(field_is(&limited, "thread", "th..."));
+    CHECK(field_is(&limited, "logger", "de..."));
+}
+
 static void test_literal_names_are_plain(void)
 {
     parsed_line pl =
@@ -2048,6 +2085,7 @@ static void test_varnishncsa_reads_as_nginx(void)
 void suite_text(void)
 {
     test_run("text/spring-default-layout", test_spring_default_layout);
+    test_run("text/spring-repeated-timestamp", test_spring_repeated_timestamp);
     test_run("text/literal-names-are-plain", test_literal_names_are_plain);
     test_run("text/spring-single-bracket", test_spring_single_bracket);
     test_run("text/spring-joined-trace", test_spring_joined_trace);

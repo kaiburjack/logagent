@@ -1165,9 +1165,9 @@ static void test_record_shared_keys(void)
         source_release(s);
         return;
     }
-    CHECK_U64(record_shared_key_bytes(a), 14);
-    CHECK_U64(record_shared_key_bytes(b), 14);
-    CHECK_U64(record_shared_key_bytes(c), 0);
+    CHECK_U64(record_shared_bytes(a), 14);
+    CHECK_U64(record_shared_bytes(b), 14);
+    CHECK_U64(record_shared_bytes(c), 0);
     CHECK_U64(record_field_data_bytes(a), 17);
     CHECK(first > before + record_footprint(a));
     CHECK_U64(second, first + record_footprint(b));
@@ -1200,7 +1200,7 @@ static void test_record_shared_keys(void)
         source_release(s);
         return;
     }
-    CHECK_U64(record_shared_key_bytes(d), 14);
+    CHECK_U64(record_shared_bytes(d), 14);
     record_fields_begin(d, &it);
     CHECK(record_field_next(&it, &field));
     CHECK_MEM(field.val, field.val_len, "503");
@@ -1209,6 +1209,87 @@ static void test_record_shared_keys(void)
     record_abandon(d);
     CHECK_U64(record_live_bytes(), before);
     CHECK_U64(s->safe_offset, 3);
+    source_release(s);
+}
+
+static void test_record_shared_last_value(void)
+{
+    uint64_t     before = record_live_bytes();
+    source      *s = make_source(8);
+    record_keys *keys = nullptr;
+    char         logger[] = "dev.logagent.loggen.Generator";
+    log_field fields[] = {
+        { "pid", 3, "1", 1 },
+        { "logger", 6, logger, sizeof(logger) - 1 },
+    };
+    record_spec spec = { .src = s, .msg = "msg", .msg_len = 3, .fields = fields, .field_count = 2 };
+    record *rows[4];
+    for (unsigned i = 0; i < _Countof(rows); i++) {
+        logger[0] = i == 1 ? 'x' : 'd';
+        fields[1].val_len = i == 2 ? 0 : sizeof(logger) - 1;
+        CHECK(source_track(s, i + 1, &spec.seq));
+        rows[i] = record_new_cached(&spec, &keys);
+        CHECK(rows[i] && rows[i]->shared_keys);
+    }
+    logger[0] = '?';
+    record_keys_release(keys);
+    CHECK_U64(record_footprint(rows[0]) + sizeof(logger) - 1, record_footprint(rows[1]));
+    for (unsigned i = 0; i < _Countof(rows); i++) {
+        const char *want = i == 1 ? "xev.logagent.loggen.Generator" :
+                           i == 2 ? "" : "dev.logagent.loggen.Generator";
+        const record *r = rows[i];
+        CHECK_U64(record_field_data_bytes(r), 10 + strlen(want));
+        CHECK(record_key_lengths(r) & record_key_length_bit(3));
+        CHECK(record_key_lengths(r) & record_key_length_bit(6));
+        CHECK(!(record_key_lengths(r) & record_key_length_bit(13)));
+        record_field_iter it;
+        log_field         field;
+        record_fields_begin(r, &it);
+        CHECK(record_field_next(&it, &field));
+        CHECK_MEM(field.val, field.val_len, "1");
+        CHECK(record_field_next(&it, &field));
+        CHECK_MEM(field.key, field.key_len, "logger");
+        CHECK_MEM(field.val, field.val_len, want);
+        CHECK(!record_field_next(&it, &field));
+        record_release(rows[i]);
+    }
+    CHECK_U64(record_live_bytes(), before);
+    CHECK_U64(s->safe_offset, 4);
+    source_release(s);
+}
+
+static void test_record_shared_table_limit(void)
+{
+    source      *s = make_source(8);
+    record_keys *keys = nullptr;
+    char         name[255], value[255];
+    memset(name, 'a', sizeof(name));
+    memset(value, 'b', sizeof(value));
+    log_field fields[] = {
+        { name, 240, "1", 1 },
+        { name, 254, value, 16 },
+    };
+    record_spec spec = { .src = s, .msg = "", .fields = fields, .field_count = 2 };
+    for (unsigned i = 0; i < 3; i++) {
+        fields[0].key_len = i == 0 ? 240 : i == 1 ? 241 : 1;
+        fields[1].val_len = i == 2 ? 255 : 16;
+        CHECK(source_track(s, i + 1, &spec.seq));
+        record *r = record_new_cached(&spec, &keys);
+        CHECK(r && r->shared_keys);
+        CHECK(r->shared_tail == (i != 1));
+        CHECK(record_key_lengths(r) & record_key_length_bit(fields[0].key_len));
+        CHECK_U64(record_field_data_bytes(r), fields[0].key_len + 255 + fields[1].val_len);
+        record_field_iter it;
+        log_field         field;
+        record_fields_begin(r, &it);
+        CHECK(record_field_next(&it, &field));
+        CHECK(record_field_next(&it, &field));
+        CHECK_U64(field.val_len, fields[1].val_len);
+        CHECK(memcmp(field.val, value, field.val_len) == 0);
+        CHECK(!record_field_next(&it, &field));
+        record_release(r);
+    }
+    record_keys_release(keys);
     source_release(s);
 }
 
@@ -1254,7 +1335,7 @@ static void test_record_header_limits(void)
         CHECK(r->truncated && r->reassembled && r->joined && r->msg_parsed);
         CHECK(r->lift_incomplete && r->keys_plain && r->shared_keys);
         CHECK_U64(r->field_count, spec.field_count);
-        CHECK_U64(record_shared_key_bytes(r), 3 * spec.field_count);
+        CHECK_U64(record_shared_bytes(r), 3 * spec.field_count);
         CHECK_U64(record_field_data_bytes(r), 4 * spec.field_count);
         record_release(r);
         CHECK_U64(s->safe_offset, spec.end_offset);
@@ -1537,6 +1618,8 @@ void suite_source(void)
     test_run("record/keeps-its-own-offset", test_record_keeps_its_own_offset);
     test_run("record/field-blob-round-trip", test_record_field_blob_round_trip);
     test_run("record/shared-keys", test_record_shared_keys);
+    test_run("record/shared-last-value", test_record_shared_last_value);
+    test_run("record/shared-table-limit", test_record_shared_table_limit);
     test_run("record/copy-message", test_record_copy_message);
     test_run("record/header-limits", test_record_header_limits);
     test_run("record/field-length-boundaries", test_record_field_length_boundaries);

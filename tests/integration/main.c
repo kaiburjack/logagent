@@ -25296,7 +25296,8 @@ static void scenario_loki_a_label_field_among_lines_that_have_none(void)
     env_start_config(&e);
 
     static const char *const lines[] = {
-        "{\"msg\":\"plain one\"}",          "{\"msg\":\"plain two\"}",
+        "{\"msg\":\"plain one\",\"service\":\"a\",\"logger\":\"dev.logagent.example\"}",
+        "{\"msg\":\"plain two\",\"service\":\"b\",\"logger\":\"dev.logagent.example\"}",
         "{\"msg\":\"ann one\",\"who\":\"ann\"}", "{\"msg\":\"plain three\"}",
         "{\"msg\":\"bob one\",\"who\":\"bob\"}", "{\"msg\":\"ann two\",\"who\":\"ann\"}",
         "{\"msg\":\"plain four\"}",         "{\"msg\":\"nobody\",\"who\":null}",

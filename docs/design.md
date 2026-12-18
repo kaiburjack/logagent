@@ -96,10 +96,10 @@ and at least one byte of value. The shortest token shape is `Basic ` followed by
 encoded bytes. The redactor computes a minimum length from the configured rules. It checks
 a structured field's name separately, so a secret field with a one-byte value is still masked.
 
-**Queued records can share field names.** On a 64-bit build the record header occupies 56
-bytes. The field count and reference count each fit in one byte. The pipeline can attach up to
-128 fields and send the record to eight sinks. Two more bytes hold the stream, severity, flags
-and the number of bytes used for each field length.
+**Queued records can share field names and a repeated value.** On a 64-bit build the record
+header occupies 56 bytes. The field count and reference count each fit in one byte. The pipeline
+can attach up to 128 fields and send the record to eight sinks. Two more bytes hold the stream,
+severity, flags and the number of bytes used for each field length.
 
 Each pipeline can hold one table with up to 512 bytes of length-prefixed names.
 Records with at least two plain keys and one-byte field lengths
@@ -108,9 +108,21 @@ the total number of name bytes used when sizing outgoing requests. Every name an
 length must match in order. If a record using the table is still live, a different set of names
 stays in its own record. The same fallback handles large fields and allocation failure.
 
+If there is space after the names, the table can hold the last field's value too, between
+16 and 255 bytes. In Spring logs this is often the same logger name on every line. A record
+with an exact match stores just its length. When the iterator reaches the end of the record
+immediately after a nonzero length, it finds the value just past the last name in the table.
+Other values stay in the record. The table can change only when no records refer to it.
+
 The table remains valid through configuration changes and pipeline shutdown until the last
 record releases it. Live record bytes count the table once while in use. Queues charge each
-record for its own storage. Loki and OTLP still include the full names when sizing requests.
+record for its own storage. Loki and OTLP include the full names and values when sizing requests.
+The table also records which key lengths occur, modulo 16. Loki can skip a search for label
+fields when no length matches. Any overlap still requires comparing the names.
+
+The Spring parser reuses the last timestamp with a time zone when every byte matches and the
+next byte is a space. It can copy the four standard fields together when they fit the configured
+limits. Shorter layouts and fields that need truncation take the ordinary path.
 
 When a sink queue drains, its read and write positions return to the start of the pointer
 array. Repeated short bursts reuse the same pages even if the configured queue is much deeper.

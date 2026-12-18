@@ -935,35 +935,51 @@ static bool parse_nginx_line(arena *scratch, const json_parse_config *cfg, const
     return parse_nginx_access(scratch, cfg, line, len, out);
 }
 
+static size_t spring_timestamp(const char *line, size_t len, uint64_t *ts_ns, bool *zoned)
+{
+    static char     last[48];
+    static size_t   width;
+    static uint64_t ns;
+    if (width && len > width && line[width] == ' ' && mem_eq(line, last, width)) {
+        *ts_ns = ns;
+        return width;
+    }
+    const char *sp = mem_find(line, ' ', LA_MIN(len, sizeof(last)));
+    if (!sp)
+        return 0;
+    size_t ts_len = (size_t)(sp - line);
+    if (rfc3339_parse(line, ts_len, ts_ns)) {
+        memcpy(last, line, ts_len);
+        width = ts_len;
+        ns    = *ts_ns;
+        return width;
+    }
+    if (ts_len != 10)
+        return 0;
+    const char *sp2 = mem_find(sp + 1, ' ', len - ts_len - 1);
+    if (!sp2)
+        return 0;
+    size_t full = (size_t)(sp2 - line);
+    char   stamp[sizeof(last)];
+    if (full + 1 >= sizeof(stamp))
+        return 0;
+    memcpy(stamp, line, full);
+    stamp[full] = 'Z';
+    uint64_t ignored;
+    *zoned = false;
+    return rfc3339_parse(stamp, full + 1, &ignored) ? full : 0;
+}
+
 static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, const char *line,
                               size_t len, parsed_line *out)
 {
     if (len == 0 || !is_digit(line[0]))
         return false;
-    bool        zoned = true;
-    uint64_t    ts_ns = 0;
-    const char *sp    = mem_find(line, ' ', len < 48 ? len : 48);
-    if (!sp)
+    bool     zoned  = true;
+    uint64_t ts_ns  = 0;
+    size_t   ts_len = spring_timestamp(line, len, &ts_ns, &zoned);
+    if (!ts_len)
         return false;
-    size_t ts_len = (size_t)(sp - line);
-    if (!rfc3339_parse(line, ts_len, &ts_ns)) {
-        if (ts_len != 10)
-            return false;
-        const char *sp2 = mem_find(sp + 1, ' ', len - ts_len - 1);
-        if (!sp2)
-            return false;
-        size_t full = (size_t)(sp2 - line);
-        char   stamp[48];
-        if (full + 1 >= sizeof(stamp))
-            return false;
-        memcpy(stamp, line, full);
-        stamp[full] = 'Z';
-        uint64_t ignored;
-        if (!rfc3339_parse(stamp, full + 1, &ignored))
-            return false;
-        zoned  = false;
-        ts_len = full;
-    }
     size_t i   = swar_skip_byte(line, ts_len, len, ' ');
     size_t lvl = i;
     while (i < len && line[i] >= 'A' && line[i] <= 'Z')
@@ -1023,11 +1039,30 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
     if (i < len && line[i] == ' ')
         i++;
 
-    add_named(scratch, out, cfg, "pid", line + pid, pid_end - pid);
-    if (nb == 2)
-        add_named(scratch, out, cfg, "application", braced[0].s, braced[0].len);
-    add_named(scratch, out, cfg, "thread", braced[nb - 1].s, braced[nb - 1].len);
-    add_named(scratch, out, cfg, "logger", line + logger, logger_end - logger);
+    const log_field fields[] = {
+        { "pid", 3, line + pid, (uint32_t)(pid_end - pid) },
+        { "application", 11, braced[0].s, (uint32_t)braced[0].len },
+        { "thread", 6, braced[nb - 1].s, (uint32_t)braced[nb - 1].len },
+        { "logger", 6, line + logger, (uint32_t)(logger_end - logger) },
+    };
+    if (nb == 2 && !out->field_count && cfg->max_fields >= _Countof(fields) &&
+        fields[0].val_len <= cfg->max_field_bytes && fields[1].val_len <= cfg->max_field_bytes &&
+        fields[2].val_len <= cfg->max_field_bytes && fields[3].val_len <= cfg->max_field_bytes) {
+        memcpy(out->fields, fields, sizeof(fields));
+        out->field_count = _Countof(fields);
+        out->keys_plain = true;
+        out->key_bloom = 0;
+        for (size_t j = 0; j < _Countof(fields); j++)
+            out->key_bloom |= key_bloom_bit(fields[j].key, fields[j].key_len);
+    } else {
+        for (size_t j = 0; j < _Countof(fields); j++) {
+            if (j == 1 && nb == 1)
+                continue;
+            const log_field *f = &fields[j];
+            add_field_bit(scratch, out, cfg, f->key, f->key_len, true, f->val, f->val_len,
+                          key_bloom_bit(f->key, f->key_len));
+        }
+    }
     out->ts_ns  = ts_ns;
     out->has_ts = zoned;
     return accept(out, sev, line + i, len - i);
