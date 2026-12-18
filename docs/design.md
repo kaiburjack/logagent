@@ -85,15 +85,25 @@ duplicates. On fallback the pipeline waits 64 eligible lines before learning ano
 During that wait the scanner can still match the leading keys shared by successive records.
 Reloading the configuration discards the layout.
 
-**Queued records can share field names.** Each pipeline can hold one table with up to 512
-bytes of length-prefixed names. Records with at least two plain keys and one-byte field lengths
-can store a pointer to the table and keep just the values and their lengths. Every name and
+**Queued records can share field names.** On a 64-bit build the record header occupies 56
+bytes. The field count and reference count each fit in one byte. The pipeline can attach up to
+128 fields and send the record to eight sinks. Two more bytes hold the stream, severity, flags
+and the number of bytes used for each field length.
+
+Each pipeline can hold one table with up to 512 bytes of length-prefixed names.
+Records with at least two plain keys and one-byte field lengths
+can store a pointer to the table and keep just the values and their lengths. The table keeps
+the total number of name bytes used when sizing outgoing requests. Every name and
 length must match in order. If a record using the table is still live, a different set of names
 stays in its own record. The same fallback handles large fields and allocation failure.
 
 The table remains valid through configuration changes and pipeline shutdown until the last
 record releases it. Live record bytes count the table once while in use. Queues charge each
 record for its own storage. Loki and OTLP still include the full names when sizing requests.
+
+When a sink queue drains, its read and write positions return to the start of the pointer
+array. Repeated short bursts reuse the same pages even if the configured queue is much deeper.
+While any record remains queued the positions still wrap around the array in order.
 
 **Loki can size a short entry before writing it.** A metadata pair with at most 123 bytes of
 key and value needs six bytes of protobuf framing. When all fields together fit that bound,

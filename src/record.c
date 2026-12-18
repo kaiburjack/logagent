@@ -223,76 +223,27 @@ miss:
     return keys;
 }
 
-record *record_new(const record_spec *spec)
+static void store_fields(char *restrict p, const log_field *fields, uint32_t count,
+                         record_width width, record_keys *keys)
 {
-    return record_new_cached(spec, nullptr);
-}
-
-record *record_new_cached(const record_spec *spec, record_keys **cache)
-{
-    size_t   blob = 0;
-    uint32_t lengths = 0;
-    for (uint32_t i = 0; i < spec->field_count; i++) {
-        const log_field *f = &spec->fields[i];
-        lengths |= f->key_len | f->val_len;
-        blob += (size_t)f->key_len + f->val_len;
-    }
-    uint8_t width = lengths <= UINT8_MAX ? 1 : lengths <= UINT16_MAX ? 2 : 4;
-    record_keys *keys = cache && width == 1 && spec->field_count >= 2
-                            ? shared_keys(cache, spec) : nullptr;
-    if (keys)
-        blob = blob - keys->bytes + sizeof(record_keys *) + spec->field_count;
-    else
-        blob += 2u * width * spec->field_count;
-
-    record *r = block_take(sizeof(*r) + spec->msg_len + blob);
-    if (!r)
-        return nullptr;
-
-    r->refs        = 1;
-    r->msg_len     = (uint32_t)spec->msg_len;
-    r->blob_len    = (uint32_t)blob;
-    r->line_count  = spec->line_count ? spec->line_count : 1;
-    r->ts_ns       = spec->ts_ns;
-    r->seq         = spec->seq;
-    r->end_offset  = spec->end_offset;
-    r->stamp       = record_stamp(spec->stamp_ns ? spec->stamp_ns : spec->ts_ns);
-    r->src         = spec->src;
-    r->stream      = spec->stream;
-    r->severity    = spec->severity;
-    r->field_count = (uint16_t)spec->field_count;
-    r->field_width = width;
-    r->shared_key_bytes = keys ? keys->bytes : 0;
-    r->truncated   = spec->truncated;
-    r->reassembled = spec->reassembled;
-    r->joined      = spec->joined;
-    r->msg_parsed  = spec->msg_parsed;
-    r->read_ms     = spec->read_ms;
-    r->lift_incomplete = spec->lift_incomplete;
-    r->keys_plain      = spec->keys_plain;
-
-    if (spec->msg_len)
-        memcpy(r->msg, spec->msg, spec->msg_len);
-
-    char *p = r->msg + spec->msg_len;
     if (keys) {
         if (keys->live++ == 0)
             g_live_bytes += sizeof(*keys);
         memcpy(p, &keys, sizeof(record_keys *));
         p += sizeof(record_keys *);
-        for (uint32_t i = 0; i < spec->field_count; i++) {
-            const log_field *f = &spec->fields[i];
+        for (uint32_t i = 0; i < count; i++) {
+            const log_field *f = &fields[i];
             *p++ = (char)f->val_len;
             mem_copy(p, f->val, f->val_len);
             p += f->val_len;
         }
     } else {
-        for (uint32_t i = 0; i < spec->field_count; i++) {
-            const log_field *f = &spec->fields[i];
-            if (width == 1) {
+        for (uint32_t i = 0; i < count; i++) {
+            const log_field *f = &fields[i];
+            if (width == FIELD_WIDTH_8) {
                 p[0] = (char)f->key_len;
                 p[1] = (char)f->val_len;
-            } else if (width == 2) {
+            } else if (width == FIELD_WIDTH_16) {
                 uint16_t pair[] = { (uint16_t)f->key_len, (uint16_t)f->val_len };
                 memcpy(p, pair, sizeof(pair));
             } else {
@@ -306,9 +257,67 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
             p += f->val_len;
         }
     }
+}
+
+record *record_new(const record_spec *spec)
+{
+    return record_new_cached(spec, nullptr);
+}
+
+record *record_new_cached(const record_spec *spec, record_keys **cache)
+{
+    if (spec->field_count > UINT8_MAX)
+        return nullptr;
+    size_t   blob = 0;
+    uint32_t lengths = 0;
+    for (uint32_t i = 0; i < spec->field_count; i++) {
+        const log_field *f = &spec->fields[i];
+        lengths |= f->key_len | f->val_len;
+        blob += (size_t)f->key_len + f->val_len;
+    }
+    record_width width = lengths <= UINT8_MAX  ? FIELD_WIDTH_8
+                         : lengths <= UINT16_MAX ? FIELD_WIDTH_16
+                                                 : FIELD_WIDTH_32;
+    record_keys *keys = cache && width == FIELD_WIDTH_8 && spec->field_count >= 2
+                            ? shared_keys(cache, spec) : nullptr;
+    if (keys)
+        blob = blob - keys->bytes + sizeof(record_keys *) + spec->field_count;
+    else
+        blob += 2u * width * spec->field_count;
+
+    size_t  footprint = sizeof(record) + spec->msg_len + blob;
+    record *r         = block_take(footprint);
+    if (!r)
+        return nullptr;
+
+    r->ts_ns           = spec->ts_ns;
+    r->seq             = spec->seq;
+    r->end_offset      = spec->end_offset;
+    r->src             = spec->src;
+    r->stamp           = record_stamp(spec->stamp_ns ? spec->stamp_ns : spec->ts_ns);
+    r->read_ms         = spec->read_ms;
+    r->msg_len         = (uint32_t)spec->msg_len;
+    r->blob_len        = (uint32_t)blob;
+    r->line_count      = spec->line_count ? spec->line_count : 1;
+    r->refs            = 1;
+    r->field_count     = (uint8_t)spec->field_count;
+    r->stream          = spec->stream;
+    r->severity        = spec->severity;
+    r->field_width     = width;
+    r->truncated       = spec->truncated;
+    r->reassembled     = spec->reassembled;
+    r->joined          = spec->joined;
+    r->msg_parsed      = spec->msg_parsed;
+    r->lift_incomplete = spec->lift_incomplete;
+    r->keys_plain      = spec->keys_plain;
+    r->shared_keys     = keys != nullptr;
+
+    record_copy_message(r->msg, spec->msg, spec->msg_len);
+    if (spec->field_count)
+        store_fields(r->msg + spec->msg_len, spec->fields, spec->field_count, width, keys);
 
     source_ref(spec->src);
-    g_live_bytes += record_footprint(r);
+    g_live_bytes += footprint;
     g_live_count++;
     return r;
 }
@@ -326,13 +335,18 @@ static record_keys *keys_of(const record *r)
     return keys;
 }
 
+size_t record_shared_key_bytes(const record *r)
+{
+    return r->shared_keys ? keys_of(r)->bytes : 0;
+}
+
 static void record_drop(record *r, bool settle)
 {
     if (settle)
         source_ack(r->src, r->seq);
     source_release(r->src);
 
-    if (r->shared_key_bytes) {
+    if (r->shared_keys) {
         record_keys *keys = keys_of(r);
         if (--keys->live == 0) {
             g_live_bytes -= sizeof(*keys);
@@ -368,7 +382,7 @@ void record_fields_begin(const record *r, record_field_iter *it)
     it->end   = it->p + r->blob_len;
     it->width = r->field_width;
     it->keys  = nullptr;
-    if (r->shared_key_bytes) {
+    if (r->shared_keys) {
         it->keys = keys_of(r)->names;
         it->p += sizeof(record_keys *);
     }
@@ -388,10 +402,10 @@ bool record_field_next(record_field_iter *it, log_field *out)
         it->p += out->val_len;
         return true;
     }
-    if (it->width == 1) {
+    if (it->width == FIELD_WIDTH_8) {
         out->key_len = (uint8_t)it->p[0];
         out->val_len = (uint8_t)it->p[1];
-    } else if (it->width == 2) {
+    } else if (it->width == FIELD_WIDTH_16) {
         uint16_t pair[2];
         memcpy(pair, it->p, sizeof(pair));
         out->key_len = pair[0];

@@ -71,6 +71,8 @@ record *rqueue_pop(rqueue *q)
     record *r = q->items[q->head];
     q->items[q->head] = nullptr;
     q->head           = (q->head + 1) & (q->cap - 1);
+    if (rqueue_empty(q))
+        q->head = q->tail = 0;
     q->bytes -= record_footprint(r);
     return r;
 }

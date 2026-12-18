@@ -624,8 +624,8 @@ static void batch_append(otlp_sink *os, record *r, int gi, bool repair, size_t k
 static uint64_t record_estimate(const record *r, bool *repair)
 {
     uint64_t est = record_footprint(r) + (uint64_t)r->field_count * 24 + 256;
-    if (r->shared_key_bytes)
-        est += r->shared_key_bytes + r->field_count - sizeof(record_keys *);
+    if (r->shared_keys)
+        est += record_shared_key_bytes(r) + r->field_count - sizeof(record_keys *);
     *repair = !utf8_valid(r->msg, r->msg_len);
     if (*repair)
         est += 2 * (uint64_t)r->msg_len;

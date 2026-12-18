@@ -791,7 +791,7 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r)
     p += pb_varint_put(p, nanos);
     *p++ = (char)((PB_ENTRY_LINE << 3) | PB_WIRE_LEN);
     p += pb_varint_put(p, r->msg_len);
-    memcpy(p, r->msg, r->msg_len);
+    record_copy_message(p, r->msg, r->msg_len);
     if (exact) {
         if (ls->structured_metadata)
             write_short_metadata(p + r->msg_len, r, id, sev);

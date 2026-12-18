@@ -7,6 +7,7 @@
 
 #include "cri.h"
 #include "source.h"
+#include "util.h"
 
 typedef enum : uint8_t {
     LOG_SEV_UNKNOWN = 0,
@@ -51,29 +52,35 @@ static inline bool record_name_is_plain(const char *k, size_t len)
     return true;
 }
 
+typedef enum : uint8_t {
+    FIELD_WIDTH_8  = 1,
+    FIELD_WIDTH_16 = 2,
+    FIELD_WIDTH_32 = 4,
+} record_width;
+
 typedef struct {
-    uint32_t   refs;
-    uint32_t   msg_len;
-    uint32_t   blob_len;
-    uint32_t   line_count;
-    uint64_t   ts_ns;
-    uint64_t   seq;
-    uint64_t   end_offset;
-    uint32_t   stamp;
-    uint32_t   read_ms;
-    source    *src;
-    log_stream   stream;
-    log_severity severity;
-    uint16_t   field_count;
-    uint8_t    field_width;
-    bool       truncated : 1;
-    bool       reassembled : 1;
-    bool       joined : 1;
-    bool       msg_parsed : 1;
-    bool       lift_incomplete : 1;
-    bool       keys_plain : 1;
-    uint16_t   shared_key_bytes;
-    char       msg[];
+    uint64_t     ts_ns;
+    uint64_t     seq;
+    uint64_t     end_offset;
+    source      *src;
+    uint32_t     stamp;
+    uint32_t     read_ms;
+    uint32_t     msg_len;
+    uint32_t     blob_len;
+    uint32_t     line_count;
+    uint8_t      refs;
+    uint8_t      field_count;
+    log_stream   stream : 1;
+    log_severity severity : 4;
+    record_width field_width : 3;
+    bool         truncated : 1;
+    bool         reassembled : 1;
+    bool         joined : 1;
+    bool         msg_parsed : 1;
+    bool         lift_incomplete : 1;
+    bool         keys_plain : 1;
+    bool         shared_keys : 1;
+    char         msg[];
 } record;
 
 typedef struct {
@@ -104,6 +111,19 @@ static inline uint32_t record_stamp(uint64_t ns)
     return (uint32_t)((ns * 0x9e3779b97f4a7c15ull) >> 32);
 }
 
+static inline void record_copy_message(char *dst, const char *src, size_t n)
+{
+    if (n >= 16 && n <= 32) {
+        memcpy(dst, src, 16);
+        memcpy(dst + n - 16, src + n - 16, 16);
+    } else if (n > 32 && n <= 64) {
+        memcpy(dst, src, 32);
+        memcpy(dst + n - 32, src + n - 32, 32);
+    } else {
+        mem_copy(dst, src, n);
+    }
+}
+
 typedef struct record_keys record_keys;
 
 record *record_new(const record_spec *spec);
@@ -116,16 +136,18 @@ void record_release(record *r);
 void record_abandon(record *r);
 
 typedef struct {
-    const char *p;
-    const char *end;
-    const char *keys;
-    uint8_t     width;
+    const char  *p;
+    const char  *end;
+    const char  *keys;
+    record_width width;
 } record_field_iter;
+
+size_t record_shared_key_bytes(const record *r);
 
 static inline size_t record_field_data_bytes(const record *r)
 {
-    if (r->shared_key_bytes)
-        return r->blob_len - sizeof(record_keys *) - r->field_count + r->shared_key_bytes;
+    if (r->shared_keys)
+        return r->blob_len - sizeof(record_keys *) - r->field_count + record_shared_key_bytes(r);
     return r->blob_len - 2u * r->field_width * r->field_count;
 }
 

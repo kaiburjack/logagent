@@ -10,6 +10,9 @@
 #include "multiline.h"
 #include "redact.h"
 
+static_assert(PARSE_MAX_FIELDS <= UINT8_MAX, "record field count fits in a byte");
+static_assert(CONFIG_MAX_SINKS + 1 <= UINT8_MAX, "record references fit in a byte");
+
 enum {
     PM_EMITTED,
     PM_JSON,

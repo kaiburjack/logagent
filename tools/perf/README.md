@@ -140,6 +140,10 @@ compare them only with each other.
   agent CPU seconds, peak RSS and compressed bytes. Defaults are five rounds
   and 80,000 lines per file across 16 files. Use `--rounds` and `--lines`
   for shorter runs.
+  With `--bursts` the drill writes 32 bursts of 8,192 plain lines to one
+  file, waiting for delivery between bursts. This mode uses a 262,144-slot
+  queue and reports RSS from `smaps_rollup` after the last delivery.
+  The burst size is fixed and ignores `--lines`.
 - `python3 tools/perf/drills/queued.py <old binary> <new binary>` holds
   65,536 records behind a local Loki listener that never replies. It prints
   live record bytes and process RSS in KiB for plain text and two JSON
@@ -373,6 +377,41 @@ times include the Python launcher that sets CPU affinity. Small differences
 are sensitive to host load. Peak RSS and RSS with 65,536
 records queued were within 4 KiB of baseline. Live record bytes were
 identical in all three `queued.py` cases.
+
+On arm64, reducing the record header from 64 to 56 bytes saved 512 KiB
+with 65,536 records queued. Many records now fit in a smaller allocator
+size class, so the drop in resident memory was larger.
+These are medians of three runs of `drills/queued.py` per binary and input.
+
+| Input | Live record bytes on `5db1883` | Live record bytes after | RSS before | RSS after |
+|---|---:|---:|---:|---:|
+| Plain text | 5,308,416 | 4,784,128 | 9,020 KiB | 8,000 KiB |
+| Five JSON fields | 7,471,657 | 6,947,369 | 11,252 KiB | 10,100 KiB |
+| Twelve JSON fields | 10,420,826 | 9,896,538 | 15,932 KiB | 13,724 KiB |
+
+With a 262,144-slot queue, `drills/loki-cpu.py --bursts --rounds 5`
+measured median RSS after delivery of 4,060 KiB before and 2,016 KiB
+after. Restarting at the first slot on each drain keeps short bursts
+from touching every page of the pointer array. A queue that fills
+still uses the whole array.
+
+The record writer can keep field lengths in registers while filling
+a separate output buffer. Both the writer and the Loki encoder use
+two fixed-size copies for messages of 16 to 64 bytes. With the receiver
+accepting writes, `drills/loki-cpu.py --rounds 5` delivered 1.28 million
+records in every run. These are medians over ten runs per input and binary.
+
+| Input | CPU on `5db1883` | CPU after | Peak RSS before | Peak RSS after |
+|---|---:|---:|---:|---:|
+| Repeated JSON keys | 208.5 ms | 202.3 ms | 1,744 KiB | 1,744 KiB |
+| JSON access logs | 385.4 ms | 374.7 ms | 1,872 KiB | 1,872 KiB |
+| Changing last key | 244.7 ms | 241.4 ms | 1,744 KiB | 1,872 KiB |
+| Plain text | 191.9 ms | 190.5 ms | 1,744 KiB | 1,744 KiB |
+
+CPU differences this small are sensitive to host load and batch boundaries.
+With 4,000 lines per file and the four-second wait described above,
+Callgrind measured 401.6 million instructions for access logs before and
+395.8 million after. The other three inputs were within 0.2% of baseline.
 
 ## experiments/
 

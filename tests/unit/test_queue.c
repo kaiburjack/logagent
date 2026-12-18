@@ -131,16 +131,40 @@ static void test_wraps_around(void)
     rqueue q;
     CHECK(rqueue_init(&q, 4, 1u << 20));
 
-    for (int i = 0; i < 50; i++) {
-        CHECK(rqueue_push(&q, make_record("z", 1, (uint64_t)(i + 1))));
+    CHECK(rqueue_push(&q, make_record("a", 1, 1)));
+    for (uint64_t i = 1; i < 50; i++) {
+        CHECK(rqueue_push(&q, make_record("z", 1, i + 1)));
         record *r = rqueue_pop(&q);
         CHECK(r != nullptr);
         record_release(r);
+        CHECK_U64(g_src->safe_offset, i);
+        CHECK_U64(rqueue_len(&q), 1);
     }
+    record_release(rqueue_pop(&q));
     CHECK(rqueue_empty(&q));
     CHECK_U64(rqueue_bytes(&q), 0);
     CHECK_U64(g_src->safe_offset, 50);
 
+    rqueue_free(&q);
+    teardown();
+}
+
+static void test_drained_queue_reuses_first_slots(void)
+{
+    setup();
+    rqueue q;
+    CHECK(rqueue_init(&q, 4096, 1u << 20));
+    for (uint64_t end = 2; end <= 16; end += 2) {
+        CHECK(rqueue_push(&q, make_record("a", 1, end - 1)));
+        CHECK(rqueue_push(&q, make_record("bb", 2, end)));
+        CHECK(q.items[0] == rqueue_peek(&q));
+        record_release(rqueue_pop(&q));
+        CHECK_U64(rqueue_bytes(&q), sizeof(record) + 2);
+        record_release(rqueue_pop(&q));
+        CHECK_U64(g_src->safe_offset, end);
+        CHECK_U64(rqueue_bytes(&q), 0);
+        CHECK(rqueue_empty(&q));
+    }
     rqueue_free(&q);
     teardown();
 }
@@ -152,4 +176,5 @@ void suite_queue(void)
     test_run("queue/full-by-bytes", test_full_by_bytes);
     test_run("queue/free-releases-records", test_free_releases_records);
     test_run("queue/wraps-around", test_wraps_around);
+    test_run("queue/drained-reuses-first-slots", test_drained_queue_reuses_first_slots);
 }

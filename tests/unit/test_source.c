@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "parse.h"
 #include "record.h"
 #include "route.h"
 #include "metrics.h"
@@ -1083,7 +1084,7 @@ static void test_record_field_blob_round_trip(void)
     CHECK(record_live_count() == count_before + 1);
     CHECK(record_live_bytes() > bytes_before);
     CHECK_U64(r->blob_len, 40 + 3 * 2);
-    CHECK(record_footprint(r) <= 64 + spec.msg_len + r->blob_len);
+    CHECK(record_footprint(r) <= 56 + spec.msg_len + r->blob_len);
 
     record_field_iter it;
     record_fields_begin(r, &it);
@@ -1133,9 +1134,9 @@ static void test_record_shared_keys(void)
         source_release(s);
         return;
     }
-    CHECK_U64(a->shared_key_bytes, 14);
-    CHECK_U64(b->shared_key_bytes, 14);
-    CHECK_U64(c->shared_key_bytes, 0);
+    CHECK_U64(record_shared_key_bytes(a), 14);
+    CHECK_U64(record_shared_key_bytes(b), 14);
+    CHECK_U64(record_shared_key_bytes(c), 0);
     CHECK_U64(record_field_data_bytes(a), 17);
     CHECK(first > before + record_footprint(a));
     CHECK_U64(second, first + record_footprint(b));
@@ -1168,7 +1169,7 @@ static void test_record_shared_keys(void)
         source_release(s);
         return;
     }
-    CHECK_U64(d->shared_key_bytes, 14);
+    CHECK_U64(record_shared_key_bytes(d), 14);
     record_fields_begin(d, &it);
     CHECK(record_field_next(&it, &field));
     CHECK_MEM(field.val, field.val_len, "503");
@@ -1177,6 +1178,58 @@ static void test_record_shared_keys(void)
     record_abandon(d);
     CHECK_U64(record_live_bytes(), before);
     CHECK_U64(s->safe_offset, 3);
+    source_release(s);
+}
+
+static void test_record_copy_message(void)
+{
+    char msg[96], dst[112], want[112];
+    for (size_t i = 0; i < sizeof(msg); i++)
+        msg[i] = (char)(i * 13);
+    record_copy_message(dst, nullptr, 0);
+    for (size_t n = 0; n <= 80; n++) {
+        memset(dst, 0x5a, sizeof(dst));
+        memset(want, 0x5a, sizeof(want));
+        memcpy(want + 3, msg + 1, n);
+        record_copy_message(dst + 3, msg + 1, n);
+        CHECK(memcmp(dst, want, sizeof(dst)) == 0);
+    }
+}
+
+static void test_record_header_limits(void)
+{
+    source *s = make_source(8);
+    log_field fields[UINT8_MAX + 1u];
+    for (size_t i = 0; i < _Countof(fields); i++)
+        fields[i] = (log_field){ "key", 3, "v", 1 };
+    record_spec spec = {
+        .src = s, .ts_ns = UINT64_MAX, .end_offset = INFLIGHT_OFFSET, .read_ms = UINT32_MAX,
+        .stream = LOG_STREAM_STDERR, .severity = LOG_SEV_FATAL, .line_count = 100000,
+        .truncated = true, .reassembled = true, .joined = true, .msg_parsed = true,
+        .lift_incomplete = true, .keys_plain = true, .fields = fields,
+        .field_count = PARSE_MAX_FIELDS,
+    };
+    CHECK(source_track(s, spec.end_offset, &spec.seq));
+    record_keys *keys = nullptr;
+    record *r = record_new_cached(&spec, &keys);
+    record_keys_release(keys);
+    CHECK(r != nullptr);
+    if (r) {
+        CHECK_U64(r->ts_ns, spec.ts_ns);
+        CHECK_U64(r->end_offset, spec.end_offset);
+        CHECK_U64(r->read_ms, spec.read_ms);
+        CHECK_U64(r->line_count, spec.line_count);
+        CHECK(r->stream == spec.stream && r->severity == spec.severity);
+        CHECK(r->truncated && r->reassembled && r->joined && r->msg_parsed);
+        CHECK(r->lift_incomplete && r->keys_plain && r->shared_keys);
+        CHECK_U64(r->field_count, spec.field_count);
+        CHECK_U64(record_shared_key_bytes(r), 3 * spec.field_count);
+        CHECK_U64(record_field_data_bytes(r), 4 * spec.field_count);
+        record_release(r);
+        CHECK_U64(s->safe_offset, spec.end_offset);
+    }
+    spec.field_count = _Countof(fields);
+    CHECK(record_new(&spec) == nullptr);
     source_release(s);
 }
 
@@ -1452,6 +1505,8 @@ void suite_source(void)
     test_run("record/keeps-its-own-offset", test_record_keeps_its_own_offset);
     test_run("record/field-blob-round-trip", test_record_field_blob_round_trip);
     test_run("record/shared-keys", test_record_shared_keys);
+    test_run("record/copy-message", test_record_copy_message);
+    test_run("record/header-limits", test_record_header_limits);
     test_run("record/field-length-boundaries", test_record_field_length_boundaries);
     test_run("record/severity-names-numbers", test_severity_names_and_numbers);
     test_run("record/severity-vocabulary", test_severity_vocabulary);
