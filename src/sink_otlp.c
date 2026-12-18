@@ -626,7 +626,7 @@ static uint64_t record_estimate(const record *r, bool *repair)
 {
     uint64_t est = (uint64_t)r->msg_len + record_blob_len(r) + (uint64_t)r->field_count * 24 + 312;
     if (r->shared_keys)
-        est += record_shared_bytes(r) + r->field_count - sizeof(record_keys *);
+        est += record_shared_bytes(r) + r->field_count;
     *repair = !utf8_valid(r->msg, r->msg_len);
     if (*repair)
         est += 2 * (uint64_t)r->msg_len;

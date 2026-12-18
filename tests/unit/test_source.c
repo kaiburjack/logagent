@@ -1237,6 +1237,74 @@ static void test_record_shared_keys(void)
     source_release(s);
 }
 
+static record *short_fields(source *src, record_keys **cache, uint64_t end, const char *name)
+{
+    log_field fields[] = { { name, 1, "1", 1 }, { "y", 1, "2", 1 } };
+    record_spec spec = { .src = src, .msg = "odd", .msg_len = 3, .fields = fields,
+                         .field_count = _Countof(fields) };
+    if (!source_track(src, end, &spec.seq))
+        return nullptr;
+    return record_new_cached(&spec, cache);
+}
+
+static void check_short_fields(const record *r, const char *name)
+{
+    CHECK(r != nullptr);
+    if (!r)
+        return;
+    CHECK_U64(record_field_data_bytes(r), 4);
+    CHECK_U64(record_blob_len(r), r->shared_keys ? 4 : 8);
+    record_field_iter it;
+    log_field         field;
+    record_fields_begin(r, &it);
+    CHECK(record_field_next(&it, &field));
+    CHECK_MEM(field.key, field.key_len, name);
+    CHECK_MEM(field.val, field.val_len, "1");
+    CHECK(record_field_next(&it, &field));
+    CHECK_MEM(field.key, field.key_len, "y");
+    CHECK_MEM(field.val, field.val_len, "2");
+    CHECK(!record_field_next(&it, &field));
+}
+
+static void test_sources_hold_their_queued_field_names(void)
+{
+    uint64_t     before = record_live_bytes();
+    source      *a = make_source(8), *b = make_source(8);
+    record_keys *first = nullptr, *second = nullptr;
+    record      *one = short_fields(a, &first, 1, "x");
+    record      *two = short_fields(a, &first, 2, "x");
+    record      *other = short_fields(b, &first, 3, "x");
+    CHECK(one && one->shared_keys && two && two->shared_keys && other && other->shared_keys);
+    CHECK(a->field_keys == first && b->field_keys == first);
+    CHECK_U64(a->key_users, 2);
+    CHECK_U64(b->key_users, 1);
+    record_keys_release(first);
+    source_release(b);
+    record_release(two);
+    source_seek(a, 0);
+
+    record *overlap = short_fields(a, &second, 4, "z");
+    CHECK(overlap && !overlap->shared_keys);
+    check_short_fields(one, "x");
+    record_release(one);
+    CHECK(a->field_keys == nullptr);
+    CHECK_U64(a->safe_offset, 0);
+
+    record *next = short_fields(a, &second, 5, "z");
+    CHECK(next && next->shared_keys);
+    record_keys_release(second);
+    check_short_fields(other, "x");
+    record_abandon(other);
+    check_short_fields(overlap, "z");
+    check_short_fields(next, "z");
+    record_release(next);
+    CHECK(a->field_keys == nullptr);
+    record_release(overlap);
+    CHECK_U64(a->safe_offset, 5);
+    CHECK_U64(record_live_bytes(), before);
+    source_release(a);
+}
+
 static void test_record_shared_last_value(void)
 {
     uint64_t     before = record_live_bytes();
@@ -1696,6 +1764,7 @@ void suite_source(void)
     test_run("record/keeps-its-own-offset", test_record_keeps_its_own_offset);
     test_run("record/field-blob-round-trip", test_record_field_blob_round_trip);
     test_run("record/shared-keys", test_record_shared_keys);
+    test_run("record/sources-hold-queued-field-names", test_sources_hold_their_queued_field_names);
     test_run("record/shared-last-value", test_record_shared_last_value);
     test_run("record/shared-table-limit", test_record_shared_table_limit);
     test_run("record/shared-keys-with-wide-value", test_record_shared_keys_with_a_wide_value);

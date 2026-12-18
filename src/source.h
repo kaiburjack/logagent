@@ -74,6 +74,10 @@ struct source {
     uint64_t     birth_ns;
     bool         unlinked;
     bool         left_to_copy;
+
+    uint32_t            key_users;
+    struct record_keys *field_keys;
+
     pod_identity pod;
 
     char    *workload[WL_COUNT];
@@ -120,6 +124,7 @@ struct source {
     uint64_t       end_wait_ms;
 
     int      fd;
+    int      wd;
     uint64_t read_offset;
     uint8_t  guard[SOURCE_GUARD];
     uint8_t  guard_len;
@@ -183,8 +188,6 @@ struct source {
     uint64_t       ring_tail;
     uint64_t       safe_offset;
     uint64_t       last_cri_ns;
-
-    int wd;
 };
 
 bool source_parse_path(const char *path, pod_identity *out);

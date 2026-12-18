@@ -4051,10 +4051,10 @@ if the record has multiple lines or goes to Cloud Logging or to Elasticsearch
 with `document_ids: true`. The longest field name or value in the record
 determines the space for each pair of lengths. It takes two bytes per field
 up to 255 bytes, four up to 65,535 and eight beyond that. Records that
-share a table of field names store an eight-byte pointer plus each value
-and its one-byte length. If the last value is also shared, only its length
-stays in the record. When a queue
-drains, the next burst reuses the start of its array of record pointers.
+share a table of field names store only each value and its one-byte length.
+The source file holds the table pointer once. If the last value is also
+shared, only its length stays in the record. When a queue drains, the next
+burst reuses the start of its array of record pointers.
 
 With long lines the bytes matter. Twenty containers write 5,000 lines of eight
 kilobytes a second (stack traces) into a sink that takes half of that. The

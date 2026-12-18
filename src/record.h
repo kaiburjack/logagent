@@ -186,7 +186,7 @@ static inline uint16_t record_key_length_bit(size_t len)
 static inline size_t record_field_data_bytes(const record *r)
 {
     if (r->shared_keys)
-        return record_blob_len(r) - sizeof(record_keys *) - r->field_count + record_shared_bytes(r);
+        return record_blob_len(r) - r->field_count + record_shared_bytes(r);
     return record_blob_len(r) - 2u * r->field_width * r->field_count;
 }
 

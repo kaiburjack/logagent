@@ -524,6 +524,27 @@ every pair. Median CPU time from `wait4` fell from 112.5 to 110.7 ms.
 CPU moved in both directions across runs and the two methods disagree
 on its direction. The repeatable saving was memory.
 
+On top of `ed3fa0c`, moving the shared name table pointer to the
+source removed eight bytes per record using that table. The source
+still occupied 816 bytes on arm64. With one Spring pod and the
+receiver stalled at 16,384 records, live storage fell from 2,292,162
+to 2,161,098 bytes and median RSS from 6,236 to 5,936 KiB.
+
+With 65,536 records held by `drills/queued.py --rounds 3`, both JSON
+inputs saved about 512 KiB of live record storage. Allocator rounding
+affected how much of that showed up in RSS.
+
+| Input | Median RSS on `ed3fa0c` | Median RSS after |
+|---|---:|---:|
+| Plain text | 9,248 KiB | 9,240 KiB |
+| Five JSON fields | 11,308 KiB | 10,280 KiB |
+| Twelve JSON fields | 13,372 KiB | 13,364 KiB |
+
+Repeating the side-by-side Spring comparison for six pairs at 30,000
+lines/s per agent, median peak RSS fell from 5,906 to 5,658 KiB.
+Median agent CPU time rose from 109.8 to 111.2 ms per 300,000 lines.
+Eight 10,000-entry compressed Loki requests were byte-identical.
+
 ## experiments/
 
 Changes measured but not taken, each with what it is waiting on.

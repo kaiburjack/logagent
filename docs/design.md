@@ -112,12 +112,16 @@ sizes independently of the optional block.
 
 **Queued records can share field names and a repeated value.** Each pipeline can hold one
 table with up to 512 bytes of length-prefixed names. Records with at least two plain keys and
-one-byte field lengths can store a pointer to the table and keep just the values and their lengths.
-The table keeps the total number of name bytes used when sizing outgoing requests. Every name
-and length must match in order. The sizing pass checks each name as it goes. At the first
-mismatch or wide value it continues counting from that field. If a record using the table is
-still live, a different set of names stays in its own record. The same fallback handles
-large fields and allocation failure.
+one-byte field lengths can use the table through their source. The source holds one pointer
+and counts its queued records using the table. The table counts those sources. The first
+such record from a file connects the two and the last one released disconnects them, even
+if the file was removed or its read position reset in the meantime.
+
+The table keeps the total number of name bytes used when sizing outgoing requests. Every
+name and length must match in order. The sizing pass checks each name as it goes. At the
+first mismatch or wide value it continues counting from that field. A different set of names
+stays in its own record while the table is in use. The same fallback handles large fields,
+allocation failure and a source still using a previous pipeline's table.
 
 If there is space after the names, the table can hold the last field's value too, between
 16 and 255 bytes. In Spring logs this is often the same logger name on every line. A record
