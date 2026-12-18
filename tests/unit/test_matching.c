@@ -333,6 +333,56 @@ static void test_drops_behind_a_full_ring(void)
     rig_down(&r);
 }
 
+static void test_only_routes_needing_ids_keep_the_offset(void)
+{
+    rig r;
+    if (!rig_up(&r, "sinks:\n"
+                    "  - { name: a, type: stdout, path: /dev/null }\n"
+                    "  - { name: b, type: elasticsearch, index: logs, url: 'http://es:9200' }\n"
+                    "routes:\n"
+                    "  - { match: { message: 'both' }, sinks: [a, b] }\n"
+                    "  - { match: {}, sinks: [a] }\n", nullptr))
+        return;
+    sink a = { 0 }, b = { 0 };
+    CHECK(sink_init(&a, "a", &keeps, 8, 1u << 20) && sink_init(&b, "b", &keeps, 8, 1u << 20));
+    sink *sinks[] = { &a, &b };
+    pipeline_configure(r.pipe, r.cfg, sinks, 2);
+    source *src = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 64);
+    CHECK(src != nullptr);
+    if (src) {
+        CHECK(emit_line(r.pipe, src, 10, "only"));
+        CHECK(emit_line(r.pipe, src, 20, "both"));
+        record *small = rqueue_pop(&a.q);
+        record *full  = rqueue_pop(&a.q);
+        CHECK(small && !small->has_origin);
+        CHECK(full && full->has_origin && full == rqueue_peek(&b.q));
+        if (small && full) {
+            CHECK_U64(record_footprint(full), record_footprint(small) + sizeof(record_origin));
+            CHECK_U64(record_origin_of(full).end_offset, 20);
+            CHECK_U64(record_origin_of(full).stamp, record_stamp(1));
+        }
+        record_release(small);
+        record_release(full);
+        CHECK_U64(src->safe_offset, 10);
+        r.cfg->sinks[1].document_ids = false;
+        pipeline_configure(r.pipe, r.cfg, sinks, 2);
+        CHECK(emit_line(r.pipe, src, 30, "both"));
+        record *old = rqueue_pop(&b.q);
+        CHECK(old && record_origin_of(old).end_offset == 20);
+        record_release(old);
+        CHECK_U64(src->safe_offset, 20);
+        record *next = rqueue_pop(&a.q);
+        CHECK(next && !next->has_origin && next == rqueue_peek(&b.q));
+        record_release(next);
+        record_release(rqueue_pop(&b.q));
+        CHECK_U64(src->safe_offset, 30);
+        source_release(src);
+    }
+    sink_destroy(&a);
+    sink_destroy(&b);
+    rig_down(&r);
+}
+
 static void test_a_pods_own_sinks_are_names_across_a_reload(void)
 {
 #define OWN_SINKS(first, second)                                       \
@@ -1194,6 +1244,8 @@ void suite_matching(void)
     test_run("matching/collect-self-daemonset", test_collect_self_checks_the_daemonset);
     test_run("matching/merge-can-orphan-a-rule", test_merge_can_place_a_rule_out_of_reach);
     test_run("matching/drops-behind-a-full-ring", test_drops_behind_a_full_ring);
+    test_run("matching/only-routes-needing-ids-keep-the-offset",
+             test_only_routes_needing_ids_keep_the_offset);
     test_run("matching/a-pods-own-sinks-are-names-across-a-reload",
              test_a_pods_own_sinks_are_names_across_a_reload);
     test_run("matching/rules-no-program-holds-are-run-as-written",

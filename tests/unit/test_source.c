@@ -385,11 +385,32 @@ static void test_record_accounting(void)
     record_spec spec = { .src = s, .seq = seq, .ts_ns = 1, .msg = "0123456789", .msg_len = 10 };
     record     *r    = record_new(&spec);
     CHECK(r != nullptr);
+    if (!r) {
+        source_release(s);
+        return;
+    }
     CHECK_U64(record_live_bytes(), sizeof(record) + 10);
     CHECK_U64(record_footprint(r), sizeof(record) + 10);
+    CHECK(record_footprint(r) <= 40 + spec.msg_len);
+    CHECK(!r->has_origin);
+    CHECK_U64(record_origin_of(r).line_count, 1);
+    CHECK_U64(record_origin_of(r).stamp, record_stamp(spec.ts_ns));
 
     record_release(r);
+    CHECK(source_track(s, 20, &spec.seq));
+    spec.line_count = 3;
+    spec.joined     = true;
+    r = record_new(&spec);
+    CHECK(r != nullptr);
+    if (r) {
+        CHECK(r->has_origin);
+        CHECK_U64(record_origin_of(r).line_count, 3);
+        CHECK_U64(record_footprint(r), sizeof(record) + 10 + sizeof(record_origin));
+        CHECK_U64(record_live_bytes(), record_footprint(r));
+        record_release(r);
+    }
     CHECK_U64(record_live_bytes(), 0);
+    CHECK_U64(s->safe_offset, 20);
     source_release(s);
 }
 
@@ -1023,7 +1044,7 @@ static void test_a_record_is_told_apart_by_its_stamp(void)
         source_release(s);
         return;
     }
-    CHECK_U64(before->end_offset, 42);
+    CHECK_U64(record_origin_of(before).end_offset, 42);
 
     source_seek(s, 0);
 
@@ -1038,8 +1059,8 @@ static void test_a_record_is_told_apart_by_its_stamp(void)
     record     *after = record_new(&spec2);
     CHECK(after != nullptr);
     if (after) {
-        CHECK_U64(after->end_offset, before->end_offset);
-        CHECK(after->stamp != before->stamp);
+        CHECK_U64(record_origin_of(after).end_offset, record_origin_of(before).end_offset);
+        CHECK(record_origin_of(after).stamp != record_origin_of(before).stamp);
         record_release(after);
     }
 
@@ -1048,7 +1069,7 @@ static void test_a_record_is_told_apart_by_its_stamp(void)
     record *again = record_new(&spec);
     CHECK(again != nullptr);
     if (again) {
-        CHECK_U64(again->stamp, before->stamp);
+        CHECK_U64(record_origin_of(again).stamp, record_origin_of(before).stamp);
         record_release(again);
     }
     CHECK(source_track(s, 50, &seq));
@@ -1057,8 +1078,8 @@ static void test_a_record_is_told_apart_by_its_stamp(void)
     record     *own   = record_new(&spec3);
     CHECK(own != nullptr);
     if (own) {
-        CHECK_U64(own->stamp, record_stamp(7));
-        CHECK(own->stamp != before->stamp);
+        CHECK_U64(record_origin_of(own).stamp, record_stamp(7));
+        CHECK(record_origin_of(own).stamp != record_origin_of(before).stamp);
         record_release(own);
     }
     record_release(before);
@@ -1084,8 +1105,8 @@ static void test_record_keeps_its_own_offset(void)
 
     if (ra && rb) {
         source_seek(s, 0);
-        CHECK_U64(ra->end_offset, 10);
-        CHECK_U64(rb->end_offset, 20);
+        CHECK_U64(record_origin_of(ra).end_offset, 10);
+        CHECK_U64(record_origin_of(rb).end_offset, 20);
     }
     if (ra)
         record_release(ra);
@@ -1112,10 +1133,14 @@ static void test_record_field_blob_round_trip(void)
                                  .field_count = 3 };
     record     *r            = record_new(&spec);
     CHECK(r != nullptr);
+    if (!r) {
+        source_release(s);
+        return;
+    }
     CHECK(record_live_count() == count_before + 1);
     CHECK(record_live_bytes() > bytes_before);
-    CHECK_U64(r->blob_len, 40 + 3 * 2);
-    CHECK(record_footprint(r) <= 56 + spec.msg_len + r->blob_len);
+    CHECK_U64(record_blob_len(r), 40 + 3 * 2);
+    CHECK(record_footprint(r) <= 40 + spec.msg_len + record_blob_len(r));
 
     record_field_iter it;
     record_fields_begin(r, &it);
@@ -1233,11 +1258,14 @@ static void test_record_shared_last_value(void)
     }
     logger[0] = '?';
     record_keys_release(keys);
-    CHECK_U64(record_footprint(rows[0]) + sizeof(logger) - 1, record_footprint(rows[1]));
+    if (rows[0] && rows[1])
+        CHECK_U64(record_footprint(rows[0]) + sizeof(logger) - 1, record_footprint(rows[1]));
     for (unsigned i = 0; i < _Countof(rows); i++) {
         const char *want = i == 1 ? "xev.logagent.loggen.Generator" :
                            i == 2 ? "" : "dev.logagent.loggen.Generator";
         const record *r = rows[i];
+        if (!r)
+            continue;
         CHECK_U64(record_field_data_bytes(r), 10 + strlen(want));
         CHECK(record_key_lengths(r) & record_key_length_bit(3));
         CHECK(record_key_lengths(r) & record_key_length_bit(6));
@@ -1293,13 +1321,58 @@ static void test_record_shared_table_limit(void)
     source_release(s);
 }
 
+static void test_record_shared_keys_with_a_wide_value(void)
+{
+    uint64_t     before = record_live_bytes();
+    source      *s = make_source(8);
+    record_keys *keys = nullptr;
+    char         value[256];
+    memset(value, 'x', sizeof(value));
+    log_field fields[] = {
+        { "service", 7, "api", 3 },
+        { "logger", 6, value, 255 },
+    };
+    record_spec spec = { .src = s, .msg = "odd", .msg_len = 3, .fields = fields,
+                         .field_count = 2, .stamp_ns = 17 };
+    record *rows[3];
+    for (unsigned i = 0; i < _Countof(rows); i++) {
+        spec.end_offset = 100 + i;
+        fields[1].val_len = i == 1 ? 256 : 255;
+        CHECK(source_track(s, spec.end_offset, &spec.seq));
+        rows[i] = record_new_cached(&spec, &keys);
+    }
+    record_keys_release(keys);
+    for (unsigned i = 0; i < _Countof(rows); i++) {
+        record *r = rows[i];
+        CHECK(r != nullptr);
+        if (!r)
+            continue;
+        CHECK(r->shared_keys == (i != 1) && r->shared_tail == (i != 1));
+        CHECK_U64(r->field_width, i == 1 ? FIELD_WIDTH_16 : FIELD_WIDTH_8);
+        CHECK_U64(record_origin_of(r).end_offset, 100 + i);
+        CHECK_U64(record_origin_of(r).stamp, record_stamp(17));
+        record_field_iter it;
+        log_field field;
+        record_fields_begin(r, &it);
+        CHECK(record_field_next(&it, &field));
+        CHECK(record_field_next(&it, &field));
+        CHECK_U64(field.val_len, i == 1 ? 256 : 255);
+        CHECK(memcmp(field.val, value, field.val_len) == 0);
+        CHECK(!record_field_next(&it, &field));
+        record_release(r);
+    }
+    CHECK_U64(s->safe_offset, 102);
+    CHECK_U64(record_live_bytes(), before);
+    source_release(s);
+}
+
 static void test_record_copy_message(void)
 {
-    char msg[96], dst[112], want[112];
+    char msg[128], dst[144], want[144];
     for (size_t i = 0; i < sizeof(msg); i++)
         msg[i] = (char)(i * 13);
     record_copy_message(dst, nullptr, 0);
-    for (size_t n = 0; n <= 80; n++) {
+    for (size_t n = 0; n <= 112; n++) {
         memset(dst, 0x5a, sizeof(dst));
         memset(want, 0x5a, sizeof(want));
         memcpy(want + 3, msg + 1, n);
@@ -1327,10 +1400,12 @@ static void test_record_header_limits(void)
     record_keys_release(keys);
     CHECK(r != nullptr);
     if (r) {
+        CHECK(r->has_origin);
+        CHECK_U64(record_footprint(r), sizeof(record) + record_blob_len(r) + sizeof(record_origin));
         CHECK_U64(r->ts_ns, spec.ts_ns);
-        CHECK_U64(r->end_offset, spec.end_offset);
+        CHECK_U64(record_origin_of(r).end_offset, spec.end_offset);
         CHECK_U64(r->read_ms, spec.read_ms);
-        CHECK_U64(r->line_count, spec.line_count);
+        CHECK_U64(record_origin_of(r).line_count, spec.line_count);
         CHECK(r->stream == spec.stream && r->severity == spec.severity);
         CHECK(r->truncated && r->reassembled && r->joined && r->msg_parsed);
         CHECK(r->lift_incomplete && r->keys_plain && r->shared_keys);
@@ -1341,6 +1416,9 @@ static void test_record_header_limits(void)
         CHECK_U64(s->safe_offset, spec.end_offset);
     }
     spec.field_count = _Countof(fields);
+    CHECK(record_new(&spec) == nullptr);
+    spec.field_count = 0;
+    spec.msg_len = UINT32_MAX;
     CHECK(record_new(&spec) == nullptr);
     source_release(s);
 }
@@ -1369,7 +1447,7 @@ static void test_record_field_length_boundaries(void)
             CHECK(r != nullptr);
             if (!r)
                 continue;
-            CHECK_U64(r->blob_len, cases[i].len + 7 + 6 * cases[i].width);
+            CHECK_U64(record_blob_len(r), cases[i].len + 7 + 6 * cases[i].width);
             CHECK_U64(record_field_data_bytes(r), cases[i].len + 7);
             CHECK_U64(record_live_bytes() - before, record_footprint(r));
             record_field_iter it;
@@ -1620,6 +1698,7 @@ void suite_source(void)
     test_run("record/shared-keys", test_record_shared_keys);
     test_run("record/shared-last-value", test_record_shared_last_value);
     test_run("record/shared-table-limit", test_record_shared_table_limit);
+    test_run("record/shared-keys-with-wide-value", test_record_shared_keys_with_a_wide_value);
     test_run("record/copy-message", test_record_copy_message);
     test_run("record/header-limits", test_record_header_limits);
     test_run("record/field-length-boundaries", test_record_field_length_boundaries);

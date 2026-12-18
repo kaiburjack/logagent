@@ -96,17 +96,28 @@ and at least one byte of value. The shortest token shape is `Basic ` followed by
 encoded bytes. The redactor computes a minimum length from the configured rules. It checks
 a structured field's name separately, so a secret field with a one-byte value is still masked.
 
-**Queued records can share field names and a repeated value.** On a 64-bit build the record
-header occupies 56 bytes. The field count and reference count each fit in one byte. The pipeline
+**Queued records keep only the origin data their destinations need.** On a 64-bit build the
+header occupies 40 bytes. The field count and reference count each fit in one byte. The pipeline
 can attach up to 128 fields and send the record to eight sinks. Two more bytes hold the stream,
-severity, flags and the number of bytes used for each field length.
+severity, flags and the number of bytes used for each field length. The last selected sink
+takes the original reference. Each additional sink needs one more reference.
 
-Each pipeline can hold one table with up to 512 bytes of length-prefixed names.
-Records with at least two plain keys and one-byte field lengths
-can store a pointer to the table and keep just the values and their lengths. The table keeps
-the total number of name bytes used when sizing outgoing requests. Every name and
-length must match in order. If a record using the table is still live, a different set of names
-stays in its own record. The same fallback handles large fields and allocation failure.
+Cloud Logging and Elasticsearch with document IDs need the original end offset and a hash
+of the input timestamp to distinguish entries across restarts. The pipeline checks the selected
+destinations on each record. If any needs an ID, or the record spans multiple lines, a 16-byte
+block after the fields holds the offset, hash and line count. The sequence number for
+acknowledgements always stays in the header. Each record stores its allocation size so queues
+can charge and release it without consulting the current routes. Loki and OTLP estimate request
+sizes independently of the optional block.
+
+**Queued records can share field names and a repeated value.** Each pipeline can hold one
+table with up to 512 bytes of length-prefixed names. Records with at least two plain keys and
+one-byte field lengths can store a pointer to the table and keep just the values and their lengths.
+The table keeps the total number of name bytes used when sizing outgoing requests. Every name
+and length must match in order. The sizing pass checks each name as it goes. At the first
+mismatch or wide value it continues counting from that field. If a record using the table is
+still live, a different set of names stays in its own record. The same fallback handles
+large fields and allocation failure.
 
 If there is space after the names, the table can hold the last field's value too, between
 16 and 255 bytes. In Spring logs this is often the same logger name on every line. A record

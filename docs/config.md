@@ -4045,12 +4045,15 @@ in bytes.
   request buffer is a large *allocation* but barely any resident memory,
   faulted in only as used.
 
-On a 64-bit build each queued record takes 56 bytes plus the message, field
-names, values and their lengths, before allocator rounding. The longest
-field name or value in the record determines the space for each pair of
-lengths. It takes two bytes per field up to 255 bytes, four up to 65,535
-and eight beyond that. Records that share a table of field names store an
-eight-byte pointer plus each value and its one-byte length. When a queue
+On a 64-bit build each queued record takes 40 bytes plus the message, field
+names, values and their lengths, before allocator rounding. Add 16 bytes once
+if the record has multiple lines or goes to Cloud Logging or to Elasticsearch
+with `document_ids: true`. The longest field name or value in the record
+determines the space for each pair of lengths. It takes two bytes per field
+up to 255 bytes, four up to 65,535 and eight beyond that. Records that
+share a table of field names store an eight-byte pointer plus each value
+and its one-byte length. If the last value is also shared, only its length
+stays in the record. When a queue
 drains, the next burst reuses the start of its array of record pointers.
 
 With long lines the bytes matter. Twenty containers write 5,000 lines of eight

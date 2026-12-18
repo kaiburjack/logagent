@@ -476,6 +476,54 @@ to 2,554,306 bytes and median RSS from 6,808 to 6,484 KiB. In a separate
 and 313.8 million after. A byte comparison of eight 10,000-entry
 compressed Loki requests found no differences.
 
+On `ef7d5b7`, 6,178 task-clock samples of the Spring workload put
+21.7% in Snappy's `stream_run` and 8.8% in `record_new_cached`. Keeping
+the end offset, timestamp hash and line count only when needed reduced
+the common header from 56 to 40 bytes. In the following comparisons
+both binaries were dynamically linked on arm64.
+
+With one busy Spring pod and the receiver stalled at 16,384 records,
+live record storage fell from 2,554,306 to 2,292,162 bytes. Median RSS
+fell from 6,472 to 6,236 KiB. With 16 files, `drills/queued.py --rounds 3`
+held 65,536 records and saved exactly 1 MiB of record storage for each
+input.
+
+| Input | Median RSS on `ef7d5b7` | Median RSS after |
+|---|---:|---:|
+| Plain text | 10,276 KiB | 9,248 KiB |
+| Five JSON fields | 12,332 KiB | 11,308 KiB |
+| Twelve JSON fields | 14,396 KiB | 13,372 KiB |
+
+With the receiver accepting writes, the sizing pass checked shared
+names while counting bytes. The last sink took the original reference
+and short message copies covered up to 96 bytes. The table gives
+median CPU time in `drills/loki-cpu.py --rounds 4`, with 1.28 million
+lines across 16 files, and in the two single-file `--loggen` drills
+above. The paced run used three rounds and a 100 ms receiver delay.
+
+| Input | CPU on `ef7d5b7` | CPU after |
+|---|---:|---:|
+| Repeated JSON keys | 241.2 ms | 244.5 ms |
+| JSON access logs | 426.9 ms | 431.3 ms |
+| Changing last key | 287.2 ms | 284.4 ms |
+| Plain text | 220.3 ms | 217.1 ms |
+| 1.2 million Spring lines | 348.3 ms | 346.5 ms |
+| 300,000 Spring lines at 30,000/s | 105.5 ms | 112.0 ms |
+
+For Spring logs, median peak RSS fell from 5,990 to 5,792 KiB when
+draining a backlog and from 6,274 to 5,930 KiB at 30,000/s. Callgrind
+counted 313.8 million instructions before and 311.8 million after on
+60,000 lines. Eight compressed 10,000-entry requests matched byte for byte.
+
+To check the paced timing, a second comparison fed the same 300-line
+blocks to two agents side by side every 10 ms. Each used its own file,
+positions and metrics port. Both used the same local receiver with a
+100 ms delay. Across eight runs of 300,000 lines, alternating the launch
+order, median peak RSS fell from 6,162 to 5,942 KiB and was lower in
+every pair. Median CPU time from `wait4` fell from 112.5 to 110.7 ms.
+CPU moved in both directions across runs and the two methods disagree
+on its direction. The repeatable saving was memory.
+
 ## experiments/
 
 Changes measured but not taken, each with what it is waiting on.

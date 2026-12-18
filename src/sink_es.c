@@ -405,11 +405,12 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
         return -1;
     es->doc_cuts = es->id_cut;
     if (es->id_split) {
-        char   stamp[9];
-        size_t sn = hex64_put(stamp, r->stamp);
+        record_origin origin = record_origin_of(r);
+        char          stamp[9];
+        size_t        sn = hex64_put(stamp, origin.stamp);
         stamp[sn++] = '-';
         if (buf_append(b, es->id_memo.p, es->id_split) != 0 || buf_append(b, stamp, sn) != 0 ||
-            put_u64(b, (uint64_t)r->end_offset) != 0 ||
+            put_u64(b, origin.end_offset) != 0 ||
             buf_append(b, es->id_memo.p + es->id_split, es->id_memo.len - es->id_split) != 0)
             return -1;
     } else if (buf_append(b, es->id_memo.p, es->id_memo.len) != 0) {
@@ -434,7 +435,7 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
         return -1;
     if (r->joined) {
         if (buf_puts_lit(b, ",\"log.joined_lines\":\"") != 0 ||
-            put_u64(b, r->line_count) != 0 || buf_putc(b, '"') != 0)
+            put_u64(b, record_origin_of(r).line_count) != 0 || buf_putc(b, '"') != 0)
             return -1;
     }
 

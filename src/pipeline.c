@@ -32,6 +32,7 @@ struct pipeline {
     const config *cfg;
     sink        **sinks;
     unsigned      sink_count;
+    uint32_t      id_sinks;
 
     const route_table      *overlay;
     const config_logconfig *lc;
@@ -542,6 +543,13 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
     p->sinks      = sinks;
     p->sink_count = sink_count;
     p->layout     = (parse_layout){ 0 };
+    p->id_sinks   = 0;
+    for (unsigned i = 0; i < sink_count; i++) {
+        const sink_config *sc = &cfg->sinks[i];
+        if (strcmp(sc->type, "cloud_logging") == 0 ||
+            (strcmp(sc->type, "elasticsearch") == 0 && sc->document_ids))
+            p->id_sinks |= 1u << i;
+    }
 
     p->cfg_text_needs_meta = config_text_needs_meta(cfg);
 
@@ -1295,12 +1303,13 @@ bool pipeline_emit(void *ud, const entry *e)
     if (edited)
         metric_add(pm(p, e->src, PM_EDITS), edited);
 
+    bool needs_id = (sinks & p->id_sinks) != 0;
     record_spec spec = {
         .src         = e->src,
         .seq         = seq,
-        .end_offset  = e->end_offset,
+        .end_offset  = needs_id ? e->end_offset : 0,
         .ts_ns       = ts_ns,
-        .stamp_ns    = e->ts_ns,
+        .stamp_ns    = needs_id ? e->ts_ns : 0,
         .read_ms     = (uint32_t)(p->clock ? loop_now_ms(p->clock) : now_mono_ms()),
         .stream      = e->stream,
         .severity    = pl.severity,
@@ -1324,14 +1333,17 @@ bool pipeline_emit(void *ud, const entry *e)
         return true;
     }
 
-    for (unsigned i = 0; i < p->sink_count; i++) {
+    for (unsigned i = 0; i < p->sink_count && sinks; i++) {
         if (!(sinks & (1u << i)))
             continue;
-        record_ref(rec);
+        sinks &= ~(1u << i);
+        if (sinks)
+            record_ref(rec);
         if (!sink_submit(p->sinks[i], rec))
             record_release(rec);
     }
-    record_release(rec);
+    if (sinks)
+        record_release(rec);
 
     metric_inc(pml(p, e->src, PM_EMITTED, pl.severity));
     return true;

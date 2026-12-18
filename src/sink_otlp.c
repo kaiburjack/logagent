@@ -339,9 +339,10 @@ static bool put_marks(buf *b, const record *r, bool cut)
                                       sizeof(A_LOG_RECORD_ RECORD_MARK_REASSEMBLED) - 1, "true",
                                       4) != 0)
         return false;
-    if (r->line_count > 1) {
+    uint32_t lines = record_origin_of(r).line_count;
+    if (lines > 1) {
         char n[24];
-        int  len = snprintf(n, sizeof(n), "%u", r->line_count);
+        int  len = snprintf(n, sizeof(n), "%u", lines);
         if (len > 0 && otlp_put_kv(b, F, A_LOG_RECORD_ RECORD_MARK_JOINED,
                                    sizeof(A_LOG_RECORD_ RECORD_MARK_JOINED) - 1, n,
                                    (size_t)len) != 0)
@@ -375,7 +376,7 @@ static bool body_sent(const otlp_sink *os, const record *r)
     if (os->body_mode == SINK_BODY_LINE || !r->field_count || r->msg_parsed || r->lift_incomplete)
         return true;
 
-    if (r->blob_len > OTLP_ATTR_MAX) {
+    if (record_blob_len(r) > OTLP_ATTR_MAX) {
         record_field_iter it;
         log_field         f;
         record_fields_begin(r, &it);
@@ -623,7 +624,7 @@ static void batch_append(otlp_sink *os, record *r, int gi, bool repair, size_t k
 
 static uint64_t record_estimate(const record *r, bool *repair)
 {
-    uint64_t est = record_footprint(r) + (uint64_t)r->field_count * 24 + 256;
+    uint64_t est = (uint64_t)r->msg_len + record_blob_len(r) + (uint64_t)r->field_count * 24 + 312;
     if (r->shared_keys)
         est += record_shared_bytes(r) + r->field_count - sizeof(record_keys *);
     *repair = !utf8_valid(r->msg, r->msg_len);

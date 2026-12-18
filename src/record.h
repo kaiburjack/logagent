@@ -63,20 +63,26 @@ typedef enum : uint8_t {
 } record_width;
 
 typedef struct {
+    uint64_t end_offset;
+    uint32_t stamp;
+    uint32_t line_count;
+} record_origin;
+
+static_assert(LOG_SEV_FATAL < 8, "record severity fits in three bits");
+
+typedef struct {
     uint64_t     ts_ns;
     uint64_t     seq;
-    uint64_t     end_offset;
     source      *src;
-    uint32_t     stamp;
     uint32_t     read_ms;
     uint32_t     msg_len;
-    uint32_t     blob_len;
-    uint32_t     line_count;
+    uint32_t     footprint;
     uint8_t      refs;
     uint8_t      field_count;
     log_stream   stream : 1;
-    log_severity severity : 4;
+    log_severity severity : 3;
     record_width field_width : 3;
+    bool         has_origin : 1;
     bool         truncated : 1;
     bool         reassembled : 1;
     bool         joined : 1;
@@ -116,6 +122,25 @@ static inline uint32_t record_stamp(uint64_t ns)
     return (uint32_t)((ns * 0x9e3779b97f4a7c15ull) >> 32);
 }
 
+static inline size_t record_footprint(const record *r)
+{
+    return r->footprint;
+}
+
+static inline size_t record_blob_len(const record *r)
+{
+    return r->footprint - sizeof(*r) - r->msg_len - (r->has_origin ? sizeof(record_origin) : 0);
+}
+
+static inline record_origin record_origin_of(const record *r)
+{
+    if (!r->has_origin)
+        return (record_origin){ .stamp = record_stamp(r->ts_ns), .line_count = 1 };
+    record_origin origin;
+    memcpy(&origin, r->msg + r->msg_len + record_blob_len(r), sizeof(origin));
+    return origin;
+}
+
 static inline void record_copy_message(char *dst, const char *src, size_t n)
 {
     if (n >= 16 && n <= 32) {
@@ -123,6 +148,9 @@ static inline void record_copy_message(char *dst, const char *src, size_t n)
         memcpy(dst + n - 16, src + n - 16, 16);
     } else if (n > 32 && n <= 64) {
         memcpy(dst, src, 32);
+        memcpy(dst + n - 32, src + n - 32, 32);
+    } else if (n > 64 && n <= 96) {
+        memcpy(dst, src, 64);
         memcpy(dst + n - 32, src + n - 32, 32);
     } else {
         mem_copy(dst, src, n);
@@ -158,8 +186,8 @@ static inline uint16_t record_key_length_bit(size_t len)
 static inline size_t record_field_data_bytes(const record *r)
 {
     if (r->shared_keys)
-        return r->blob_len - sizeof(record_keys *) - r->field_count + record_shared_bytes(r);
-    return r->blob_len - 2u * r->field_width * r->field_count;
+        return record_blob_len(r) - sizeof(record_keys *) - r->field_count + record_shared_bytes(r);
+    return record_blob_len(r) - 2u * r->field_width * r->field_count;
 }
 
 void record_fields_begin(const record *r, record_field_iter *it);
@@ -167,8 +195,6 @@ bool record_field_next(record_field_iter *it, log_field *out);
 
 uint64_t record_live_bytes(void);
 uint64_t record_live_count(void);
-
-size_t record_footprint(const record *r);
 
 void     record_cache_trim(void);
 uint64_t record_cache_bytes(void);

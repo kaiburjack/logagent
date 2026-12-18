@@ -64,7 +64,8 @@ static int format_record(buf *b, const record *r)
         return -1;
     if (r->reassembled && buf_puts_lit(b, ",\"reassembled\":true") != 0)
         return -1;
-    if (r->joined && buf_printf(b, ",\"joined\":true,\"lines\":%u", r->line_count) != 0)
+    if (r->joined &&
+        buf_printf(b, ",\"joined\":true,\"lines\":%u", record_origin_of(r).line_count) != 0)
         return -1;
 
     if (r->field_count) {

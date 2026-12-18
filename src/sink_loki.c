@@ -14,7 +14,7 @@
 static constexpr int LOKI_MAX_STREAMS       = 64;
 static constexpr int LOKI_LABELS_MAX        = 512;
 
-static constexpr unsigned LOKI_ENTRY_OVERHEAD = 1280;
+static constexpr unsigned LOKI_ENTRY_OVERHEAD = 1336;
 
 static constexpr unsigned LOKI_PAIR_FRAMING = 8;
 
@@ -525,7 +525,7 @@ static void batch_settle(loki_sink *ls, uint32_t n)
 
 static uint64_t entry_estimate(const loki_sink *ls, const record *r)
 {
-    uint64_t est = sizeof(*r) + r->msg_len + LOKI_ENTRY_OVERHEAD;
+    uint64_t est = (uint64_t)r->msg_len + LOKI_ENTRY_OVERHEAD;
     est += record_field_data_bytes(r) + (uint64_t)r->field_count * LOKI_PAIR_FRAMING;
     if (ls->structured_metadata)
         est += r->src->fields_len + (uint64_t)r->src->field_count * LOKI_PAIR_FRAMING;
@@ -825,7 +825,7 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r)
         return false;
     if (r->joined) {
         char lines[16];
-        int  n = snprintf(lines, sizeof(lines), "%u", r->line_count);
+        int  n = snprintf(lines, sizeof(lines), "%u", record_origin_of(r).line_count);
         if (n < 0 || !put_metadata_raw_to(w, "" RECORD_MARK_JOINED,
                                           sizeof(RECORD_MARK_JOINED) - 1, lines, (size_t)n))
             return false;

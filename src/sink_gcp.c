@@ -417,7 +417,7 @@ static unsigned entry_markers(const record *r, bool cut, gcp_marker *out)
     }
     if (r->joined) {
         out[n].key = RECORD_MARK_JOINED;
-        snprintf(out[n].val, sizeof(out[n].val), "%u", r->line_count);
+        snprintf(out[n].val, sizeof(out[n].val), "%u", record_origin_of(r).line_count);
         n++;
     }
     return n;
@@ -843,9 +843,10 @@ static size_t build_insert_id(gcp_sink *gs, char *id, size_t cap, const record *
 
     size_t n = gs->iid_prefix_len;
     memcpy(id, gs->iid_prefix, n);
-    n += hex64_put(id + n, r->stamp);
+    record_origin origin = record_origin_of(r);
+    n += hex64_put(id + n, origin.stamp);
     id[n++] = '-';
-    return n + u64_decimal(id + n, (uint64_t)r->end_offset);
+    return n + u64_decimal(id + n, origin.end_offset);
 }
 
 static int encode_insert_id(gcp_sink *gs, buf *b, const record *r)
