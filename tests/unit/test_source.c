@@ -663,6 +663,203 @@ static void test_record_extended_sizes_and_sequences(void)
     source_release(s);
 }
 
+// Vary the payload through every alignment and the page cutoff, crossing
+// the wide-sequence boundary with both kinds of allocation still in use.
+static void test_record_page_handoff(void)
+{
+    enum { N = 256 };
+    uint64_t before = record_live_bytes();
+    source *s = make_source(N * 2);
+    s->ring_head = s->ring_tail = RECORD_WIDE_SEQ - 37;
+    record_keys *keys = nullptr;
+    log_field fields[] = { { "worker", 6, "pool-1", 6 }, { "logger", 6, "app", 3 } };
+    char msg[RECORD_PREFIX + N], out[sizeof(msg)];
+    for (size_t i = 0; i < sizeof(msg); i++)
+        msg[i] = (char)(i * 13);
+    record_spec spec = { .src = s, .msg = msg, .allow_compact = true, .line_count = 2,
+                         .fields = fields, .field_count = _Countof(fields) };
+    rqueue q;
+    CHECK(rqueue_init(&q, N * 2, UINT64_MAX));
+    uint64_t queued = 0;
+    for (size_t i = 0; i < N; i++) {
+        spec.msg_len = RECORD_PREFIX + i;
+        spec.end_offset = i + 1;
+        CHECK(source_track(s, spec.end_offset, &spec.seq));
+        record *r = record_new_cached(&spec, &keys);
+        CHECK(r && record_prefix_len(r) == RECORD_PREFIX);
+        CHECK(rqueue_push(&q, r));
+        queued += record_footprint(r);
+        CHECK_U64(rqueue_bytes(&q), queued);
+    }
+    CHECK(s->record_page != nullptr);
+    record_keys_release(keys);
+    record *rows[N];
+    for (size_t i = 0; i < N; i++) {
+        record *r = rqueue_peek(&q);
+        record_ref(r);
+        CHECK(rqueue_pop_for_handoff(&q) == nullptr);
+        CHECK(rqueue_peek(&q) == r);
+        record_release(r);
+        queued -= record_footprint(r);
+        rows[i] = i % 3 ? rqueue_pop_for_handoff(&q) : rqueue_pop(&q);
+        CHECK(rows[i] && record_prefix_len(rows[i]) == (i % 3 ? 0 : RECORD_PREFIX));
+        if (i % 3 && rows[i])
+            CHECK(!rows[i]->paged);
+        CHECK_U64(rqueue_bytes(&q), queued);
+    }
+    rqueue_free(&q);
+    // Keep the first sequence outstanding while returning later pages
+    // and their neighboring standalone records in a different order.
+    for (size_t k = N; k > 0; k--) {
+        size_t i = ((k - 1) * 73) % N;
+        record *r = rows[i];
+        CHECK_U64(record_message_len(r), RECORD_PREFIX + i);
+        record_write_message(out, r);
+        CHECK(!memcmp(out, msg, RECORD_PREFIX + i));
+        CHECK_U64(record_origin_of(r).end_offset, i + 1);
+        CHECK_U64(record_field_data_bytes(r), 21);
+        CHECK_U64(s->safe_offset, 0);
+        record_release(r);
+    }
+    CHECK_U64(s->safe_offset, N);
+    CHECK(s->record_page == nullptr);
+    CHECK_U64(s->refs, 1);
+    CHECK_U64(record_live_bytes(), before);
+    source_release(s);
+}
+
+static void test_record_page_plain(void)
+{
+    enum { N = 512 };
+    uint64_t before = record_live_bytes();
+    source *s = make_source(N * 2);
+    char msg[256];
+    record *rows[N];
+    record_spec spec = { .src = s, .msg = msg };
+    for (size_t i = 0; i < N; i++) {
+        spec.allow_compact = i < sizeof(msg) || i % 2;
+        spec.msg_len = i % sizeof(msg);
+        memset(msg, (int)i, spec.msg_len);
+        spec.end_offset = i + 1;
+        CHECK(source_track(s, spec.end_offset, &spec.seq));
+        record *r = rows[i] = record_new(&spec);
+        CHECK(r != nullptr);
+        if (!r)
+            continue;
+        CHECK(r->paged == (spec.allow_compact && i >= 31 && record_footprint(r) <= 240));
+        // Exercise the page flag and refcount together. An unprefixed
+        // message can be handed to the next sink without expanding it.
+        for (unsigned j = 0; j < ROUTE_MAX_SINKS; j++)
+            record_ref(r);
+        CHECK_U64(r->refs, ROUTE_MAX_SINKS + 1);
+        CHECK(record_for_handoff(r) == r);
+        for (unsigned j = 0; j < ROUTE_MAX_SINKS; j++)
+            record_release(r);
+    }
+    for (size_t i = N; i-- > 0;) {
+        record *r = rows[i];
+        if (!r)
+            continue;
+        memset(msg, (int)i, sizeof(msg));
+        CHECK_U64(r->refs, 1);
+        CHECK_U64(r->msg_len, i % sizeof(msg));
+        CHECK(!memcmp(r->msg, msg, r->msg_len));
+        CHECK_U64(record_origin_of(r).end_offset, i + 1);
+        record_release(r);
+    }
+    CHECK(s->record_page == nullptr);
+    CHECK_U64(s->safe_offset, N);
+    CHECK_U64(record_live_bytes(), before);
+    source_release(s);
+}
+
+static void test_record_pages_outlive_sources(void)
+{
+    enum { N = 89 };
+    uint64_t before = record_live_bytes();
+    source *src[] = { make_source(8), make_source(8) };
+    record *rows[2][N] = {};
+    char msg[202];
+    log_field field = { "k", 1, "v", 1 };
+    record_spec spec = { .msg = msg, .msg_len = sizeof(msg), .fields = &field,
+                         .field_count = 1, .allow_compact = true };
+    for (size_t i = 0; i < N; i++) {
+        for (size_t j = 0; j < _Countof(src); j++) {
+            spec.src = src[j];
+            memset(msg, (int)(2 * i + j), sizeof(msg));
+            rows[j][i] = record_new(&spec);
+            CHECK(rows[j][i] != nullptr);
+        }
+    }
+    CHECK(src[0]->record_page && src[1]->record_page);
+    CHECK(src[0]->record_page != src[1]->record_page);
+    // Drop both file owners. Drain the first source newest-first so
+    // that an older page outlives the one which was still accepting rows.
+    source_release(src[0]);
+    source_release(src[1]);
+    for (size_t k = 0; k < N; k++) {
+        for (size_t j = 0; j < _Countof(src); j++) {
+            size_t i = j ? k : N - 1 - k;
+            record *r = rows[j][i];
+            if (r) {
+                memset(msg, (int)(2 * i + j), sizeof(msg));
+                CHECK_U64(r->src->refs, N - k);
+                CHECK(r->msg_len == sizeof(msg) && !memcmp(r->msg, msg, sizeof(msg)));
+                record_abandon(r);
+            }
+        }
+    }
+    CHECK_U64(record_live_bytes(), before);
+}
+
+static void test_record_page_pressure(void)
+{
+    enum { N = 12000 };
+    static record *rows[N];
+    uint64_t before = record_live_bytes();
+    char msg[202];
+    memset(msg, 'x', sizeof(msg));
+    log_field field = { "k", 1, "v", 1 };
+    for (unsigned cache = 0; cache <= 1; cache++) {
+        CHECK(record_cache_use(cache != 0));
+        source *s = make_source(8);
+        record_spec spec = { .src = s, .msg = msg, .msg_len = sizeof(msg),
+                             .fields = &field, .field_count = 1, .allow_compact = true };
+        size_t pages = 0;
+        for (size_t i = 0; i < N; i++) {
+            struct record_page *prev = s->record_page;
+            rows[i] = record_new(&spec);
+            CHECK(rows[i] != nullptr);
+            pages += s->record_page != prev;
+        }
+        CHECK(pages > 1 && pages <= 1024);
+        CHECK_U64(record_live_count(), N);
+        CHECK_U64(record_live_bytes(), before + N * record_footprint(rows[0]));
+        // Pin a sparse subset, including records from older pages. A
+        // quiet source must not retain an open page after its last drop.
+        for (size_t i = 0; i < N; i++)
+            if (i % 8)
+                record_abandon(rows[i]);
+        record_cache_trim();
+        record_cache_trim();
+        CHECK_U64(record_cache_bytes(), 0);
+        for (size_t i = 0; i < N; i += 8) {
+            CHECK_U64(rows[i]->msg_len, sizeof(msg));
+            CHECK(!memcmp(rows[i]->msg, msg, sizeof(msg)));
+            record_abandon(rows[i]);
+        }
+        CHECK(s->record_page == nullptr);
+        CHECK_U64(s->refs, 1);
+        CHECK_U64(record_live_bytes(), before);
+        source_release(s);
+    }
+#if defined(__GLIBC__)
+    CHECK(record_cache_use(false));
+#else
+    CHECK(record_cache_use(true));
+#endif
+}
+
 static record *cached_record(source *s, size_t len, char fill)
 {
     static char msg[6000];
@@ -1815,21 +2012,24 @@ static void test_logfmt_tagged_layouts(void)
     record *rows[9] = { 0 };
     const char *tags[_Countof(rows)] = { 0 };
     char input[512], expected[_Countof(rows)][sizeof(input)];
-    log_field fields[30];
+    log_field fields[32];
+    const size_t field_bytes = 32 * 3 + 28 * 8 + 8;
     record_spec spec = { .src = s, .layout = RECORD_KEYS_LOGFMT, .allow_compact = true,
                          .keys_plain = true, .msg = input, .fields = fields,
                          .field_count = _Countof(fields), .stamp_ns = 17, .line_count = 3 };
-    // Thirty initial columns leave exactly two slots for tag rows. Cycle
-    // quotes, then widths, then return to the original while both slots
-    // are still occupied. One normally constant column changes once.
+    // Thirty nonempty columns leave two slots for tag rows. Vary quotes
+    // (including bit 31), then widths, then return to the original while
+    // both slots are occupied. One normally constant column changes once.
     for (unsigned j = 0; j < _Countof(rows); j++) {
         bool shifted = j == 4 || j == 5;
         size_t used = (size_t)snprintf(input, sizeof(input),
             j == 3 ? "k00=%0*u k01=\"%0*u\"" : "k00=\"%0*u\" k01=%0*u",
             shifted ? 3 : 4, j, shifted ? 5 : 4, j + 10);
-        for (unsigned i = 2; i < _Countof(fields); i++)
+        for (unsigned i = 2; i < 30; i++)
             used += (size_t)snprintf(input + used, sizeof(input) - used, " k%02u=%s%02u",
                                      i, i == 2 && j == 7 ? "except" : "shared", i);
+        used += (size_t)snprintf(input + used, sizeof(input) - used, "%s",
+                                 j == 3 ? " k30=\"\" k31=" : " k30= k31=\"\"");
         memcpy(expected[j], input, used + 1);
         logfmt_summary info;
         for (unsigned i = 0; i < 160; i++)
@@ -1847,6 +2047,8 @@ static void test_logfmt_tagged_layouts(void)
         record_fields_begin(rows[j], &it);
         bool tagged = j == 2 || j == 3 || j == 6 || j == 8;
         CHECK((it.values != nullptr) == tagged);
+        CHECK_U64(rows[j]->msg_len, (tagged ? 1u : 2u) * sizeof(uint32_t));
+        CHECK_U64(record_field_data_bytes(rows[j]), field_bytes);
         if (tagged) {
             tags[j] = it.p;
             CHECK_U64(record_blob_len(rows[j]), 1 + 8);
@@ -1868,7 +2070,7 @@ static void test_logfmt_tagged_layouts(void)
         CHECK(full != nullptr);
         if (full)
             r = full;
-        CHECK_U64(record_field_data_bytes(r), 30 * 3 + 28 * 8 + 8);
+        CHECK_U64(record_field_data_bytes(r), field_bytes);
         CHECK_U64(record_origin_of(r).end_offset, 100 + j);
         CHECK_U64(record_origin_of(r).line_count, 3);
         CHECK_U64(record_origin_of(r).stamp, record_stamp(17));
@@ -2495,20 +2697,22 @@ static void test_record_shared_value_rows(void)
     source_release(b);
 }
 
-static void test_record_short_values(void)
+static void test_record_packed_value_lengths(void)
 {
     uint64_t before = record_live_bytes();
     source *s = make_source(8);
-    char value[12];
+    // Two length bytes and a three-byte status leave this much space.
+    // Put the varying value first so long ones cannot use a shared tail.
+    char value[RECORD_ROW_BYTES - 5];
     log_field fields[] = {
-        { "response_code", 13, "200", 3 },
         { "duration", 8, value, 0 },
+        { "response_code", 13, "200", 3 },
     };
     record_spec spec = { .src = s, .msg = "ok", .msg_len = 2,
                          .fields = fields, .field_count = _Countof(fields) };
-    // Include the last inline size and both sides of the word boundaries.
+    // Change every byte, including positions outside the row hash.
     for (uint32_t len = 0; len <= sizeof(value); len++) {
-        fields[1].val_len = len;
+        fields[0].val_len = len;
         for (uint32_t at = 0; at <= len; at++) {
             record_keys *keys = nullptr;
             record *rows[3];
@@ -2537,13 +2741,13 @@ static void test_record_short_values(void)
                 log_field f;
                 record_fields_begin(r, &it);
                 CHECK(record_field_next(&it, &f));
-                CHECK_MEM(f.val, f.val_len, "200");
-                CHECK(record_field_next(&it, &f));
                 CHECK_MEM(f.key, f.key_len, "duration");
                 memset(value, '1', len);
                 if (i == 1 && at < len)
                     value[at] = '\0';
                 CHECK(f.val_len == len && !memcmp(f.val, value, len));
+                CHECK(record_field_next(&it, &f));
+                CHECK_MEM(f.val, f.val_len, "200");
                 CHECK(!record_field_next(&it, &f));
                 record_release(r);
             }
@@ -3190,6 +3394,10 @@ void suite_source(void)
     test_run("record/extended-sizes-and-sequences", test_record_extended_sizes_and_sequences);
     test_run("record/ids-during-handoff", test_record_ids_during_handoff);
     test_run("record/cache", test_record_cache_keeps_blocks_for_the_next);
+    test_run("record/page-handoff", test_record_page_handoff);
+    test_run("record/page-plain", test_record_page_plain);
+    test_run("record/page-source-lifetime", test_record_pages_outlive_sources);
+    test_run("record/page-pressure", test_record_page_pressure);
     test_run("source/a-program-is-made-again-for-its-own-pod",
              test_a_program_is_made_again_for_its_own_pod);
     test_run("source/workload-survives-deleted-pod", test_workload_survives_a_deleted_pod);
@@ -3221,7 +3429,7 @@ void suite_source(void)
     test_run("record/sources-hold-queued-field-names", test_sources_hold_their_queued_field_names);
     test_run("record/shared-last-value", test_record_shared_last_value);
     test_run("record/shared-value-rows", test_record_shared_value_rows);
-    test_run("record/short-values", test_record_short_values);
+    test_run("record/packed-value-lengths", test_record_packed_value_lengths);
     test_run("record/variable-prefix", test_record_variable_prefix);
     test_run("record/interleaved-prefixes", test_record_interleaved_prefixes);
     test_run("record/rows-with-short-last-values", test_record_rows_with_short_last_values);

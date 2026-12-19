@@ -77,6 +77,7 @@ struct source {
 
     uint32_t            key_users;
     struct record_keys *field_keys;
+    struct record_page *record_page;
 
     pod_identity pod;
 

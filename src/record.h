@@ -108,7 +108,8 @@ typedef struct {
     uint32_t     extra : 8;
     uint32_t     read_ms;
     uint32_t     msg_len; // Inline bytes only. Loki uses record_message_len for the complete line.
-    uint8_t      refs;
+    uint8_t      refs : 7;
+    bool         paged : 1;
     uint8_t      field_count;
     log_stream   stream : 1;
     log_severity severity : 3;
@@ -213,7 +214,9 @@ static inline bool record_indexed(const record *r)
 }
 
 // Shared names always have byte-sized lengths. This otherwise unused
-// combination stores the original line length and quote bits in msg.
+// combination packs the line and field data lengths into the first
+// word of msg. Only records without a shared tag row store a second
+// word with the quote mask.
 static inline bool record_compact_logfmt(const record *r)
 {
     return r->shared_keys && r->field_width == FIELD_WIDTH_16;
@@ -240,7 +243,7 @@ static inline size_t record_prefix_len(const record *r)
 static inline size_t record_message_len(const record *r)
 {
     if (record_compact_logfmt(r))
-        return load_u32(r->msg);
+        return load_u32(r->msg) & UINT16_MAX;
     return (size_t)r->msg_len + record_prefix_len(r);
 }
 
@@ -324,13 +327,26 @@ static inline uint16_t record_key_length_bit(size_t len)
     return (uint16_t)(1u << (len & 15u));
 }
 
-static inline size_t record_field_data_bytes(const record *r)
+[[gnu::always_inline]] static inline size_t record_field_data_bytes(const record *r)
 {
+    if (!r->field_count)
+        return 0;
     if (record_fields_in_message(r))
         return load_u32(record_blob(r));
+    if (record_compact_logfmt(r))
+        return load_u32(r->msg) >> 16;
     if (r->shared_keys)
         return record_blob_len(r) + record_shared_bytes(r) - r->field_count;
     return record_blob_len(r) - 2u * r->field_width * r->field_count;
+}
+
+// Call before advancing a compact logfmt iterator. In a shared row
+// the quote mask immediately precedes the length and column tags.
+static inline uint32_t record_logfmt_quotes(const record *r, const record_field_iter *it)
+{
+    if (it->values)
+        return load_u32(it->p - sizeof(uint32_t));
+    return load_u32(r->msg + sizeof(uint32_t));
 }
 
 void record_fields_begin(const record *r, record_field_iter *it);

@@ -904,11 +904,10 @@ static inline void write_both(char *restrict a, char *restrict b, const char *sr
 
 static char *write_logfmt_entry(char *line, char *p, const record *r, push_metadata *memo, size_t len)
 {
-    uint32_t quotes = load_u32(r->msg + sizeof(uint32_t));
     record_field_iter it;
     record_fields_begin(r, &it);
     if (!it.values || len > sizeof(memo->logfmt.data))
-        return write_logfmt_fields(line, p, quotes, it, nullptr);
+        return write_logfmt_fields(line, p, record_logfmt_quotes(r, &it), it, nullptr);
 
     // With shared tags the keys, quotes, lengths and shared values are
     // identical. Replace each inline value in both copies of the event.
@@ -916,7 +915,7 @@ static char *write_logfmt_entry(char *line, char *p, const record *r, push_metad
     if (it.p != memo->layout) {
         memo->layout = it.p;
         t->count = 0;
-        p = write_logfmt_fields(line, p, quotes, it, t);
+        p = write_logfmt_fields(line, p, record_logfmt_quotes(r, &it), it, t);
         memcpy(t->data, line, len);
         return p;
     }

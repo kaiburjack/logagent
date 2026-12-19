@@ -33,16 +33,11 @@ static constexpr size_t   CACHE_CLASSES = sizeof(CLASS_UNITS) / sizeof(CLASS_UNI
 static constexpr size_t   CACHE_MAX     = 16u * 255u - 4u;
 static constexpr uint64_t CACHE_KEEP    = 256u * 1024u;
 
-typedef struct {
-    void    *head;
-    uint32_t count;
-} cache_class;
-
-static cache_class g_cache[CACHE_CLASSES];
-static uint64_t    g_cached;
-static uint64_t    g_held;
-static uint64_t    g_most[2];
-static size_t      g_drop_at;
+static void    *g_cache[CACHE_CLASSES];
+static uint64_t g_cached;
+static uint64_t g_held;
+static uint64_t g_most[2];
+static size_t   g_drop_at;
 #if defined(__GLIBC__)
 static bool g_cache_on = false;
 #else
@@ -68,31 +63,27 @@ static size_t class_of(size_t n)
     return cls;
 }
 
-static uint64_t cache_room(void)
-{
-    uint64_t most = g_most[0] > g_most[1] ? g_most[0] : g_most[1];
-    uint64_t room = most > g_held ? most - g_held : 0;
-    return room < CACHE_KEEP ? room : CACHE_KEEP;
-}
-
 static void *class_pop(size_t cls)
 {
-    cache_class *c = &g_cache[cls];
-    void        *p = c->head;
+    void *p = g_cache[cls];
 #if defined(RECORD_ASAN)
     ASAN_UNPOISON_MEMORY_REGION(p, class_size(cls));
 #endif
-    memcpy(&c->head, p, sizeof(c->head));
-    c->count--;
+    memcpy(&g_cache[cls], p, sizeof(g_cache[cls]));
     g_cached -= class_size(cls);
     return p;
 }
 
-static void cache_fit(uint64_t room)
+// Recycling moves bytes between held and cached without changing their
+// sum. Only fresh allocations and a lower high-water mark can shrink
+// the budget. The separate CACHE_KEEP limit applies on return.
+static void cache_fit(void)
 {
+    uint64_t most = g_most[0] > g_most[1] ? g_most[0] : g_most[1];
+    uint64_t room = most - g_held;
     for (size_t tried = 0; g_cached > room && tried < CACHE_CLASSES;) {
         size_t cls = g_drop_at;
-        if (g_cache[cls].count) {
+        if (g_cache[cls]) {
             free(class_pop(cls));
             tried = 0;
         } else {
@@ -106,16 +97,18 @@ static void *block_take(size_t n)
 {
     if (!g_cache_on)
         return malloc(n);
-    bool   kept = n <= CACHE_MAX;
-    size_t cls  = kept ? class_of(n) : 0;
-    size_t size = kept ? class_size(cls) : n;
-    void  *p    = kept && g_cache[cls].count ? class_pop(cls) : malloc(size);
+    bool   kept  = n <= CACHE_MAX;
+    size_t cls   = kept ? class_of(n) : 0;
+    size_t size  = kept ? class_size(cls) : n;
+    bool   reuse = kept && g_cache[cls];
+    void  *p     = reuse ? class_pop(cls) : malloc(size);
     if (!p)
         return nullptr;
     g_held += size;
     if (g_held > g_most[0])
         g_most[0] = g_held;
-    cache_fit(cache_room());
+    if (!reuse)
+        cache_fit();
     return p;
 }
 
@@ -129,25 +122,114 @@ static void block_give(void *p, size_t n)
     size_t cls  = kept ? class_of(n) : 0;
     size_t size = kept ? class_size(cls) : n;
     g_held -= size;
-    if (!kept || g_cached + size > cache_room()) {
+    if (!kept || g_cached + size > CACHE_KEEP) {
         free(p);
         return;
     }
-    cache_class *c = &g_cache[cls];
-    memcpy(p, &c->head, sizeof(c->head));
-    c->head = p;
-    c->count++;
+    memcpy(p, &g_cache[cls], sizeof(g_cache[cls]));
+    g_cache[cls] = p;
     g_cached += size;
 #if defined(RECORD_ASAN)
     ASAN_POISON_MEMORY_REGION(p, size);
 #endif
 }
 
+// Pack small records from a busy Loki source into the same
+// block. Each record still owns a source reference. The last one out
+// returns the block, regardless of send order, retries or sink changes.
+typedef struct record_page {
+    uint32_t live;
+    uint32_t next;
+} record_page;
+
+static constexpr size_t SLOT_ALIGN = 8;
+static constexpr size_t PAGE_BYTES = 16u * 127u - SLOT_ALIGN;
+static constexpr size_t PAGE_LIMIT = 1024;
+static constexpr size_t PAGE_RECORD_MAX = 240;
+static_assert(sizeof(record_page) == SLOT_ALIGN && alignof(record) <= SLOT_ALIGN);
+static_assert(PAGE_BYTES <= SLOT_ALIGN * (UINT8_MAX + 1u));
+static_assert(sizeof(record_page) + PAGE_RECORD_MAX < PAGE_BYTES);
+static size_t page_count;
+
+// A paged record has one extra byte after its payload for the offset
+// back to the page, measured in units of SLOT_ALIGN.
+static size_t slot_bytes(size_t n)
+{
+    return (n + SLOT_ALIGN) & ~(SLOT_ALIGN - 1);
+}
+
+static record_page *new_page(source *src)
+{
+    // Stop opening pages if a few outstanding records pin older ones.
+    if (page_count == PAGE_LIMIT || page_count * PAGE_BYTES > g_live_bytes + 64u * 1024u)
+        return nullptr;
+    record_page *p = block_take(PAGE_BYTES);
+    if (!p)
+        return nullptr;
+    p->live = 0;
+    p->next = sizeof(*p);
+#if defined(RECORD_ASAN)
+    ASAN_POISON_MEMORY_REGION((char *)p + sizeof(*p), PAGE_BYTES - sizeof(*p));
+#endif
+    page_count++;
+    src->record_page = p;
+    return p;
+}
+
+static record *record_take(size_t n, source *src, bool *paged)
+{
+    *paged = false;
+    if (src && n <= PAGE_RECORD_MAX && src->refs >= 32) {
+        record_page *p = src->record_page;
+        if (!p || p->next + n >= PAGE_BYTES)
+            p = new_page(src);
+        if (p) {
+            uint8_t *data = (uint8_t *)p + p->next;
+#if defined(RECORD_ASAN)
+            ASAN_UNPOISON_MEMORY_REGION(data, n + 1);
+#endif
+            *paged = true;
+            data[n] = (uint8_t)(p->next / SLOT_ALIGN);
+#if defined(RECORD_ASAN)
+            ASAN_POISON_MEMORY_REGION(data + n, slot_bytes(n) - n);
+#endif
+            p->next += (uint32_t)slot_bytes(n);
+            p->live++;
+            return (record *)(void *)data;
+        }
+    }
+    return block_take(n);
+}
+
+static void record_give(record *r, size_t n)
+{
+    if (!r->paged) {
+        block_give(r, n);
+        return;
+    }
+    uint8_t *data = (uint8_t *)r;
+#if defined(RECORD_ASAN)
+    ASAN_UNPOISON_MEMORY_REGION(data + n, 1);
+#endif
+    unsigned slot = data[n];
+    source      *src = r->src;
+    record_page *p   = (record_page *)(void *)(data - slot * SLOT_ALIGN);
+#if defined(RECORD_ASAN)
+    ASAN_POISON_MEMORY_REGION(data, slot_bytes(n));
+#endif
+    if (--p->live == 0) {
+        if (p == src->record_page)
+            src->record_page = nullptr;
+        page_count--;
+        block_give(p, PAGE_BYTES);
+    }
+}
+
 void record_cache_trim(void)
 {
     g_most[1] = g_most[0];
     g_most[0] = g_held;
-    cache_fit(cache_room());
+    cache_fit();
 }
 
 uint64_t record_cache_bytes(void)
@@ -159,9 +241,8 @@ bool record_cache_use(bool on)
 {
     if (g_live_count)
         return false;
-    g_most[0] = g_most[1] = 0;
-    cache_fit(0);
-    g_held     = 0;
+    g_most[0] = g_most[1] = g_held = 0;
+    cache_fit();
     g_cache_on = on;
     return true;
 }
@@ -337,7 +418,9 @@ static void store_message_fields(char *p, const record_spec *spec, uint32_t byte
     }
 }
 
-static_assert(32 * RECORD_SHORT_PAIR_MAX <= UINT16_MAX);
+// Both the key/value bytes and the complete line (including '=', quotes
+// and spaces) fit in one 16-bit length each.
+static_assert(32 * (RECORD_SHORT_PAIR_MAX + 4) <= UINT16_MAX);
 
 // For a single Loki owner the line can be assembled at encode time.
 // Check every byte outside the spans, including the final delimiter.
@@ -545,18 +628,7 @@ static bool try_row(record_keys *keys)
 
 static bool row_matches(const record_value_row *row, const char *data, size_t len)
 {
-    if (row->len != len)
-        return false;
-    if (len < 8)
-        return load_u32(row->data) == load_u32(data) &&
-               load_u32(row->data + len - 4) == load_u32(data + len - 4);
-    if (len < 16)
-        return load_u64(row->data) == load_u64(data) &&
-               load_u64(row->data + len - 8) == load_u64(data + len - 8);
-    if (len <= 32)
-        return memcmp(row->data, data, 16) == 0 &&
-               memcmp(row->data + len - 16, data + len - 16, 16) == 0;
-    return memcmp(row->data, data, len) == 0;
+    return row->len == len && mem_eq(row->data, data, len);
 }
 
 // Compact logfmt can have a different request ID on every line but the
@@ -797,6 +869,7 @@ record *record_new(const record_spec *spec)
     uint32_t     quotes       = 0;
     record_keys *keys         = count ? size_fields(spec, cache, &width, &blob, &quotes) : nullptr;
     bool         compact      = keys && width == FIELD_WIDTH_16;
+    size_t       field_bytes  = blob;
     bool         shared_tail  = keys && share_tail(keys, &spec->fields[count - 1]);
     uint32_t     bytes_in_msg = 0;
     if (keys) {
@@ -863,11 +936,12 @@ record *record_new(const record_spec *spec)
     size_t extra    = blob + (origin ? sizeof(record_origin) : 0) + (wide_seq ? sizeof(uint64_t) : 0);
     if (extra >= UINT8_MAX)
         extra += sizeof(uint32_t);
-    size_t inline_len = compact ? 2 * sizeof(uint32_t) : spec->msg_len - prefix;
+    size_t inline_len = compact ? (column_tag ? 1u : 2u) * sizeof(uint32_t) : spec->msg_len - prefix;
     size_t footprint = sizeof(record) + inline_len + extra;
     if (footprint + prefix > UINT32_MAX)
         return nullptr;
-    record *r = block_take(footprint);
+    bool paged;
+    record *r = record_take(footprint, spec->allow_compact ? src : nullptr, &paged);
     if (!r)
         return nullptr;
 
@@ -879,6 +953,7 @@ record *record_new(const record_spec *spec)
     r->msg_len         = (uint32_t)inline_len;
     r->has_origin      = origin;
     r->refs            = 1;
+    r->paged           = paged;
     r->field_count     = (uint8_t)count;
     r->stream          = spec->stream;
     r->severity        = spec->severity;
@@ -899,8 +974,10 @@ record *record_new(const record_spec *spec)
     }
 
     if (compact) {
-        uint32_t line[] = { (uint32_t)spec->msg_len, quotes };
-        memcpy(r->msg, line, sizeof(line));
+        uint32_t lengths = (uint32_t)spec->msg_len | ((uint32_t)field_bytes << 16);
+        memcpy(r->msg, &lengths, sizeof(lengths));
+        if (!column_tag)
+            memcpy(r->msg + sizeof(lengths), &quotes, sizeof(quotes));
     } else {
         record_copy_message(r->msg, prefix ? spec->msg + prefix : spec->msg, r->msg_len);
     }
@@ -996,9 +1073,9 @@ static inline void shared_begin(const record *r, record_field_iter *it)
 void record_write_message(char *out, const record *r)
 {
     if (record_compact_logfmt(r)) {
-        uint32_t quotes = load_u32(r->msg + sizeof(uint32_t));
         record_field_iter it;
         shared_begin(r, &it);
+        uint32_t quotes = record_logfmt_quotes(r, &it);
         log_field f;
         while (record_shared_next(&it, &f)) {
             mem_copy(out, f.key, f.key_len);
@@ -1056,6 +1133,7 @@ record *record_for_handoff(record *r)
     if (!full)
         return nullptr;
     *full = *r;
+    full->paged = false;
     full->msg_len = (uint32_t)len;
     record_write_message(full->msg, r);
     memcpy(full->msg + len, r->msg + r->msg_len, record_extra(r));
@@ -1066,7 +1144,7 @@ record *record_for_handoff(record *r)
         full->msg[full->msg_len] = (char)record_value_index(r);
     }
     g_live_bytes += extra;
-    block_give(r, bytes);
+    record_give(r, bytes);
     return full;
 }
 
@@ -1137,10 +1215,11 @@ static void record_drop(record *r, bool settle)
                 free(keys);
         }
     }
-    source_release(r->src);
+    source *src = r->src;
     g_live_bytes -= footprint;
     g_live_count--;
-    block_give(r, footprint);
+    record_give(r, footprint);
+    source_release(src);
 }
 
 void record_release(record *r)

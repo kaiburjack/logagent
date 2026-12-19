@@ -12,7 +12,7 @@
 #include "redact.h"
 
 static_assert(PARSE_MAX_FIELDS <= UINT8_MAX, "record field count fits in a byte");
-static_assert(CONFIG_MAX_SINKS + 1 <= UINT8_MAX, "record references fit in a byte");
+static_assert(CONFIG_MAX_SINKS + 1 <= (UINT8_MAX >> 1), "record references fit in seven bits");
 
 enum {
     PM_EMITTED,
