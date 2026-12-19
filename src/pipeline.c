@@ -1374,6 +1374,7 @@ bool pipeline_emit(void *ud, const entry *e)
     uint32_t edited = 0;
     if (p->edits && p->edits->count) {
         pl.layout = RECORD_KEYS_DYNAMIC;
+        pl.logfmt_layout_id = 0;
         uint16_t         steps;
         const cond_insn *edit_plan = edits_for(p, e->src, &steps);
         if (steps > 1)
@@ -1476,6 +1477,7 @@ bool pipeline_emit(void *ud, const entry *e)
         // Only a single owner can expand the record on a sink replacement.
         .allow_compact = (sinks & p->compact_sinks) && !(sinks & (sinks - 1)),
         .layout      = pl.layout,
+        .logfmt_layout_id = masked || pl.lift_incomplete ? 0 : pl.logfmt_layout_id,
         .line_count  = e->line_count,
         .fields      = pl.fields,
         .field_count = pl.field_count,

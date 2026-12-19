@@ -142,11 +142,14 @@ typedef struct {
     bool         lift_incomplete;
     bool         keys_plain;
     bool         allow_compact;
-    uint32_t     line_count;
 
     record_layout    layout;
-    const log_field *fields;
+    uint32_t         line_count;
     uint32_t         field_count;
+    const log_field *fields;
+    // Only valid for the original complete logfmt line and its unmodified
+    // fields. Leave zero when the encoder must validate their positions.
+    uint64_t         logfmt_layout_id;
 } record_spec;
 
 static inline uint32_t record_stamp(uint64_t ns)
@@ -304,6 +307,9 @@ typedef struct {
     const char  *end;
     const char  *keys; // Key table, or the message base for borrowed spans.
     const record_value_row *columns;
+    // Non-null when p..end is an immutable row of length and column
+    // tags. Only the values that differ between records are inline.
+    const char  *values;
     record_width width;
 } record_field_iter;
 
@@ -341,6 +347,9 @@ static inline bool record_shared_next(record_field_iter *it, log_field *out)
         const record_value_row *v = &it->columns[out->val_len - RECORD_VALUE_REF];
         out->val = v->data;
         out->val_len = v->len;
+    } else if (it->values) {
+        out->val = it->values;
+        it->values += out->val_len;
     } else if (it->p == it->end && out->val_len) {
         out->val = it->keys;
     } else {

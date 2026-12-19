@@ -191,6 +191,12 @@ struct record_keys {
     bool          sampled;
     uint8_t       alternates;
     uint32_t      columns;
+    uint64_t      logfmt_layout_id;
+    uint32_t      logfmt_quotes;
+    uint32_t      changed_columns;
+    uint32_t      tag_rows;
+    uint16_t      logfmt_bytes;
+    uint8_t       column_tag;
     char          names[512];
     record_value_row rows[RECORD_ROWS];
 };
@@ -221,6 +227,7 @@ static record_keys *learn_keys(record_keys **cache, const record_spec *spec)
             return nullptr;
         *cache = keys;
     }
+    keys->logfmt_layout_id = 0;
     keys->layout  = spec->layout;
     keys->count   = (uint8_t)spec->field_count;
     keys->bytes   = (uint16_t)(bytes - spec->field_count);
@@ -330,6 +337,8 @@ static void store_message_fields(char *p, const record_spec *spec, uint32_t byte
     }
 }
 
+static_assert(32 * RECORD_SHORT_PAIR_MAX <= UINT16_MAX);
+
 // For a single Loki owner the line can be assembled at encode time.
 // Check every byte outside the spans, including the final delimiter.
 // Escapes, redaction, clipped fields and extra whitespace fall back.
@@ -337,8 +346,17 @@ static record_keys *logfmt_values(const record_spec *spec, record_keys **cache,
                                   uint32_t *quotes, size_t *blob)
 {
     record_keys *keys = *cache;
-    if (keys && keys->sources && keys->count != spec->field_count)
-        return nullptr;
+    if (keys && keys->sources) {
+        if (keys->count != spec->field_count)
+            return nullptr;
+        // The scanner rechecked the same names, quotes and boundaries.
+        // Reuse only the sizes established by a successful full check.
+        if (spec->logfmt_layout_id && keys->logfmt_layout_id == spec->logfmt_layout_id) {
+            *quotes = keys->logfmt_quotes;
+            *blob = keys->logfmt_bytes;
+            return keys;
+        }
+    }
     const char *names = keys && keys->sources ? keys->names : nullptr;
     const char *at = spec->msg, *end = at + spec->msg_len;
     size_t bytes = 0;
@@ -375,6 +393,12 @@ static record_keys *logfmt_values(const record_spec *spec, record_keys **cache,
         return nullptr;
     if (!names && !(keys = learn_keys(cache, spec)))
         return nullptr;
+    if (spec->logfmt_layout_id) {
+        keys->logfmt_layout_id = spec->logfmt_layout_id;
+        keys->logfmt_quotes = mask;
+        keys->logfmt_bytes = (uint16_t)bytes;
+        keys->column_tag = 0;
+    }
     *quotes = mask;
     *blob = bytes;
     return keys;
@@ -444,6 +468,8 @@ static bool share_tail(record_keys *keys, const log_field *last)
         keys->row_min    = 6;
         keys->sampled    = false;
         keys->columns    = 0;
+        keys->tag_rows   = 0;
+        keys->column_tag = 0;
         keys->alternates = 0;
         memset(keys->prefix_len, 0, sizeof(keys->prefix_len));
         if (last->val_len < MIN_SHARED_TAIL || last->val_len > sizeof(keys->names) - used) {
@@ -521,47 +547,113 @@ static bool row_matches(const record_value_row *row, const char *data, size_t le
 
 // Compact logfmt can have a different request ID on every line but the
 // same service names and addresses. Use free row slots for those values.
-// A change stops further probes of that column. Its bytes remain intact
-// until all records drain. The final field already has share_tail.
-static size_t share_columns(record_keys *keys, const record_spec *spec)
+// An occasional exception (e.g. a 503) is stored inline. Stop comparing
+// a column after two consecutive mismatches, keeping its bytes intact
+// until all records drain.
+static size_t share_columns(record_keys *keys, const record_spec *spec, uint32_t *matches)
 {
     size_t saved = 0;
     if (!keys->sampled) {
         keys->sampled = true;
-        for (unsigned i = 0; i + 1 < spec->field_count; i++) {
+        unsigned count = spec->field_count - (keys->tail_len != 0);
+        for (unsigned i = 0; i < count; i++) {
             const log_field *f = &spec->fields[i];
             uint32_t bit = 1u << i;
-            if (f->val_len < 8 || f->val_len > ROW_BYTES || (keys->rows_used & bit))
+            if (!f->val_len || f->val_len > ROW_BYTES || (keys->rows_used & bit))
                 continue;
             keys->columns |= bit;
             saved += f->val_len;
             keys->rows[i].len = (uint8_t)f->val_len;
             mem_copy(keys->rows[i].data, f->val, f->val_len);
         }
+        *matches = keys->columns;
+        keys->changed_columns = 0;
         if (saved >= MIN_SHARED_COLUMNS)
             keys->rows_used |= keys->columns;
     } else {
+        uint32_t changed = 0;
         for (uint32_t bits = keys->columns; bits; bits &= bits - 1) {
             unsigned i = (unsigned)__builtin_ctz(bits);
             const log_field *f = &spec->fields[i];
             const record_value_row *v = &keys->rows[i];
             if (v->len != f->val_len || !mem_eq(v->data, f->val, v->len))
-                keys->columns &= ~(1u << i);
+                changed |= 1u << i;
             else
                 saved += v->len;
         }
+        *matches = keys->columns & ~changed;
+        uint32_t retire = changed & keys->changed_columns;
+        if (retire) {
+            keys->columns &= ~retire;
+            keys->column_tag = 0;
+        }
+        keys->changed_columns = changed;
     }
     // A few short matches can cost more to check than to copy.
     if (saved < MIN_SHARED_COLUMNS) {
+        *matches = 0;
+        keys->column_tag = 0;
         keys->columns = 0;
         return 0;
     }
     return saved;
 }
 
-// The first length byte of a compact line is always below 128. Use the
-// high bit to distinguish a two-byte count of omitted value bytes.
-static_assert(RECORD_ROWS * ROW_BYTES < 32768);
+// The first byte is a literal length below 128, a two-byte count of
+// omitted value bytes (10xxxxxx), or a row of shared tags (11xxxxxx).
+static constexpr unsigned TAG_ROW = 0xc0;
+static constexpr unsigned TAG_HEADER = 2 + sizeof(uint32_t);
+static constexpr unsigned TAG_FULL = 1;
+static_assert(RECORD_ROWS * ROW_BYTES < 16384 && TAG_ROW + RECORD_ROWS <= 256);
+static_assert(32 + TAG_HEADER <= ROW_BYTES);
+
+// For a verified layout with a stable set of columns, a free row can
+// hold all length and column tags. Never change a row in use. A record
+// referring to it can outlive a new scan, a reload or a sink handoff.
+[[gnu::noinline]] static uint8_t find_tags(record_keys *keys, const record_spec *spec,
+                                         uint32_t columns, size_t saved)
+{
+    // One byte in the record replaces all tags and shared values. Include
+    // the quotes so that the row also identifies the exact wire layout.
+    size_t omitted = saved + spec->field_count - 1;
+    char data[TAG_HEADER + 32];
+    data[0] = (char)(omitted >> 8);
+    data[1] = (char)omitted;
+    memcpy(data + 2, &keys->logfmt_quotes, sizeof(keys->logfmt_quotes));
+    for (unsigned i = 0; i < spec->field_count; i++)
+        data[TAG_HEADER + i] = (char)((columns & (1u << i)) ? RECORD_VALUE_REF | i
+                                                            : spec->fields[i].val_len);
+
+    // Widths often cycle. Reuse an identical row even after the scanner
+    // has learned a different layout in between.
+    size_t len = TAG_HEADER + spec->field_count;
+    for (uint32_t bits = keys->tag_rows; bits; bits &= bits - 1) {
+        unsigned i = (unsigned)__builtin_ctz(bits);
+        if (row_matches(&keys->rows[i], data, len))
+            return (uint8_t)(TAG_ROW | i);
+    }
+    if (keys->rows_used == UINT32_MAX)
+        return TAG_FULL;
+    unsigned slot = (unsigned)__builtin_ctz(~keys->rows_used);
+    record_value_row *row = &keys->rows[slot];
+    keys->rows_used |= 1u << slot;
+    keys->tag_rows |= 1u << slot;
+    row->len = (uint8_t)len;
+    memcpy(row->data, data, len);
+    return (uint8_t)(TAG_ROW | slot);
+}
+
+static void store_tagged(char *p, const record_spec *spec, uint32_t columns, uint8_t tag)
+{
+    *p++ = (char)tag;
+    uint32_t bits = ~columns & (UINT32_MAX >> (32 - spec->field_count));
+    for (; bits; bits &= bits - 1) {
+        const log_field *f = &spec->fields[__builtin_ctz(bits)];
+        mem_copy(p, f->val, f->val_len);
+        p += f->val_len;
+    }
+}
+
 static void store_columns(char *p, const record_spec *spec, uint32_t columns, size_t saved,
                           bool shared_tail)
 {
@@ -678,9 +770,10 @@ record *record_new(const record_spec *spec)
     return record_new_cached(spec, nullptr);
 }
 
-record *record_new_cached(const record_spec *spec, record_keys **cache)
+[[gnu::always_inline]] static inline record *build_record(const record_spec *spec,
+                                                        record_keys **cache, uint32_t count)
 {
-    if (spec->field_count > UINT8_MAX || spec->msg_len > UINT32_MAX)
+    if (count > UINT8_MAX || spec->msg_len > UINT32_MAX)
         return nullptr;
     source *src = spec->src;
     if (cache && (!src || (src->field_keys && src->field_keys != *cache)))
@@ -688,36 +781,51 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
     size_t       blob         = 0;
     record_width width        = FIELD_WIDTH_8;
     uint32_t     quotes       = 0;
-    record_keys *keys         = spec->field_count ? size_fields(spec, cache, &width, &blob, &quotes) : nullptr;
+    record_keys *keys         = count ? size_fields(spec, cache, &width, &blob, &quotes) : nullptr;
     bool         compact      = keys && width == FIELD_WIDTH_16;
-    bool         shared_tail  = keys && share_tail(keys, &spec->fields[spec->field_count - 1]);
+    bool         shared_tail  = keys && share_tail(keys, &spec->fields[count - 1]);
     uint32_t     bytes_in_msg = 0;
     if (keys) {
-        blob = blob - keys->bytes + spec->field_count;
+        blob = blob - keys->bytes + count;
         if (shared_tail)
             blob -= keys->tail_len;
     } else if (width == FIELD_IN_MESSAGE || width == FIELD_IN_MESSAGE_SHORT ||
                width == FIELD_IN_MESSAGE_DELTA) {
         bytes_in_msg = (uint32_t)blob;
-        blob = sizeof(bytes_in_msg) + spec->field_count * message_stride(width);
+        blob = sizeof(bytes_in_msg) + count * message_stride(width);
     } else
-        blob += 2u * width * spec->field_count;
+        blob += 2u * width * count;
 
-    size_t saved = compact && (keys->columns || !keys->sampled) ? share_columns(keys, spec) : 0;
-    if (saved)
-        blob = blob - saved + 2;
+    uint32_t columns = 0;
+    uint8_t column_tag = 0;
+    size_t saved = 0;
+    if (compact) {
+        if (keys->columns || !keys->sampled)
+            saved = share_columns(keys, spec, &columns);
+        // Even when every value changes, their lengths can be shared.
+        if (spec->logfmt_layout_id && !shared_tail && columns == keys->columns && keys->sources) {
+            if (!keys->column_tag)
+                keys->column_tag = find_tags(keys, spec, columns, saved);
+            if (keys->column_tag != TAG_FULL)
+                column_tag = keys->column_tag;
+        }
+        if (column_tag)
+            blob = blob - saved - count + 1;
+        else if (saved)
+            blob = blob - saved + 2;
+    }
     char   packed[ROW_BYTES];
-    bool   pack   = keys && spec->field_count >= 2 && !compact &&
+    bool   pack   = keys && count >= 2 && !compact &&
                     blob >= keys->row_min && blob <= sizeof(packed);
     int    row    = -1;
     size_t prefix = 0;
     if (pack) {
         // Keep the common Spring layout independent of misses on other rows.
-        if (shared_tail && spec->field_count == 4 && blob <= 32) {
+        if (shared_tail && count == 4 && blob <= 32) {
             store_fields(packed, spec->fields, 4, width, true, true);
             row = share_row(keys, packed, blob);
         } else if (try_row(keys)) {
-            store_fields(packed, spec->fields, spec->field_count, width, true, shared_tail);
+            store_fields(packed, spec->fields, count, width, true, shared_tail);
             row = share_row(keys, packed, blob);
             keys->row_misses = row < 0 ? keys->row_misses + 1 : 0;
         } else
@@ -757,7 +865,7 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
     r->msg_len         = (uint32_t)inline_len;
     r->has_origin      = origin;
     r->refs            = 1;
-    r->field_count     = (uint8_t)spec->field_count;
+    r->field_count     = (uint8_t)count;
     r->stream          = spec->stream;
     r->severity        = spec->severity;
     r->field_width     = width;
@@ -794,10 +902,12 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
         store_message_fields(fields, spec, bytes_in_msg, width);
     else if (pack)
         memcpy(fields, packed, blob);
+    else if (column_tag)
+        store_tagged(fields, spec, columns, column_tag);
     else if (saved)
-        store_columns(fields, spec, keys->columns, saved, shared_tail);
-    else if (spec->field_count)
-        store_fields(fields, spec->fields, spec->field_count, width, keys != nullptr, shared_tail);
+        store_columns(fields, spec, columns, saved, shared_tail);
+    else if (count)
+        store_fields(fields, spec->fields, count, width, keys != nullptr, shared_tail);
     if (origin) {
         record_origin data = {
             .end_offset = spec->end_offset,
@@ -813,6 +923,15 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
     g_live_bytes += footprint;
     g_live_count++;
     return r;
+}
+
+record *record_new_cached(const record_spec *spec, record_keys **cache)
+{
+    // A constant zero lets the compiler remove field packing for plain
+    // records. Both paths use the same header, origin and sequence logic.
+    if (!spec->field_count)
+        return build_record(spec, nullptr, 0);
+    return build_record(spec, cache, spec->field_count);
 }
 
 void record_ref(record *r)
@@ -846,9 +965,17 @@ static inline void shared_begin(const record *r, record_field_iter *it)
     it->width   = r->field_width;
     it->keys    = keys->names;
     it->columns = nullptr;
+    it->values  = nullptr;
     if (uses_columns(r, it->p)) {
         it->columns = keys->rows;
-        it->p += 2;
+        unsigned tag = (uint8_t)*it->p;
+        if (tag >= TAG_ROW) {
+            const record_value_row *tags = &keys->rows[tag - TAG_ROW];
+            it->values = it->p + 1;
+            it->p = tags->data + TAG_HEADER;
+            it->end = tags->data + tags->len;
+        } else
+            it->p += 2;
     }
 }
 
@@ -940,6 +1067,11 @@ size_t record_shared_bytes(const record *r)
         return bytes + row->len - 1u;
     const char *p = record_blob(r);
     if (uses_columns(r, p)) {
+        unsigned tag = (uint8_t)*p;
+        if (tag >= TAG_ROW) {
+            const char *meta = keys->rows[tag - TAG_ROW].data;
+            return bytes + ((size_t)(uint8_t)meta[0] << 8) + (uint8_t)meta[1];
+        }
         size_t saved = ((size_t)((uint8_t)p[0] & (RECORD_VALUE_REF - 1)) << 8) | (uint8_t)p[1];
         bytes += saved - 2;
     }
@@ -1024,6 +1156,7 @@ void record_fields_begin(const record *r, record_field_iter *it)
     it->width   = r->field_width;
     it->keys    = nullptr;
     it->columns = nullptr;
+    it->values  = nullptr;
     if (record_fields_in_message(r)) {
         it->keys = r->msg;
         it->p += sizeof(uint32_t);

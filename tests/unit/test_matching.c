@@ -439,6 +439,103 @@ static void test_loki_prefix_survives_sink_replacement(void)
 #undef PREFIX
 }
 
+static void test_loki_logfmt_survives_changes(void)
+{
+#define LOGFMT_CONFIG "parse: {text: {default: logfmt}}\n"                                 \
+                      "redact: {shapes: [bearer]}\n"                                       \
+                      "sinks: [{name: a, type: loki, url: 'http://loki:3100/loki/api/v1/push'}]\n" \
+                      "routes: [{match: {}, sinks: [a]}]\n"
+#define ROW(method, user) "method=" method " path=/api/orders protocol=HTTP/2 response_code=200 " \
+                          "response_flags=- route_name=inbound trace_id=1234567890 user=\"" user "\""
+#define CODE " abcdefghijklmnopqrstuvwxyz"
+    static const char clean[] = ROW("GET", "Public" CODE);
+    static const char next[] = ROW("PUT", "Client" CODE);
+    static const char secret[] = ROW("PUT", "Bearer" CODE);
+    static const char moved[] = ROW("\"G\"", "Client" CODE);
+    static_assert(sizeof(clean) == sizeof(secret) && sizeof(clean) == sizeof(moved));
+    static const struct {
+        const char *input, *message, *method, *user;
+        bool compact;
+    } rows[] = {
+        { next, next, "PUT", "Client" CODE, true },
+        { secret, ROW("PUT", "Bearer " REDACT_MASK), "PUT", "Bearer " REDACT_MASK, false },
+        { clean, clean, "GET", "Public" CODE, true },
+        { moved, moved, "G", "Client" CODE, true },
+        { next, next, "PUT", "Client" CODE, true },
+        { clean, clean, "GET", "edited", false },
+    };
+    rig r, change;
+    if (!rig_up(&r, LOGFMT_CONFIG, nullptr))
+        return;
+    if (!rig_up(&change, LOGFMT_CONFIG "edit: [{set: {user: edited}}]\n", nullptr)) {
+        rig_down(&r);
+        return;
+    }
+    uint64_t before = record_live_bytes();
+    sink a = { 0 };
+    CHECK(sink_init(&a, "a", &keeps, 64, 1u << 20));
+    a.accepts_compact = true;
+    sink *sinks[] = { &a };
+    pipeline_configure(r.pipe, r.cfg, sinks, 1);
+    source *src = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 64);
+    CHECK(src != nullptr);
+    if (src) {
+        // Keep the entire batch alive. The same source and key table must
+        // work before and after a mask, moved quotes, and a field edit.
+        unsigned warm = 32;
+        uint64_t end = 0;
+        for (unsigned i = 0; i < warm; i++)
+            CHECK(emit_line(r.pipe, src, end += 10, clean));
+        for (unsigned i = 0; i < _Countof(rows); i++) {
+            if (i + 1 == _Countof(rows)) {
+                change.cfg->generation = r.cfg->generation + 1;
+                pipeline_configure(r.pipe, change.cfg, sinks, 1);
+            }
+            CHECK(emit_line(r.pipe, src, end += 10, rows[i].input));
+        }
+        for (unsigned i = 0; i < warm; i++)
+            record_release(rqueue_pop(&a.q));
+        for (unsigned i = 0; i < _Countof(rows); i++) {
+            record *rec = rqueue_pop(&a.q);
+            CHECK(rec && record_compact_logfmt(rec) == rows[i].compact);
+            if (!rec)
+                break;
+            char msg[sizeof(clean) * 2];
+            size_t len = record_message_len(rec);
+            CHECK(len < sizeof(msg));
+            if (len < sizeof(msg)) {
+                record_write_message(msg, rec);
+                CHECK_MEM(msg, len, rows[i].message);
+            }
+            record_field_iter it;
+            record_fields_begin(rec, &it);
+            log_field f;
+            unsigned j = 0;
+            while (record_field_next(&it, &f)) {
+                if (!j) {
+                    CHECK_MEM(f.key, f.key_len, "method");
+                    CHECK_MEM(f.val, f.val_len, rows[i].method);
+                } else if (j == 7) {
+                    CHECK_MEM(f.key, f.key_len, "user");
+                    CHECK_MEM(f.val, f.val_len, rows[i].user);
+                }
+                j++;
+            }
+            CHECK_U64(j, 8);
+            record_release(rec);
+        }
+        CHECK_U64(src->safe_offset, end);
+        source_release(src);
+    }
+    sink_destroy(&a);
+    rig_down(&r);
+    rig_down(&change);
+    CHECK_U64(record_live_bytes(), before);
+#undef CODE
+#undef ROW
+#undef LOGFMT_CONFIG
+}
+
 static void test_a_pods_own_sinks_are_names_across_a_reload(void)
 {
 #define OWN_SINKS(first, second)                                       \
@@ -1611,6 +1708,7 @@ void suite_matching(void)
              test_only_routes_needing_ids_keep_the_offset);
     test_run("matching/loki-prefix-survives-sink-replacement",
              test_loki_prefix_survives_sink_replacement);
+    test_run("matching/loki-logfmt-survives-changes", test_loki_logfmt_survives_changes);
     test_run("matching/a-pods-own-sinks-are-names-across-a-reload",
              test_a_pods_own_sinks_are_names_across_a_reload);
     test_run("matching/rules-no-program-holds-are-run-as-written",
