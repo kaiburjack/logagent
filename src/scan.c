@@ -1635,31 +1635,6 @@ static bool run_steps(cursor *r, const step *first)
     return true;
 }
 
-static bool ansi_view(cursor *r)
-{
-    const char *esc = mem_find(r->s, 0x1b, r->n);
-    if (!esc)
-        return true;
-    char *data = arena_alloc(r->ctx->scratch, r->n);
-    if (!data)
-        return false;
-    size_t used = (size_t)(esc - r->s);
-    memcpy(data, r->s, used);
-    for (size_t i = used; i < r->n;) {
-        if (r->s[i] == 0x1b && i + 1 < r->n && r->s[i + 1] == '[') {
-            i += 2;
-            while (i < r->n && r->s[i] >= 0x20 && r->s[i] <= 0x3f)
-                i++;
-            if (i < r->n && r->s[i] >= 0x40 && r->s[i] <= 0x7e)
-                i++;
-        } else
-            data[used++] = r->s[i++];
-    }
-    r->s = data;
-    r->n = used;
-    return true;
-}
-
 bool scan_match(const pattern *p, const pat_context *ctx, pat_match *out)
 {
     const scan_plan *plan = p->scan;
@@ -1673,8 +1648,11 @@ bool scan_match(const pattern *p, const pat_context *ctx, pat_match *out)
         r.n--;
     if (r.n < plan->minimum)
         return false;
-    if (plan->ansi && !ansi_view(&r))
-        return false;
+    if (plan->ansi) {
+        r.s = text_strip_ansi(ctx->scratch, r.s, &r.n);
+        if (!r.s)
+            return false;
+    }
     if (plan->check_first && (!r.n || !in_class(&plan->initial, *r.s)))
         return false;
     if (run_steps(&r, plan->first) && r.pos == r.n)

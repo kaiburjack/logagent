@@ -1474,26 +1474,47 @@ static bool caller_shaped(const char *s, size_t n)
     return skip_digits(s, (size_t)(colon - s) + 1, n) == n;
 }
 
-static const char *strip_ansi(arena *scratch, const char *s, size_t *len)
+static const char *strip_from_escape(arena *scratch, const char *s, size_t *len, const char *esc)
 {
     char *dst = arena_alloc(scratch, *len);
     if (!dst)
         return nullptr;
-    size_t o = 0;
-    for (size_t i = 0; i < *len;) {
-        if (s[i] == 0x1b && i + 1 < *len && s[i + 1] == '[') {
-            i += 2;
-            // A truncated colour sequence must not eat the next line.
-            while (i < *len && s[i] >= 0x20 && s[i] <= 0x3f)
-                i++;
-            if (i < *len && s[i] >= 0x40 && s[i] <= 0x7e)
-                i++;
+    size_t o = (size_t)(esc - s);
+    memcpy(dst, s, o);
+    for (size_t i = o; i < *len;) {
+        // Copy uninterrupted runs without testing each byte again.
+        if (*len - i >= 8 && !swar_has_byte(load_u64(s + i), 0x1b)) {
+            const char *next = mem_find(s + i + 8, 0x1b, *len - i - 8);
+            size_t n = next ? (size_t)(next - (s + i)) : *len - i;
+            mem_copy(dst + o, s + i, n);
+            o += n;
+            i += n;
             continue;
         }
-        dst[o++] = s[i++];
+        // Consume neighbouring escapes in one pass. A sequence may
+        // finish beyond this block, but never beyond the input.
+        size_t stop = i + LA_MIN(*len - i, 16u);
+        do {
+            if (s[i] == 0x1b && i + 1 < *len && s[i + 1] == '[') {
+                i += 2;
+                // A truncated colour sequence must not eat the next line.
+                while (i < *len && s[i] >= 0x20 && s[i] <= 0x3f)
+                    i++;
+                if (i < *len && s[i] >= 0x40 && s[i] <= 0x7e)
+                    i++;
+                continue;
+            }
+            dst[o++] = s[i++];
+        } while (i < stop);
     }
     *len = o;
     return dst;
+}
+
+const char *text_strip_ansi(arena *scratch, const char *s, size_t *len)
+{
+    const char *esc = mem_find(s, 0x1b, *len);
+    return esc ? strip_from_escape(scratch, s, len, esc) : s;
 }
 
 static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, const char *line,
@@ -1502,14 +1523,10 @@ static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, con
     if (len == 0 || (line[0] != 0x1b && !is_digit(line[0])))
         return false;
     // Strip colours from the entire record, but lift only header fields.
-    size_t head = pair_stop(line, 0, len, '\n', 0x1b);
-    if (head < len && (line[head] == 0x1b || mem_find(line + head, 0x1b, len - head))) {
-        line = strip_ansi(scratch, line, &len);
-        if (!line)
-            return false;
-        head = first_line(line, len);
-    } else if (head < len)
-        head = without_cr(line, head);
+    line = text_strip_ansi(scratch, line, &len);
+    if (!line)
+        return false;
+    size_t head = first_line(line, len);
     size_t full = len;
     // Keep a standalone CR in the message, outside any trailing field value.
     len = head == full ? without_cr(line, head) : head;
@@ -1790,32 +1807,24 @@ static bool node_probe_plain(arena *scratch, const json_parse_config *cfg, const
 
 static const char *node_plain(arena *scratch, const char *line, size_t *len)
 {
-    if (!mem_find(line, 0x1b, *len < 8 ? *len : 8))
-        return nullptr;
-    return strip_ansi(scratch, line, len);
+    const char *esc = mem_find(line, 0x1b, LA_MIN(*len, 8u));
+    if (!esc)
+        return line;
+    const char *plain = strip_from_escape(scratch, line, len, esc);
+    return plain ? plain : line;
 }
 
 static bool parse_node_probe(arena *scratch, const json_parse_config *cfg, const char *line,
                              size_t len, parsed_line *out)
 {
-    size_t      plen  = len;
-    const char *plain = node_plain(scratch, line, &plen);
-    if (plain) {
-        line = plain;
-        len  = plen;
-    }
+    line = node_plain(scratch, line, &len);
     return node_probe_plain(scratch, cfg, line, len, out);
 }
 
 static bool parse_node_line(arena *scratch, const json_parse_config *cfg, const char *line,
                             size_t len, parsed_line *out)
 {
-    size_t      plen  = len;
-    const char *plain = node_plain(scratch, line, &plen);
-    if (plain) {
-        line = plain;
-        len  = plen;
-    }
+    line = node_plain(scratch, line, &len);
     if (node_probe_plain(scratch, cfg, line, len, out))
         return true;
     if (len == 0)

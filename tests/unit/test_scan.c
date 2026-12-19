@@ -135,6 +135,50 @@ static void test_scan_views(void)
     teardown(&f);
 }
 
+static void test_ansi_runs(void)
+{
+    fixture f;
+    const pattern *p = compile(&f,
+        "version: 1\npatterns:\n"
+        "  entry:\n"
+        "    view: {strip_ansi: true, trim_cr: false}\n"
+        "    scan: [{rest: {as: body}}]\n");
+    if (!p) {
+        teardown(&f);
+        return;
+    }
+    // Move the first escape and the following run across word boundaries.
+    // Preserve literal escapes and the line after a truncated CSI sequence.
+    static const char colour[]   = "\x1b[38;5;201m\x1b[1m";
+    static const char tail[]     = "\x1b[0m\x1bX\x1b[31\r\nnext\x1b[m!\x1b";
+    static const char stripped[] = "\x1bX\r\nnext!\x1b";
+    for (size_t prefix = 0; prefix <= 17; prefix++) {
+        for (size_t run = 0; run <= 80; run++) {
+            char raw[192], plain[192];
+            memset(raw, 'a', prefix);
+            memset(plain, 'a', prefix);
+            memcpy(raw + prefix, colour, sizeof(colour) - 1);
+            size_t at = prefix + sizeof(colour) - 1;
+            memset(raw + at, 'z', run);
+            memset(plain + prefix, 'z', run);
+            memcpy(raw + at + run, tail, sizeof(tail));
+            memcpy(plain + prefix + run, stripped, sizeof(stripped));
+            CHECK(matches(&f, p, raw));
+            capture(&f, "body", plain);
+        }
+    }
+    // A view spans the supplied length, including any embedded NUL.
+    static const char raw[]   = "\x1b[1mready\0detail\x1b[0m\r";
+    static const char plain[] = "ready\0detail\r";
+    arena_reset(&f.scratch);
+    pat_context ctx = { .raw = raw, .len = sizeof(raw) - 1, .scratch = &f.scratch };
+    CHECK(pat_run(p, &ctx, &f.match));
+    pat_value tmp;
+    const pat_value *v = pat_lookup(&f.match, "body", &tmp);
+    CHECK(v && v->len == sizeof(plain) - 1 && memcmp(v->s, plain, sizeof(plain) - 1) == 0);
+    teardown(&f);
+}
+
 static void test_template_explanation(void)
 {
     fixture f;
@@ -781,6 +825,7 @@ void suite_scan(void)
     test_run("scan/template", test_template);
     test_run("scan/template-explanation", test_template_explanation);
     test_run("scan/views", test_scan_views);
+    test_run("scan/ansi-runs", test_ansi_runs);
     test_run("scan/timestamps", test_timestamp_scan);
     test_run("scan/epoch-units", test_epoch_units);
     test_run("scan/validation", test_scan_validation);

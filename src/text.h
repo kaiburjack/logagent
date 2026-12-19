@@ -30,6 +30,9 @@ bool text_mode_from_name(const char *name, text_mode *out);
 
 int text_month(const char *s);
 
+// Borrow a plain line. For a coloured line return a view in scratch.
+const char *text_strip_ansi(arena *scratch, const char *s, size_t *len);
+
 bool text_parse(text_mode mode, arena *scratch, const json_parse_config *cfg, const char *line,
                 size_t len, parsed_line *out);
 
