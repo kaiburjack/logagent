@@ -238,6 +238,21 @@ static void test_proxy_switches(void)
     config_free(cfg);
     replay_config(parse, proxy, events, _Countof(events), false);
     replay_config(parse, proxy, events, _Countof(events), true);
+
+    // Look like logfmt but miss the access rule. Each fallback must
+    // project this record's values, including when a diagnostic just ended.
+    static const expected_event fallback[] = {
+        { CLOCK "\twarn\tpending\n  detail", "pending\n  detail", .severity = LOG_SEV_WARN },
+        { "level=info msg=ready id=41 user=abc route=/x code=0", "ready", LOG_SEV_INFO, "id", "41" },
+        { "level=warn msg=retry id=42 user=def route=/y code=1", "retry", LOG_SEV_WARN, "id", "42" },
+        { "level=info msg=\"x y\" id=43 user=ghi route=/z code=2", "x y", LOG_SEV_INFO, "user", "ghi" },
+        { "level=warn msg=\"a\\\"b\" id=44 user=jkl route=/x code=3", "a\"b", LOG_SEV_WARN, "route", "/x" },
+        { "level=info msg=ready id=45 user=mno route=/y code=4\r", "ready", LOG_SEV_INFO, "code", "4" },
+        { "method=GET path=\"/bad id\" protocol=HTTP/1.1 response_code=503 duration=1 host=api",
+          nullptr, LOG_SEV_ERROR, "path", "/bad id" },
+    };
+    replay_config(parse, proxy, fallback, _Countof(fallback), false);
+    replay_config(parse, proxy, fallback, _Countof(fallback), true);
 }
 
 static void test_java_and_access(void)

@@ -1214,7 +1214,7 @@ static pat_context format_context(pipeline *p, const entry *e, const parsed_line
         .first = s, .first_len = nl ? (size_t)(nl - s) : n,
         .previous = s + last, .previous_len = n - last,
         .malformed = e->malformed, .stream = e->stream, .scratch = &p->scratch,
-        .json = &p->cfg->json, .cached = e->captures, .result = pl
+        .json = &p->cfg->json, .cached = e->captures, .pairs = e->pairs, .result = pl
     };
 }
 

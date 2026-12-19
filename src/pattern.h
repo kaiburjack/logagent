@@ -26,9 +26,11 @@ typedef struct {
     bool incomplete;
     bool keys_plain; // Every captured key is already a plain field name.
     bool map; // A captured empty map can have a null fields pointer.
+    uint16_t count;
     const log_field *fields; // map entries, in input order
-    uint32_t count;
 } pat_value;
+
+static_assert(PARSE_MAX_FIELDS <= UINT16_MAX);
 
 typedef struct pat_match {
     const pattern *pat;
@@ -36,6 +38,22 @@ typedef struct pat_match {
     size_t len;
     pat_value values[PAT_MAX_CAPTURES];
 } pat_match;
+
+// A complete, unescaped logfmt map can survive a failed guard and be
+// borrowed by another rule during the same synchronous emission.
+typedef struct pat_pairs {
+    const char *line;
+    size_t len;
+    unsigned count;
+    logfmt_summary summary;
+    log_field fields[];
+} pat_pairs;
+
+static inline unsigned pat_pair_limit(size_t len)
+{
+    // At least "a=" per field and one space between adjacent fields.
+    return len >= 3 * LOGFMT_SCAN_CAP ? LOGFMT_SCAN_CAP : (unsigned)(len + 1) / 3;
+}
 
 typedef struct pat_context {
     const char *raw;
@@ -56,6 +74,7 @@ typedef struct pat_context {
     const pat_match *head;
     const parsed_line *result;
     const pat_match *cached;
+    pat_pairs *pairs;
     const struct pat_context *detail_parent; // Keeps the event's last line while previous advances.
 } pat_context;
 
@@ -73,6 +92,7 @@ struct pattern {
     unsigned steps;
     bool contextual;
     bool uses_json;
+    bool uses_logfmt;
     uint64_t hash;
     const pat_guard *require;
     const void *scan;

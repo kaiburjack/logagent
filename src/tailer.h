@@ -30,6 +30,7 @@ typedef struct {
     uint32_t         field_count;
     const struct logfmt_scan *logfmt; // Valid only during the synchronous emit.
     const struct pat_match *captures; // Valid only during the synchronous emit.
+    struct pat_pairs *pairs; // Whole-line map borrowed from the join scratch arena.
 } entry;
 
 typedef bool (*tailer_emit_fn)(void *ud, const entry *e);

@@ -487,6 +487,84 @@ static void compare_pairs(fixture *f, const pattern *fast, const pattern *slow,
     }
 }
 
+static void test_logfmt_shared_scan(void)
+{
+    fixture f;
+    const pattern *reject = compile(&f,
+        "version: 1\npatterns:\n"
+        "  entry: {scan: [{ref: builtin.access}], require: 'kv.kind = access'}\n"
+        "  few: {scan: [{pairs: {as: m, max: 5}}]}\n"
+        "  many: {scan: [{pairs: {as: m, min: 7}}]}\n"
+        "  six: {scan: [{pairs: {as: m, min: 6, max: 6}}]}\n"
+        "  first: {scan: [{pairs: {as: m, duplicates: first}}]}\n"
+        "  original: {view: original, scan: [{pairs: {as: m, leading_space: true}}]}\n");
+    const char *names[] = { "few", "many", "six", "first", "original" };
+    const pattern *rules[_Countof(names)];
+    for (unsigned i = 0; i < _Countof(names); i++) {
+        yaml_node name = scalar(names[i]);
+        rules[i] = pat_get(&f.builder, &name);
+        CHECK(rules[i]);
+    }
+    CHECK(reject && reject->uses_logfmt);
+
+    static const char line[] = "kind=other id=a id=b b= c=\"x y\" d=ok";
+    size_t len = sizeof(line) - 1;
+    pat_pairs *pairs = arena_alloc(&f.mem, sizeof(*pairs) + pat_pair_limit(len) * sizeof(log_field));
+    CHECK(pairs != nullptr);
+    if (!pairs) {
+        teardown(&f);
+        return;
+    }
+    pairs->line = line;
+    pairs->len = len;
+    pairs->count = 0;
+    pat_context ctx = { .raw = line, .len = len, .pairs = pairs, .scratch = &f.scratch };
+    // A small cap fails before the scan completes. A later rule can still
+    // scan all six fields, even if its own requirement then rejects them.
+    CHECK(!pat_run(rules[0], &ctx, &f.match));
+    CHECK_U64(pairs->count, 0);
+    CHECK(!pat_run(reject, &ctx, &f.match));
+    CHECK_U64(pairs->count, 6);
+    arena_reset(&f.scratch);
+    CHECK(!pat_run(rules[0], &ctx, &f.match));
+    CHECK(!pat_run(rules[1], &ctx, &f.match));
+    CHECK(pat_run(rules[2], &ctx, &f.match));
+    CHECK(f.match.values[0].fields == pairs->fields);
+    capture(&f, "m.id", "a");
+    capture(&f, "m.b", "");
+    capture(&f, "m.c", "x y");
+    CHECK(pat_run(rules[3], &ctx, &f.match));
+    CHECK(f.match.values[0].fields != pairs->fields && f.match.values[0].count == 5);
+    capture(&f, "m.id", "a");
+
+    // Neither another buffer of the same size nor a shorter view of this
+    // one is the cached subject. Both must leave the original map intact.
+    char copy[sizeof(line)];
+    memcpy(copy, line, sizeof(copy));
+    copy[len - 1] = 'z';
+    ctx.raw = copy;
+    CHECK(pat_run(rules[2], &ctx, &f.match));
+    capture(&f, "m.d", "oz");
+    ctx.raw = line;
+    ctx.len--;
+    CHECK(pat_run(rules[2], &ctx, &f.match));
+    capture(&f, "m.d", "o");
+    ctx.len++;
+    CHECK(pat_run(rules[2], &ctx, &f.match));
+    capture(&f, "m.d", "ok");
+    CHECK(f.match.values[0].fields == pairs->fields);
+
+    static const char indented[] = " a=1 b=2 c=3 d=4 e=5 f=6\r";
+    pairs->line = ctx.raw = indented;
+    pairs->len = ctx.len = sizeof(indented) - 1;
+    pairs->count = 0;
+    CHECK(pat_run(rules[4], &ctx, &f.match));
+    CHECK(f.match.values[0].fields == pairs->fields);
+    capture(&f, "m.f", "6\r");
+    CHECK(!pat_run(rules[2], &ctx, &f.match));
+    teardown(&f);
+}
+
 static void test_logfmt_differential(void)
 {
     fixture f;
@@ -714,6 +792,7 @@ void suite_scan(void)
     test_run("scan/pairs", test_map_scan);
     test_run("scan/json", test_json_scan);
     test_run("scan/logfmt-specialization", test_logfmt_specialization);
+    test_run("scan/logfmt-shared-scan", test_logfmt_shared_scan);
     test_run("scan/logfmt-differential", test_logfmt_differential);
     test_run("scan/tokens-and-blocks", test_token_and_block_scans);
 }

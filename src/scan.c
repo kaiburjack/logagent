@@ -814,6 +814,7 @@ static bool bind_step(compiler *c, yaml_node *node, step **to, unsigned depth,
         if (!map_of(b, n, s))
             return false;
         c->p->uses_json |= s->op == OP_JSON;
+        c->p->uses_logfmt |= s->op == OP_PAIRS && s->u.map->logfmt;
         *advances = s->op == OP_JSON || s->min > 0;
         break;
     case OP_BLOCK: {
@@ -1342,24 +1343,28 @@ static bool fast_logfmt(cursor *r, const step *s, pat_value *v)
     size_t n = r->n - r->pos;
     if (!n || (!s->u.map->leading && *line == ' '))
         return false;
-    unsigned cap = (unsigned)LA_MIN(LA_MIN(s->max, 64u), (n + 1) / 3);
+    unsigned cap = LA_MIN(s->max, pat_pair_limit(n));
     if (cap < s->min || !cap)
         return false;
-    struct field_buffer {
-        logfmt_summary summary;
-        log_field fields[];
-    };
-    struct field_buffer *storage = arena_alloc(r->ctx->scratch, sizeof(*storage) + cap * sizeof(log_field));
-    if (!storage)
-        return false;
-    unsigned count = text_scan_fields(line, n, storage->fields, cap, &storage->summary);
-    if (!count || count < s->min)
+    pat_pairs *storage = r->ctx->pairs;
+    if (!storage || storage->line != line || storage->len != n) {
+        storage = arena_alloc(r->ctx->scratch, sizeof(*storage) + cap * sizeof(log_field));
+        if (!storage)
+            return false;
+        storage->count = 0;
+    }
+    // Only successful full scans are reusable. A larger cap can succeed
+    // after a miss, and every rule still enforces its own bounds.
+    if (!storage->count)
+        storage->count = text_scan_fields(line, n, storage->fields, cap, &storage->summary);
+    unsigned count = storage->count;
+    if (!count || count < s->min || count > cap)
         return false;
     v->fields = storage->fields;
     v->keys_plain = storage->summary.plain;
     if (storage->summary.unique_bloom)
         v->logfmt = &storage->summary;
-    v->count = count;
+    v->count = (uint16_t)count;
     v->len = n;
     r->pos = r->n;
     return true;
@@ -1378,7 +1383,7 @@ static bool fast_logfmt(cursor *r, const step *s, pat_value *v)
     v->s = r->s + start;
     v->len = r->pos - start;
     v->incomplete = e.incomplete;
-    v->count = e.count;
+    v->count = (uint16_t)e.count;
     if (e.count && s->slot >= 0) {
         size_t total = e.count * sizeof(log_field);
         log_field *items = arena_alloc(r->ctx->scratch, total);

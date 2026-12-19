@@ -859,10 +859,21 @@ static bool evaluate(const join_program *p, pat_context *ctx, entry *e, join_dec
                     match = arena_alloc(ctx->scratch, sizeof(*match));
                     if (!match)
                         return false;
-                    mark = arena_save(ctx->scratch);
                 } else {
                     arena_rewind(ctx->scratch, mark);
                 }
+                // Keep the map outside rule-local rewinds. Captures and
+                // conditions still belong to the individual pattern.
+                if (!ctx->pairs && s->pat->uses_logfmt) {
+                    size_t size = sizeof(pat_pairs) + pat_pair_limit(ctx->len) * sizeof(log_field);
+                    ctx->pairs = arena_alloc(ctx->scratch, size);
+                    if (ctx->pairs) {
+                        ctx->pairs->line = ctx->raw;
+                        ctx->pairs->len = ctx->len;
+                        ctx->pairs->count = 0;
+                    }
+                }
+                mark = arena_save(ctx->scratch);
                 last = s->pat;
                 hit = pat_run(s->pat, ctx, match);
             }
@@ -924,6 +935,7 @@ bool join_decide(const multiline_rule *r, entry *e, arena *scratch, size_t limit
         if (!m || !join_matches(src, r))
             return false;
     }
+    e->pairs = nullptr;
     arena_reset(scratch);
     if (m->retry && m->stream == e->stream && m->start == e->start_offset &&
         m->end == e->end_offset) {
@@ -957,6 +969,8 @@ bool join_decide(const multiline_rule *r, entry *e, arena *scratch, size_t limit
     *out = (join_decision){ .remember = m->mode[i] };
     if (!evaluate(p, &ctx, e, out))
         return false;
+    if (out->action == ML_SINGLE && ctx.pairs && ctx.pairs->count)
+        e->pairs = ctx.pairs;
     if (p->needs_head && out->action != ML_SINGLE &&
         (!ctx.open || out->action == ML_START || src->joined.len + 1 + e->msg_len > limit ||
          (r->max_lines && src->join_lines >= r->max_lines))) {

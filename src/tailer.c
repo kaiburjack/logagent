@@ -177,6 +177,7 @@ static bool emit_entry(tailer *t, entry *e)
         e->truncated = true;
         e->logfmt    = nullptr;
         e->captures  = nullptr;
+        e->pairs     = nullptr;
     }
     if (e->line_count == 0)
         e->line_count = 1;

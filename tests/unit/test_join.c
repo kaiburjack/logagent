@@ -29,6 +29,7 @@ typedef struct {
         uint64_t safe;
         bool reassembled;
         bool captures;
+        unsigned pairs;
         log_stream stream;
     } events[32];
 } fixture;
@@ -74,6 +75,10 @@ static bool collect(void *ud, const entry *e)
     f->events[at].stream = e->stream;
     f->events[at].captures =
         e->captures && e->captures->raw == e->msg && e->captures->len == e->msg_len;
+    if (e->pairs) {
+        CHECK(e->pairs->line == e->msg && e->pairs->len == e->msg_len);
+        f->events[at].pairs = e->pairs->count;
+    }
     return true;
 }
 
@@ -592,6 +597,48 @@ static void test_proxy_capture_handoff(void)
     CHECK_U64(f.n, 4);
     CHECK_STR(f.events[0].msg, TS "\terror\tupstream reset\n\tat dial.go:27");
     CHECK(f.events[1].captures && !f.events[2].captures && !f.events[3].captures);
+    CHECK(f.events[2].pairs == 3 && !f.events[3].pairs);
+    cleanup(&f);
+    config_free(c);
+}
+
+static void test_declined_map_handoff(void)
+{
+    config *c = parse(LIB
+        "    patterns:\n"
+        "      head: { scan: [{ref: builtin.access}], require: 'kv.kind = group' }\n"
+        "      other: { scan: [{ref: builtin.access}], require: 'kv.kind = single' }\n"
+        "    joins:\n"
+        "      test:\n"
+        "        rules:\n"
+        "          - { pattern: head, action: start }\n"
+        "          - { pattern: other, action: single }\n"
+        "        fallback: single\n" USE);
+    if (!c)
+        return;
+    fixture f;
+    setup(&f, &c->multiline.dflt);
+    CHECK(feed(&f, OUT "kind=other id=11\n" OUT "kind=single id=12\n"
+                   OUT "kind=group id=13\n"));
+    CHECK(f.n == 2 && f.src->join_active);
+    CHECK(!f.events[0].captures && f.events[0].pairs == 2);
+    CHECK(f.events[1].captures && f.events[1].pairs == 2);
+    // The open group flushes before the single line is refused. Replaying
+    // the decision must not replay pointers into the reset scratch arena.
+    f.refuse = 3;
+    CHECK(!feed(&f, OUT "kind=other id=14\n"));
+    CHECK(f.n == 3 && !f.events[2].pairs);
+    CHECK(feed(&f, ""));
+    CHECK(f.n == 4 && !f.events[3].pairs && !f.events[3].captures);
+    CHECK_STR(f.events[3].msg, "kind=other id=14");
+    CHECK(feed(&f, TS " stdout P kind=other i\n" OUT "d=15\n"
+                   OUT "kind=other id=\"a\\\"b\"\n"));
+    CHECK(f.events[4].reassembled && f.events[4].pairs == 2);
+    CHECK(!f.events[5].pairs);
+    f.t.max_record_bytes = 6;
+    CHECK(feed(&f, OUT "kind=single id=16\n"));
+    CHECK(f.n == 7 && !f.events[6].pairs && !f.events[6].captures);
+    CHECK_STR(f.events[6].msg, "kind=s");
     cleanup(&f);
     config_free(c);
 }
@@ -1153,6 +1200,7 @@ void suite_join(void)
     test_run("join/previous-include", test_previous_and_include);
     test_run("join/shared-probe-conditions", test_shared_probe_conditions);
     test_run("join/proxy-handoff", test_proxy_capture_handoff);
+    test_run("join/declined-map-handoff", test_declined_map_handoff);
     test_run("join/declined-scan-scratch", test_declined_scans_release_scratch);
     test_run("join/blocked-reload", test_blocked_reload_releases_generations);
     test_run("join/lagging-acks", test_selections_with_lagging_acks);

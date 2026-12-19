@@ -511,6 +511,7 @@ const pattern *pat_get(pat_builder *b, const yaml_node *name)
         pattern *parent = b->lib->parent->scanning;
         parent->contextual |= p->contextual;
         parent->uses_json |= p->uses_json;
+        parent->uses_logfmt |= p->uses_logfmt;
         pat_ref *ref = pat_alloc(b, sizeof(*ref));
         if (!ref)
             return nullptr;
