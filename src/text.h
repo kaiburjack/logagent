@@ -71,13 +71,14 @@ bool text_scan_logfmt(const char *line, size_t len, logfmt_scan *scan);
 // A nonzero bloom certifies a complete match against distinct plain names.
 // The summary belongs to this scan, even if another line replaces the cache.
 typedef struct {
-    uint64_t unique_bloom;
-    uint64_t tail_bloom;
-    uint64_t tail_shapes[2];
-    size_t   longest;
-    uint8_t  first_shape;
-    bool     plain;
-    uint64_t logfmt_layout_id; // Nonzero only after verifying all field positions.
+    uint64_t       unique_bloom;
+    uint64_t       tail_bloom;
+    uint64_t       tail_shapes[2];
+    size_t         longest;
+    uint8_t        first_shape;
+    bool           plain;
+    severity_range infer;
+    uint64_t       logfmt_layout_id; // Nonzero only after verifying all field positions.
 } logfmt_summary;
 
 // A leading message is safe to consume only when it cannot instead supply

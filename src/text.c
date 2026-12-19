@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "positions.h"
 #include "record.h"
 #include "util.h"
 
@@ -2782,36 +2783,30 @@ static constexpr unsigned PAIR_LAYOUT_MIN = 6;
 static constexpr unsigned PAIR_LAYOUT_RETRY = 16;
 
 typedef struct {
-    uint64_t   unique_bloom;
-    uint64_t   tail_bloom;
-    uint64_t   tail_shapes[2];
-    uint8_t    first_shape;
-    uint16_t   min_len;
-    uint8_t    count;
-    uint8_t    misses;
-    uint8_t    skip;
-    uint8_t    widths[LOGFMT_SCAN_CAP];
-    char       names[512];
+    uint64_t       unique_bloom;
+    uint64_t       tail_bloom;
+    uint64_t       tail_shapes[2];
+    uint16_t       min_len;
+    uint8_t        first_shape;
+    uint8_t        count;
+    uint8_t        misses;
+    uint8_t        skip;
+    severity_range infer;
+    uint8_t        widths[LOGFMT_SCAN_CAP];
+    char           names[512];
 } pair_layout;
 
 static_assert(LOGFMT_SCAN_CAP <= PARSE_MAX_FIELDS);
 
 static pair_layout g_pairs;
 
-// Stable widths are common in proxy access logs. Keep one set of offsets
-// for the current keys. The pattern contains only names and punctuation,
-// with 0 for each bare value byte and 1 for each quoted value byte.
-typedef struct {
-    uint16_t key, key_len, val, val_len;
-} pair_position;
-
+// Keep one set of verified positions for the current logfmt keys.
 static struct {
-    uint64_t      serial;
-    uint16_t      len, longest;
-    bool          skip_first;
-    uint8_t       misses, retry;
-    pair_position fields[_Countof(g_pairs.widths)];
-    unsigned char pattern[1024];
+    uint64_t       serial;
+    uint16_t       longest;
+    bool           skip_first;
+    field_position fields[_Countof(g_pairs.widths)];
+    field_pattern  pattern;
 } g_positions;
 
 // Only called after a complete match, with a single space between pairs
@@ -2819,9 +2814,7 @@ static struct {
 [[gnu::noinline]] static void remember_positions(const char *s, size_t len, const logfmt_pair *pairs,
                                                const log_field *fields, bool skip_first)
 {
-    g_positions.len = 0;
-    g_positions.retry = 128;
-    unsigned char *pattern = g_positions.pattern;
+    unsigned char *pattern = g_positions.pattern.low;
     size_t longest = 0;
     for (unsigned j = 0; j < g_pairs.count - (unsigned)skip_first; j++) {
         if (pairs && pairs[j].esc)
@@ -2832,10 +2825,10 @@ static struct {
         size_t width = g_pairs.widths[j + skip_first];
         bool quoted = val != key + width;
         size_t k = (size_t)(key - s), v = (size_t)(val - s);
-        g_positions.fields[j] = (pair_position){ (uint16_t)k, (uint16_t)(width - 1),
-                                                (uint16_t)v, (uint16_t)n };
+        g_positions.fields[j] = (field_position){ (uint16_t)k, (uint16_t)(width - 1),
+                                                 (uint16_t)v, (uint16_t)n };
         memcpy(pattern + k, key, width + quoted);
-        memset(pattern + v, quoted, n);
+        pattern_string(&g_positions.pattern, v, n, quoted);
         if (quoted)
             pattern[v + n] = '"';
         if (v + n + quoted < len)
@@ -2848,48 +2841,9 @@ static struct {
     if (g_positions.serial == UINT64_MAX)
         return;
     g_positions.serial++;
-    g_positions.skip_first = skip_first;
-    g_positions.longest = (uint16_t)longest;
-    g_positions.misses = 0;
-    g_positions.len = (uint16_t)len;
-}
-
-static inline lanes16 pair_mismatch(const char *s, const unsigned char *pattern)
-{
-    lanes16 v, p;
-    memcpy(&v, s, sizeof(v));
-    memcpy(&p, pattern, sizeof(p));
-    // All literal bytes must match exactly. A new quote, escape or bare
-    // separator can change the boundaries, so defer to the normal scanner.
-    // For value markers, ' ' - p includes spaces only in the bare case.
-    lanes16 check = (lanes16)(p > 1) | (lanes16)(v == '"') | (lanes16)(v == '\\') |
-                    (lanes16)(v <= ' ' - p);
-    return (v ^ p) & check;
-}
-
-static bool match_positions(const char *s, size_t len)
-{
-    // Overlap the last block so neither load extends past the line.
-    block16 bad = { 0 };
-    size_t i = 0;
-    for (; i + 2 * sizeof(lanes16) < len; i += 2 * sizeof(lanes16)) {
-        bad.v |= pair_mismatch(s + i, g_positions.pattern + i);
-        bad.v |= pair_mismatch(s + i + sizeof(lanes16), g_positions.pattern + i + sizeof(lanes16));
-    }
-    if (i + sizeof(lanes16) < len)
-        bad.v |= pair_mismatch(s + i, g_positions.pattern + i);
-    size_t last = len - sizeof(lanes16);
-    bad.v |= pair_mismatch(s + last, g_positions.pattern + last);
-    if (bad.w[0] | bad.w[1]) {
-        if (++g_positions.misses == 2)
-            g_positions.len = 0;
-        return false;
-    }
-    // Refresh useful positions sooner when widths change. If a candidate
-    // never matches, amortize its construction over many more records.
-    g_positions.retry = 12;
-    g_positions.misses = 0;
-    return true;
+    g_positions.skip_first  = skip_first;
+    g_positions.longest     = (uint16_t)longest;
+    g_positions.pattern.len = (uint16_t)len;
 }
 
 static void pair_miss(void)
@@ -2909,9 +2863,10 @@ static void remember_pairs(const logfmt_pair *pairs, const log_field *fields, un
     }
     size_t off = 0;
     uint64_t bloom = 0;
-    g_positions.len = 0;
-    g_positions.retry = 0;
+    g_positions.pattern.len = 0;
+    g_positions.pattern.retry = 0;
     g_pairs.tail_bloom = 0;
+    g_pairs.infer = (severity_range){ 0 };
     memset(g_pairs.tail_shapes, 0, sizeof(g_pairs.tail_shapes));
     for (unsigned j = 0; j < n; j++) {
         const char *key = pairs ? pairs[j].key.s : fields[j].key;
@@ -2937,6 +2892,7 @@ static void remember_pairs(const logfmt_pair *pairs, const log_field *fields, un
             parse_note_key_shape(g_pairs.tail_shapes, key[0], len);
         } else
             g_pairs.first_shape = (uint8_t)parse_key_shape(key[0], len);
+        parse_note_severity(&g_pairs.infer, key, len);
         g_pairs.widths[j] = (uint8_t)(len + 1);
         mem_copy(g_pairs.names + off, key, len + 1);
         off += len + 1;
@@ -2955,15 +2911,16 @@ static void remember_pairs(const logfmt_pair *pairs, const log_field *fields, un
     size_t longest = 0;
     log_field *initial = fields;
     uint64_t id = 0;
-    if (len == g_positions.len && len >= sizeof(lanes16) && skip_first == g_positions.skip_first &&
-        (!direct || g_positions.longest <= direct->max_field_bytes) && match_positions(s, len)) {
+    if (skip_first == g_positions.skip_first &&
+        (!direct || g_positions.longest <= direct->max_field_bytes) &&
+        pattern_matches(&g_positions.pattern, s, len)) {
         for (unsigned j = 0; j < g_pairs.count - (unsigned)skip_first; j++) {
-            pair_position p = g_positions.fields[j];
+            field_position p = g_positions.fields[j];
             if (pairs)
                 pairs[j] = (logfmt_pair){ { s + p.key, p.key_len }, { s + p.val, p.val_len },
                                          true, false };
             else
-                fields[j] = (log_field){ s + p.key, p.key_len, s + p.val, p.val_len };
+                fields[j] = position_field(s, p);
         }
         longest = g_positions.longest;
         id = g_positions.serial;
@@ -2997,15 +2954,12 @@ static void remember_pairs(const logfmt_pair *pairs, const log_field *fields, un
     }
     if (i != len)
         return false;
-    if (len >= sizeof(lanes16) && len <= sizeof(g_positions.pattern)) {
-        if (g_positions.retry)
-            g_positions.retry--;
-        else
-            remember_positions(s, len, pairs, initial, skip_first);
-    }
+    if (pattern_prepare(&g_positions.pattern, len))
+        remember_positions(s, len, pairs, initial, skip_first);
 accepted:
     if (summary) {
         summary->logfmt_layout_id = id;
+        summary->infer = g_pairs.infer;
         summary->unique_bloom = g_pairs.unique_bloom;
         summary->tail_bloom = g_pairs.tail_bloom;
         summary->longest = longest;
@@ -3110,6 +3064,7 @@ unsigned text_scan_fields(const char *s, size_t len, log_field *fields, unsigned
     summary->plain = simple;
     summary->unique_bloom = 0;
     summary->logfmt_layout_id = 0;
+    summary->infer = (severity_range){ 0 };
     return n;
 }
 
@@ -3150,6 +3105,7 @@ static bool direct_logfmt(const json_parse_config *cfg, const char *line, size_t
     out->key_bloom = message ? g_pairs.tail_bloom : g_pairs.unique_bloom;
     out->keys_plain = true;
     if (!message) {
+        out->infer = summary.infer;
         out->layout = RECORD_KEYS_LOGFMT;
         if (n == len)
             out->layout_id = summary.logfmt_layout_id;

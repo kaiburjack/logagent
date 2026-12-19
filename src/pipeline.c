@@ -1223,7 +1223,7 @@ static pat_context format_context(pipeline *p, const entry *e, const parsed_line
     };
 }
 
-static void infer_default(const entry *e, parsed_line *pl, const parse_layout *layout)
+static void infer_default(const entry *e, parsed_line *pl)
 {
     if (!e->made &&
         ((pl->severity == LOG_SEV_UNKNOWN && multiline_go_evidence(e->msg, e->msg_len)) ||
@@ -1237,11 +1237,12 @@ static void infer_default(const entry *e, parsed_line *pl, const parse_layout *l
         uint32_t first = 0, end = pl->field_count;
         // Only a completely verified layout preserves the positions of
         // possible level and status fields. Keep their original priority.
-        if (pl->layout == RECORD_KEYS_JSON && pl->layout_id && pl->layout_id == layout->id) {
-            first = layout->infer_first;
-            end = layout->infer_end;
+        if (pl->infer.count == pl->field_count) {
+            first = pl->infer.first;
+            end = pl->infer.end;
         }
-        (void)parse_severity_from_fields(pl->fields + first, end - first, &pl->severity);
+        if (end)
+            (void)parse_severity_from_fields(pl->fields + first, end - first, &pl->severity);
     }
 }
 
@@ -1334,7 +1335,7 @@ static void parse_event(pipeline *p, const entry *e, parsed_line *pl, parse_stat
     status->stamp = believed_time(p, pl, e, &status->restamped);
 
     if (!prog || !format_infers(prog))
-        infer_default(e, pl, &p->layout);
+        infer_default(e, pl);
 
     status->message = e->made || (pl->msg && !(pl->msg == e->msg && pl->msg_len == e->msg_len));
     if (!pl->msg) {

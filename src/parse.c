@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "json.h"
+#include "positions.h"
 
 void parse_config_defaults(json_parse_config *cfg)
 {
@@ -340,14 +341,22 @@ static bool status_name(const char *s, size_t n)
            (n == 13 && memcmp(s, "response_code", 13) == 0);
 }
 
+void parse_note_severity(severity_range *range, const char *key, size_t len)
+{
+    uint8_t field = range->count++;
+    if (level_name(key, len) || status_name(key, len)) {
+        if (!range->end)
+            range->first = field;
+        range->end = range->count;
+    }
+}
+
 [[gnu::noinline]] static void remember_layout(parse_layout *layout, const json_parse_config *cfg,
                                               const json_scan_member *batch, uint32_t n,
                                               const parsed_line *out)
 {
-    bool    plain = true;
-    uint8_t field = 0;
-    layout->infer_first = 0;
-    layout->infer_end   = 0;
+    bool plain = true;
+    layout->infer       = (severity_range){ 0 };
     layout->before_last = 0;
     for (uint32_t i = 0; i < n; i++) {
         const json_scan_member *m = &batch[i];
@@ -357,12 +366,7 @@ static bool status_name(const char *s, size_t n)
             return;
         if (layout->roles[i] == PARSE_ROLE_FIELD) {
             plain &= record_name_is_plain(m->key, m->key_len);
-            if (level_name(m->key, m->key_len) || status_name(m->key, m->key_len)) {
-                if (!layout->infer_end)
-                    layout->infer_first = field;
-                layout->infer_end = (uint8_t)(field + 1);
-            }
-            field++;
+            parse_note_severity(&layout->infer, m->key, m->key_len);
             if (i + 1 < n)
                 layout->before_last |= key_bloom_bit(m->key, m->key_len);
         }
@@ -422,6 +426,16 @@ static bool status_name(const char *s, size_t n)
     return true;
 }
 
+static inline void set_verified_layout(parsed_line *out, const parse_layout *layout,
+                                       uint16_t bytes, uint8_t longest)
+{
+    out->layout           = RECORD_KEYS_JSON;
+    out->layout_id        = layout->id;
+    out->json_value_bytes = bytes;
+    out->json_longest     = longest;
+    out->infer            = layout->infer;
+}
+
 static bool apply_layout(const parse_layout *layout, const json_scan_member *batch,
                          const json_parse_config *cfg, size_t cap, parsed_line *out,
                          uint32_t verified)
@@ -471,13 +485,130 @@ static bool apply_layout(const parse_layout *layout, const json_scan_member *bat
     }
     // A changed suffix can keep the same roles. Only a complete key
     // match permits reuse of a key table or a decision about masking.
-    if (verified == layout->count && longest <= UINT8_MAX) {
-        out->layout           = RECORD_KEYS_JSON;
-        out->layout_id        = layout->id;
-        out->json_value_bytes = (uint16_t)bytes;
-        out->json_longest     = longest;
-    }
+    if (verified == layout->count && longest <= UINT8_MAX)
+        set_verified_layout(out, layout, (uint16_t)bytes, (uint8_t)longest);
     out->field_count = field;
+    return true;
+}
+
+// Only compact objects with a fully verified key layout can supply
+// positions. Bind them to that layout's unique ID, including across reloads.
+static struct {
+    uint64_t       id;
+    uint16_t       bytes;
+    uint8_t        longest;
+    bool           has_null;
+    field_position msg, sev, ts;
+    field_position fields[PARSE_LAYOUT_MAX];
+    field_pattern  pattern;
+} g_positions;
+
+// Keep the sign, decimal point and exponent punctuation of a valid number.
+// The first digit of a multi-digit integer part must remain nonzero.
+static void pattern_number(field_pattern *p, const char *s, size_t i, size_t end)
+{
+    size_t first = i + (s[i] == '-');
+    for (; i < end; i++) {
+        if ((unsigned)(s[i] - '0') < 10) {
+            bool nonzero = i == first && i + 1 < end && (unsigned)(s[i + 1] - '0') < 10;
+            p->low[i]  = (unsigned char)('0' + nonzero);
+            p->span[i] = (unsigned char)(9 - nonzero);
+        } else {
+            p->low[i] = (unsigned char)s[i];
+        }
+    }
+}
+
+[[gnu::noinline]] static void remember_positions(const parse_layout *layout,
+                                                const json_scan_member *batch,
+                                                const char *s, size_t len, const parsed_line *out)
+{
+    g_positions.id = layout->id;
+    g_positions.msg.val = g_positions.sev.val = g_positions.ts.val = 0;
+    g_positions.has_null = false;
+    unsigned char *low = g_positions.pattern.low;
+    uint8_t n = 0;
+    size_t i = 0;
+    for (unsigned j = 0; j < layout->count; j++) {
+        const json_scan_member *m = &batch[j];
+        const json_scalar *v = &m->val;
+        size_t width = m->key_len + 4;
+        if (i + width >= len || m->key != s + i + 2)
+            return;
+        field_position p = { .key = (uint16_t)(i + 2), .key_len = (uint16_t)m->key_len,
+                             .val_len = (uint16_t)v->len };
+        memcpy(low + i, layout->columns[j].text, width);
+        i += width;
+        if (v->kind == JSON_STRING) {
+            if (v->s != s + i + 1) // Decoded escapes have no direct span.
+                return;
+            low[i++] = '"';
+            p.val = (uint16_t)i;
+            pattern_string(&g_positions.pattern, i, v->len, true);
+            i += v->len;
+            low[i++] = '"';
+        } else {
+            p.val = (uint16_t)i;
+            if (v->kind == JSON_NUMBER) {
+                if (layout->roles[j] == PARSE_ROLE_TIME && !v->is_int)
+                    return;
+                pattern_number(&g_positions.pattern, s, i, i + v->len);
+            } else {
+                // Fixed literals true, false and null.
+                memcpy(low + i, v->s, v->len);
+                g_positions.has_null |= v->kind == JSON_NULL;
+            }
+            i += v->len;
+        }
+        switch (layout->roles[j]) {
+        case PARSE_ROLE_FIELD:    g_positions.fields[n++] = p; break;
+        case PARSE_ROLE_MESSAGE:  g_positions.msg = p; break;
+        case PARSE_ROLE_SEVERITY: g_positions.sev = p; break;
+        case PARSE_ROLE_TIME:     g_positions.ts = p; break;
+        default: return;
+        }
+    }
+    if (i + 1 != len)
+        return;
+    low[i] = '}';
+    g_positions.bytes       = out->json_value_bytes;
+    g_positions.longest     = out->json_longest;
+    g_positions.pattern.len = (uint16_t)len;
+}
+
+[[gnu::always_inline]] static inline bool apply_positions(const parse_layout *layout,
+                                                          const char *s, size_t len,
+                                                          parsed_line *out)
+{
+    if (!pattern_matches(&g_positions.pattern, s, len))
+        return false;
+    // Values still come from this line. Invalid levels and timestamps
+    // require ordinary role selection, so leave out untouched on failure.
+    field_position level = g_positions.sev, ts = g_positions.ts, msg = g_positions.msg;
+    log_severity severity = LOG_SEV_UNKNOWN;
+    if (level.val && !log_severity_parse(s + level.val, level.val_len, &severity))
+        return false;
+    if (ts.val) {
+        uint64_t stamp;
+        if (!parse_ts_from_text(s + ts.val, ts.val_len, &stamp) || !stamp)
+            return false;
+        out->ts_key     = s + ts.key;
+        out->ts_key_len = ts.key_len;
+        out->ts_val     = s + ts.val;
+        out->ts_val_len = ts.val_len;
+        out->ts_ns      = stamp;
+        out->has_ts     = true;
+    }
+    out->severity = severity;
+    out->msg      = s + msg.val;
+    out->msg_len  = msg.val ? msg.val_len : len;
+    for (unsigned j = 0; j < layout->infer.count; j++)
+        out->fields[j] = position_field(s, g_positions.fields[j]);
+    out->field_count = layout->infer.count;
+    out->key_bloom   = layout->key_bloom;
+    out->keys_plain  = layout->plain;
+    set_verified_layout(out, layout, g_positions.bytes, g_positions.longest);
+    out->matched = true;
     return true;
 }
 
@@ -491,6 +622,16 @@ bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *c
 
     if (!cfg->enabled || len == 0 || len > cfg->max_line_bytes)
         return false;
+
+    // Both shortcuts project every field in the layout. A tighter limit
+    // needs ordinary projection, even if the key names are unchanged.
+    if (layout && layout->count && layout->infer.count > cfg->max_fields)
+        layout = nullptr;
+    if (len == g_positions.pattern.len && layout && layout->count && layout->id == g_positions.id &&
+        cfg->lift_fields && cfg->indexed &&
+        (!cfg->max_field_bytes || cfg->max_field_bytes >= g_positions.longest) &&
+        (!g_positions.has_null || cfg->lift_nulls) && apply_positions(layout, line, len, out))
+        return true;
 
     json_scan sc;
     if (!json_scan_begin(&sc, scratch, line, len))
@@ -535,6 +676,12 @@ bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *c
                 layout->prefix_count = (uint8_t)verified;
             } else if (layout->count == n &&
                        apply_layout(layout, batch, cfg, cap, out, verified)) {
+                if (out->layout_id) {
+                    if (g_positions.id != layout->id)
+                        g_positions.pattern.retry = 0;
+                    if (pattern_prepare(&g_positions.pattern, len))
+                        remember_positions(layout, batch, line, len, out);
+                }
                 if (!out->msg) {
                     out->msg     = line;
                     out->msg_len = len;

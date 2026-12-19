@@ -483,19 +483,139 @@ static void test_custom_keys(void)
     check_field(&pl, "msg", "decoy");
 }
 
-static void check_cached(parse_layout *layout, const char *line)
+static void check_cached_n(parse_layout *layout, const char *line, size_t len)
 {
     parsed_line pl;
-    bool ok = parse_line(&g_arena, &g_rendered, &g_cfg, line, strlen(line), &pl);
+    bool ok = parse_line(&g_arena, &g_rendered, &g_cfg, line, len, &pl);
     describe(&walked_text, ok, &pl, line);
-    ok = parse_line_cached(&g_arena, &g_rendered, &g_cfg, line, strlen(line), &pl, layout);
+    ok = parse_line_cached(&g_arena, &g_rendered, &g_cfg, line, len, &pl, layout);
     describe(&indexed_text, ok, &pl, line);
     if (indexed_text.len != walked_text.len ||
         memcmp(indexed_text.p, walked_text.p, walked_text.len) != 0)
-        test_failf(__FILE__, __LINE__, "cached parse differs for %s", line);
+        test_failf(__FILE__, __LINE__, "cached parse differs for %.*s", (int)len, line);
+    if (pl.layout_id) {
+        size_t bytes = 0, longest = 0;
+        for (uint32_t i = 0; i < pl.field_count; i++) {
+            size_t n = pl.fields[i].val_len;
+            bytes += n;
+            if (n > longest)
+                longest = n;
+        }
+        CHECK_U64(pl.json_value_bytes, bytes);
+        CHECK_U64(pl.json_longest, longest);
+    }
     if (pl.keys_plain)
         for (uint32_t i = 0; i < pl.field_count; i++)
             CHECK(record_name_is_plain(pl.fields[i].key, pl.fields[i].key_len));
+}
+
+static void check_cached(parse_layout *layout, const char *line)
+{
+    check_cached_n(layout, line, strlen(line));
+}
+
+static void test_json_positions(void)
+{
+    setup();
+    g_cfg.lift_nulls = true;
+    parse_config_index(&g_cfg);
+    static const char *const rows[] = {
+        ("{\"msg\":\"a b\",\"level\":\"info\",\"x\":-12.34e+05,\"flag\":true,\"status\":403,"
+         "\"empty\":\"\",\"id\":0,\"n\":null,\"ts\":1736400000}"),
+        "{\"time\":\"2026-01-02T03:04:05Z\",\"request\":\"/api/v1\",\"k\":false,\"a\":-0,\"b\":1E-3}",
+        "{\"a.b\":\"z\",\"level\":30,\"ts\":1750000000123456789,\"sequence\":10000000000000000000}",
+    };
+    static const unsigned char values[] = {
+        0, 1, '\t', '\n', 31, ' ', '!', '"', '\\', ':', ',', '}', '.', '-', '+',
+        '/', '0', '1', '9', 'E', 'e', 'x', 127, 128, 255,
+    };
+    for (size_t r = 0; r < _Countof(rows); r++) {
+        const char *row = rows[r];
+        size_t len = strlen(row);
+        char line[256];
+        CHECK(len < sizeof(line));
+        if (len >= sizeof(line))
+            continue;
+        memcpy(line, row, len);
+        parse_layout layout = { 0 };
+        check_cached(&layout, row);
+        check_cached(&layout, row);
+        CHECK(layout.id && layout.count);
+        // Restore the hot layout between changes. All strings, syntax,
+        // timestamps and numbers must agree with the general scanner.
+        for (size_t i = 0; i < len; i++) {
+            for (size_t j = 0; j < _Countof(values); j++) {
+                parsed_line pl;
+                CHECK(parse_line_cached(&g_arena, &g_rendered, &g_cfg, row, len, &pl, &layout));
+                CHECK_U64(pl.layout_id, layout.id);
+                parse_layout changed = layout;
+                line[i] = (char)values[j];
+                check_cached_n(&changed, line, len);
+            }
+            line[i] = row[i];
+        }
+    }
+    setup();
+}
+
+static void test_json_position_limits(void)
+{
+    setup();
+    parse_config_index(&g_cfg);
+    g_cfg.lift_nulls = true;
+    const char *row = "{\"msg\":\"abc\",\"status\":202,\"worker\":\"api-22\",\"reason\":null}";
+    parse_layout hot = { 0 };
+    for (unsigned i = 0; i < 4; i++)
+        check_cached(&hot, row);
+    CHECK(hot.id && hot.count);
+    // Reuse the same role mapping with different projection limits.
+    // Both the position shortcut and its key-based fallback must obey them.
+    json_parse_config original = g_cfg;
+    for (unsigned i = 0; i <= 4; i++) {
+        parse_layout layout = hot;
+        g_cfg.max_fields = i;
+        check_cached(&layout, row);
+    }
+    g_cfg = original;
+    for (unsigned i = 0; i <= 7; i++) {
+        parse_layout layout = hot;
+        g_cfg.max_field_bytes = i;
+        check_cached(&layout, row);
+    }
+    g_cfg = original;
+    g_cfg.lift_nulls = false;
+    check_cached(&hot, row);
+    setup();
+}
+
+static void test_json_position_boundaries(void)
+{
+    setup();
+    parse_config_index(&g_cfg);
+    static const size_t lengths[] = { 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65,
+                                      255, 256, 257, 1023, 1024, 1025 };
+    for (size_t i = 0; i < _Countof(lengths); i++) {
+        size_t len = lengths[i];
+        char *line = malloc(len);
+        CHECK(line != nullptr);
+        if (!line)
+            return;
+        memcpy(line, "{\"msg\":\"", 8);
+        memset(line + 8, 'a', len - 10);
+        memcpy(line + len - 2, "\"}", 2);
+        parse_layout layout = { 0 };
+        for (unsigned j = 0; j < 5; j++) {
+            line[len - 3] = (char)('a' + j);
+            check_cached_n(&layout, line, len);
+        }
+        line[len - 4] = '\\';
+        line[len - 3] = 'n';
+        check_cached_n(&layout, line, len);
+        line[len - 3] = 'x';
+        check_cached_n(&layout, line, len);
+        free(line);
+    }
+    setup();
 }
 
 static void test_verified_json_layout(void)
@@ -1060,6 +1180,9 @@ void suite_parse(void)
     arena_init(&g_arena, 16 * 1024);
 
     test_run("parse/verified-json-layout", test_verified_json_layout);
+    test_run("parse/json-positions", test_json_positions);
+    test_run("parse/json-position-limits", test_json_position_limits);
+    test_run("parse/json-position-boundaries", test_json_position_boundaries);
     test_run("parse/plain-line", test_plain_line_untouched);
     test_run("parse/severity-from-fields", test_severity_from_fields);
     test_run("parse/not-an-object", test_not_an_object);

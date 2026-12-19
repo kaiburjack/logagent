@@ -99,6 +99,15 @@ static inline void parse_note_key_shape(uint64_t shapes[2], char first, size_t l
 #define CUT_MARKER     "..."
 static constexpr int CUT_MARKER_LEN = 3;
 
+// The half-open range covers all candidate severity keys in a verified
+// layout. A zero count leaves an ordinary field list unindexed.
+static_assert(PARSE_MAX_FIELDS <= UINT8_MAX);
+typedef struct {
+    uint8_t count, first, end;
+} severity_range;
+
+void parse_note_severity(severity_range *range, const char *key, size_t len);
+
 typedef struct {
     bool         matched;
     bool         has_ts;
@@ -115,13 +124,14 @@ typedef struct {
     const char *msg;
     size_t      msg_len;
 
-    uint64_t      key_bloom;
-    bool          keys_plain;
-    record_layout layout;
-    uint16_t      json_value_bytes;
-    uint32_t      json_longest;
-    uint64_t      layout_id;
-    log_field     fields[PARSE_MAX_FIELDS];
+    uint64_t       key_bloom;
+    bool           keys_plain;
+    record_layout  layout;
+    uint16_t       json_value_bytes;
+    uint8_t        json_longest;
+    severity_range infer;
+    uint64_t       layout_id;
+    log_field      fields[PARSE_MAX_FIELDS];
 } parsed_line;
 
 static inline uint64_t key_bloom_bit(const char *key, size_t key_len)
@@ -178,12 +188,13 @@ typedef struct {
     uint8_t         prefix_count;
     uint8_t         skip;
     bool            plain;
-    uint8_t         infer_first;
-    uint8_t         infer_end;
+    severity_range  infer;
     uint8_t         roles[PARSE_LAYOUT_MAX];
     json_key_prefix columns[PARSE_LAYOUT_MAX];
 } parse_layout;
 
+// A layout belongs to one indexed role mapping. Clear it when changing
+// the keys or their roles. Projection limits may vary on each call.
 bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *cfg,
                        const char *line, size_t len, parsed_line *out, parse_layout *layout);
 

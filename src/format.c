@@ -1403,6 +1403,7 @@ static bool copy_logfmt(const pat_context *view, const pat_value *map, bool role
         out->msg = view->event;
         out->msg_len = view->event_len;
         out->layout = RECORD_KEYS_LOGFMT;
+        out->infer = s->infer;
         if (map->s == view->event && map->len == view->event_len)
             out->layout_id = s->logfmt_layout_id;
     }

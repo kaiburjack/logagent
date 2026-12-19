@@ -439,6 +439,74 @@ static void test_loki_prefix_survives_sink_replacement(void)
 #undef PREFIX
 }
 
+static void test_logfmt_severity_after_layout_change(void)
+{
+    static const char *const parsers[] = {
+        "  text: {default: logfmt}\n",
+        "  library:\n"
+        "    version: 1\n"
+        "    patterns:\n"
+        "      row: {scan: [{pairs: {as: kv}}]}\n"
+        "    formats:\n"
+        "      proxy:\n"
+        "        rules:\n"
+        "          - pattern: row\n"
+        "            emit:\n"
+        "              message: {from: kv, keys: message_keys, consume: true}\n"
+        "              time: {from: kv, keys: time_keys, consume: true}\n"
+        "              severity: {from: kv, keys: severity_keys, consume: true}\n"
+        "              fields: {from: kv}\n"
+        "        fallback: raw\n"
+        "  text: {use: proxy}\n",
+    };
+    // Keep layouts hot across value changes. Move, replace and remove
+    // severity keys without changing the number of fields or their widths.
+    static const struct {
+        const char  *line;
+        log_severity want;
+        bool         projected;
+    } rows[] = {
+        { "a=1 b=2 status=404 d=4 e=5 f=6 g=7", LOG_SEV_WARN, false },
+        { "a=2 b=3 status=503 d=4 e=5 f=6 g=7", LOG_SEV_ERROR, false },
+        { "a=100 b=3 status=5x3 d=4 e=5 f=6 g=7", LOG_SEV_UNKNOWN, false },
+        { "a=1 b=2 states=503 d=4 e=5 f=6 g=7", LOG_SEV_UNKNOWN, false },
+        { "a=1 b=2 states=503 d=4 e=5 f=6 status=200", LOG_SEV_INFO, false },
+        { "a=1 b=2 status=500 d=4 e=5 response_code=404 severity=debug", LOG_SEV_DEBUG, false },
+        { "a=1 b=2 status=500 d=4 e=5 response_code=404 severity=other", LOG_SEV_ERROR, false },
+        { "a=1 b=2 status=000 d=4 e=5 response_code=404 severity=other", LOG_SEV_WARN, false },
+        { "level=info b=2 status=502 d=4 e=5 response_code=404 severity=warn", LOG_SEV_INFO, false },
+        { "msg=hello b=2 status=502 d=4 e=5 response_code=404 severity=warn", LOG_SEV_WARN, true },
+        { "msg=hello b=2 status=502 d=4 e=5 f=6 g=7", LOG_SEV_ERROR, true },
+        { "prio=trace b=2 status=502 d=4 e=5 f=6 level=debug", LOG_SEV_TRACE, true },
+    };
+    for (size_t i = 0; i < _Countof(parsers); i++) {
+        char yaml[1024];
+        snprintf(yaml, sizeof(yaml), "parse:\n  json: {severity_keys: [prio]}\n%s", parsers[i]);
+        rig r;
+        if (!rig_up(&r, yaml, nullptr))
+            return;
+        source src = { .pod = ID };
+        entry e = { .src = &src, .line_count = 1, .ts_ns = 11 };
+        parsed_line pl;
+        for (size_t j = 0; j < _Countof(rows); j++) {
+            e.msg = rows[j].line;
+            e.msg_len = strlen(e.msg);
+            for (int k = 0; k < 48; k++) {
+                (void)pipeline_preview(r.pipe, &e, &pl);
+                CHECK(pl.matched);
+                CHECK_U64(pl.severity, rows[j].want);
+                if (rows[j].projected)
+                    CHECK_U64(pl.infer.count, 0);
+            }
+            if (!rows[j].projected) {
+                CHECK_U64(pl.infer.count, pl.field_count);
+                CHECK(pl.layout_id != 0);
+            }
+        }
+        rig_down(&r);
+    }
+}
+
 static void test_json_severity_after_layout_change(void)
 {
     rig r;
@@ -1862,6 +1930,7 @@ void suite_matching(void)
 {
     arena_init(&g_arena, 32 * 1024);
     test_run("matching/json-severity-after-layout-change", test_json_severity_after_layout_change);
+    test_run("matching/logfmt-severity-after-layout-change", test_logfmt_severity_after_layout_change);
     test_run("matching/json-fields-survive-changes", test_json_fields_survive_changes);
     test_run("matching/logconfig-rebinds-multiline-limits", test_logconfig_rebinds_multiline_limits);
     test_run("matching/custom-selector-precedence", test_custom_selector_precedence);
