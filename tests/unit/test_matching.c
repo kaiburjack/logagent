@@ -439,6 +439,151 @@ static void test_loki_prefix_survives_sink_replacement(void)
 #undef PREFIX
 }
 
+static void test_json_severity_after_layout_change(void)
+{
+    rig r;
+    if (!rig_up(&r, "parse: {json: {severity_keys: [prio]}}\n"
+                    "sinks: [{name: a, type: stdout, path: /dev/null}]\n"
+                    "routes: [{match: {}, sinks: [a]}]\n", nullptr))
+        return;
+    source *src = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 64);
+    CHECK(src != nullptr);
+    if (src) {
+        static const struct {
+            const char *line;
+            log_severity want;
+        } rows[] = {
+            { "{\"msg\":\"a\",\"x\":1,\"status\":200,\"y\":\"foo\"}", LOG_SEV_INFO },
+            { "{\"msg\":\"a\",\"x\":2,\"status\":500,\"y\":\"bar\"}", LOG_SEV_ERROR },
+            { "{\"msg\":\"a\",\"x\":3,\"status\":404,\"y\":\"baz\"}", LOG_SEV_WARN },
+            { "{\"msg\":\"a\",\"x\":4,\"status\":404,\"level\":\"debug\"}", LOG_SEV_DEBUG },
+            { "{\"msg\":\"a\",\"x\":5,\"status\":101,\"response_code\":501}", LOG_SEV_ERROR },
+            { "{\"msg\":\"a\",\"x\":6,\"code\":500,\"y\":\"foo\"}", LOG_SEV_UNKNOWN },
+            { "{\"msg\":\"a\",\"x\":7,\"status\":503,\"y\":\"foo\"}", LOG_SEV_ERROR },
+        };
+        entry e = { .src = src, .line_count = 1, .ts_ns = 11 };
+        for (size_t j = 0; j < _Countof(rows); j++) {
+            e.msg     = rows[j].line;
+            e.msg_len = strlen(e.msg);
+            parsed_line pl;
+            (void)pipeline_preview(r.pipe, &e, &pl);
+            CHECK(pl.matched);
+            CHECK_U64(pl.severity, rows[j].want);
+            if (j == 1 || j == 2)
+                CHECK(pl.layout_id != 0);
+        }
+
+        // Two candidate status fields need their original order. A valid
+        // explicit severity wins even if it is the very last field.
+        static const char *const levels[] = { "?", "debug", "warn", "info" };
+        static const log_severity want[] = {
+            LOG_SEV_ERROR, LOG_SEV_DEBUG, LOG_SEV_WARN, LOG_SEV_INFO
+        };
+        char line[256];
+        pipeline_configure(r.pipe, r.cfg, nullptr, 0);
+        for (unsigned j = 0; j < 20; j++) {
+            snprintf(line, sizeof(line),
+                     "{\"a\":1,\"status\":%u,\"x\":4,\"response_code\":500,"
+                     "\"x2\":5,\"severity\":\"%s\",\"tail\":\"ok\"}",
+                     j % 4 ? 404u : 100u, levels[j % 4]);
+            e.msg     = line;
+            e.msg_len = strlen(line);
+            parsed_line pl;
+            (void)pipeline_preview(r.pipe, &e, &pl);
+            CHECK_U64(pl.severity, want[j % 4]);
+            if (j)
+                CHECK(pl.layout_id != 0);
+        }
+        source_release(src);
+    }
+    rig_down(&r);
+}
+
+static void test_json_fields_survive_changes(void)
+{
+#define JSON_CONFIG                                                                             \
+    "redact: {keys: [token]}\n"                                                                \
+    "sinks: [{name: a, type: loki, url: 'http://loki:3100/loki/api/v1/push'}]\n"              \
+    "routes: [{match: {}, sinks: [a]}]\n"
+    static const struct {
+        const char *key, *value, *expected;
+    } rows[] = {
+        { "b", "learn", "learn" },
+        { "b", "short", "short" },
+        { "b", "", "" },
+        { "b", "longer than the previous value", "longer than the previous value" },
+        { "b", "token=fake", "token=" REDACT_MASK },
+        { "token", "x", REDACT_MASK },
+        { "b", "ok", "ok" },
+        { "b", "old", "rewritten" },
+        { "b", "old again", "rewritten" },
+    };
+    rig r, change;
+    if (!rig_up(&r, JSON_CONFIG, nullptr))
+        return;
+    if (!rig_up(&change, JSON_CONFIG "edit: [{set: {b: rewritten}}]\n", nullptr)) {
+        rig_down(&r);
+        return;
+    }
+    uint64_t before = record_live_bytes();
+    sink a = { 0 };
+    CHECK(sink_init(&a, "a", &keeps, 64, 1u << 20));
+    a.accepts_compact = true;
+    sink *sinks[] = { &a };
+    pipeline_configure(r.pipe, r.cfg, sinks, 1);
+    source *src = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 64);
+    CHECK(src != nullptr);
+    if (src) {
+        char line[256];
+        uint64_t end = 0;
+        // Hold the old rows through a reload and overwrite each input.
+        for (unsigned i = 0; i < _Countof(rows); i++) {
+            if (i + 2 == _Countof(rows)) {
+                change.cfg->generation = r.cfg->generation + 1;
+                pipeline_configure(r.pipe, change.cfg, sinks, 1);
+            }
+            snprintf(line, sizeof(line), "{\"msg\":\"json\",\"a\":%u,\"%s\":\"%s\"}",
+                     i, rows[i].key, rows[i].value);
+            CHECK(emit_line(r.pipe, src, end += 10, line));
+        }
+        memset(line, '?', sizeof(line));
+        for (unsigned i = 0; i < _Countof(rows); i++) {
+            record *rec = rqueue_pop(&a.q);
+            CHECK(rec != nullptr);
+            if (!rec)
+                break;
+            if (i == 2 || i == 3)
+                CHECK(rec->shared_keys);
+            CHECK_MEM(rec->msg, rec->msg_len, "json");
+            CHECK_U64(rec->field_count, 2);
+            record_field_iter it;
+            record_fields_begin(rec, &it);
+            log_field f;
+            if (record_field_next(&it, &f)) {
+                CHECK_MEM(f.key, f.key_len, "a");
+                CHECK(f.val_len == 1 && f.val[0] == '0' + (char)i);
+            } else
+                CHECK(false);
+            if (record_field_next(&it, &f)) {
+                CHECK_MEM(f.key, f.key_len, rows[i].key);
+                CHECK_MEM(f.val, f.val_len, rows[i].expected);
+            } else
+                CHECK(false);
+            CHECK(!record_field_next(&it, &f));
+            CHECK_U64(record_field_data_bytes(rec),
+                      2 + strlen(rows[i].key) + strlen(rows[i].expected));
+            record_release(rec);
+        }
+        CHECK_U64(src->safe_offset, end);
+        source_release(src);
+    }
+    sink_destroy(&a);
+    rig_down(&r);
+    rig_down(&change);
+    CHECK_U64(record_live_bytes(), before);
+#undef JSON_CONFIG
+}
+
 static void test_loki_logfmt_survives_changes(void)
 {
 #define LOGFMT_CONFIG "parse: {text: {default: logfmt}}\n"                                 \
@@ -1685,6 +1830,8 @@ static void test_route_a_table_that_asks_nothing(void)
 void suite_matching(void)
 {
     arena_init(&g_arena, 32 * 1024);
+    test_run("matching/json-severity-after-layout-change", test_json_severity_after_layout_change);
+    test_run("matching/json-fields-survive-changes", test_json_fields_survive_changes);
     test_run("matching/logconfig-rebinds-multiline-limits", test_logconfig_rebinds_multiline_limits);
     test_run("matching/custom-selector-precedence", test_custom_selector_precedence);
     test_run("matching/restored-time-field-key-limit", test_restored_time_field_key_limit);

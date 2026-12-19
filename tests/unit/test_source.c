@@ -1735,6 +1735,77 @@ static void test_logfmt_repeated_values(void)
     CHECK_U64(record_live_bytes(), before);
 }
 
+static void test_layout_ids_are_scoped_by_format(void)
+{
+    // JSON and logfmt have independent counters. A shared table may
+    // outlive either parser's layout and see the same numeric ID.
+    static const char line[] = "method=GET path=\"/api/v1/items?priority=1\" protocol=HTTP/2 "
+                               "response_code=200 response_flags=- trace_id=12345678901234567890 "
+                               "upstream_service=inventory";
+    log_field fields[7];
+    logfmt_summary info;
+    for (unsigned i = 0; i < 160; i++)
+        CHECK_U64(text_scan_fields(line, strlen(line), fields, _Countof(fields), &info),
+                  _Countof(fields));
+    CHECK(info.logfmt_layout_id != 0);
+
+    uint64_t before = record_live_bytes();
+    source *s = make_source(8);
+    record_keys *keys = nullptr;
+    record *rows[4] = { 0 };
+    record_spec spec = { .src = s, .keys_plain = true, .allow_compact = true,
+                         .fields = fields, .field_count = _Countof(fields),
+                         .layout_id = info.logfmt_layout_id };
+    for (unsigned i = 0; i < _Countof(rows); i++) {
+        bool json = i != 2;
+        spec.layout = json ? RECORD_KEYS_JSON : RECORD_KEYS_LOGFMT;
+        spec.msg = json ? "ok" : line;
+        spec.msg_len = strlen(spec.msg);
+        fields[0].val = json ? "POST" : line + 7;
+        fields[0].val_len = json ? 4 : 3;
+        uint32_t bytes = 0;
+        for (size_t j = 0; j < _Countof(fields); j++)
+            bytes += fields[j].val_len;
+        spec.json_value_bytes = json ? (uint16_t)bytes : 0;
+        CHECK(source_track(s, 10 + i, &spec.seq));
+        rows[i] = record_new_cached(&spec, &keys);
+        CHECK(rows[i] && rows[i]->shared_keys);
+    }
+    record_keys_release(keys);
+    for (unsigned i = _Countof(rows); i-- > 0;) {
+        if (!rows[i])
+            continue;
+        record *r = rows[i];
+        CHECK(record_compact_logfmt(r) == (i == 2));
+        char msg[sizeof(line)];
+        if (record_message_len(r) < sizeof(msg)) {
+            record_write_message(msg, r);
+            CHECK_MEM(msg, record_message_len(r), i == 2 ? line : "ok");
+        } else
+            CHECK(false);
+        record_field_iter it;
+        record_fields_begin(r, &it);
+        log_field got;
+        for (unsigned j = 0; j < _Countof(fields); j++) {
+            if (!record_field_next(&it, &got)) {
+                CHECK(false);
+                break;
+            }
+            const log_field *f = &fields[j];
+            CHECK(got.key_len == f->key_len && !memcmp(got.key, f->key, f->key_len));
+            if (!j)
+                CHECK_MEM(got.val, got.val_len, i == 2 ? "GET" : "POST");
+            else
+                CHECK(got.val_len == f->val_len && !memcmp(got.val, f->val, f->val_len));
+        }
+        CHECK(!record_field_next(&it, &got));
+        record_release(r);
+    }
+    CHECK_U64(s->safe_offset, 13);
+    source_release(s);
+    CHECK_U64(record_live_bytes(), before);
+}
+
 static void test_logfmt_tagged_layouts(void)
 {
     uint64_t before = record_live_bytes();
@@ -1764,7 +1835,7 @@ static void test_logfmt_tagged_layouts(void)
         for (unsigned i = 0; i < 160; i++)
             CHECK_U64(text_scan_fields(input, used, fields, _Countof(fields), &info), _Countof(fields));
         CHECK(info.logfmt_layout_id != 0);
-        spec.logfmt_layout_id = info.logfmt_layout_id;
+        spec.layout_id = info.logfmt_layout_id;
         spec.msg_len = used;
         spec.end_offset = 100 + j;
         CHECK(source_track(s, spec.end_offset, &spec.seq));
@@ -1847,8 +1918,8 @@ static void test_logfmt_changing_columns(void)
         logfmt_summary info = { 0 };
         for (unsigned i = 0; i < (j ? 1u : 160u); i++)
             CHECK_U64(text_scan_fields(input, used, fields, _Countof(fields), &info), _Countof(fields));
-        CHECK(info.logfmt_layout_id && (!j || info.logfmt_layout_id == spec.logfmt_layout_id));
-        spec.logfmt_layout_id = info.logfmt_layout_id;
+        CHECK(info.logfmt_layout_id && (!j || info.logfmt_layout_id == spec.layout_id));
+        spec.layout_id = info.logfmt_layout_id;
         spec.msg_len = used;
         spec.end_offset = 100 + j;
         CHECK(source_track(s, spec.end_offset, &spec.seq));
@@ -3138,6 +3209,7 @@ void suite_source(void)
     test_run("record/short-message-fields", test_record_short_message_fields);
     test_run("record/logfmt-values-only", test_logfmt_values_only);
     test_run("record/logfmt-repeated-values", test_logfmt_repeated_values);
+    test_run("record/layout-ids-are-scoped-by-format", test_layout_ids_are_scoped_by_format);
     test_run("record/logfmt-tagged-layouts", test_logfmt_tagged_layouts);
     test_run("record/logfmt-changing-columns", test_logfmt_changing_columns);
     test_run("record/logfmt-live-rows", test_logfmt_live_rows);

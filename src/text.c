@@ -557,7 +557,7 @@ static bool logfmt_event(arena *scratch, const json_parse_config *cfg, const cha
         // needs the complete original separator appended to it.
         if (out->msg + out->msg_len != nl)
             head = without_cr(line, head);
-        out->logfmt_layout_id = 0; // The scan covered only the header.
+        out->layout_id = 0; // The scan covered only the header.
         append_detail(scratch, out, line, head, len);
     }
     return true;
@@ -3152,7 +3152,7 @@ static bool direct_logfmt(const json_parse_config *cfg, const char *line, size_t
     if (!message) {
         out->layout = RECORD_KEYS_LOGFMT;
         if (n == len)
-            out->logfmt_layout_id = summary.logfmt_layout_id;
+            out->layout_id = summary.logfmt_layout_id;
     }
     return accept(out, out->severity, msg.s, msg.len);
 }

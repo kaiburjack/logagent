@@ -1218,7 +1218,7 @@ static pat_context format_context(pipeline *p, const entry *e, const parsed_line
     };
 }
 
-static void infer_default(const entry *e, parsed_line *pl)
+static void infer_default(const entry *e, parsed_line *pl, const parse_layout *layout)
 {
     if (!e->made &&
         ((pl->severity == LOG_SEV_UNKNOWN && multiline_go_evidence(e->msg, e->msg_len)) ||
@@ -1228,8 +1228,16 @@ static void infer_default(const entry *e, parsed_line *pl)
     if (e->joined && pl->severity == LOG_SEV_UNKNOWN &&
         multiline_python_exception(e->msg, e->msg_len))
         pl->severity = LOG_SEV_ERROR;
-    if (pl->severity == LOG_SEV_UNKNOWN && pl->field_count && !e->made)
-        (void)parse_severity_from_fields(pl->fields, pl->field_count, &pl->severity);
+    if (pl->severity == LOG_SEV_UNKNOWN && pl->field_count && !e->made) {
+        uint32_t first = 0, end = pl->field_count;
+        // Only a completely verified layout preserves the positions of
+        // possible level and status fields. Keep their original priority.
+        if (pl->layout == RECORD_KEYS_JSON && pl->layout_id && pl->layout_id == layout->id) {
+            first = layout->infer_first;
+            end = layout->infer_end;
+        }
+        (void)parse_severity_from_fields(pl->fields + first, end - first, &pl->severity);
+    }
 }
 
 typedef struct {
@@ -1321,7 +1329,7 @@ static void parse_event(pipeline *p, const entry *e, parsed_line *pl, parse_stat
     status->stamp = believed_time(p, pl, e, &status->restamped);
 
     if (!prog || !format_infers(prog))
-        infer_default(e, pl);
+        infer_default(e, pl, &p->layout);
 
     status->message = e->made || (pl->msg && !(pl->msg == e->msg && pl->msg_len == e->msg_len));
     if (!pl->msg) {
@@ -1350,8 +1358,7 @@ bool pipeline_emit(void *ud, const entry *e)
     uint32_t masked = 0;
     const redact_rule *rr = redact_for(p, e->src);
     if (redact_rule_active(rr))
-        masked = redact_apply_plan(&p->rmemo_plan, &p->scratch, &p->redacted, &pl.msg, &pl.msg_len,
-                                   pl.fields, pl.field_count);
+        masked = redact_apply_line(&p->rmemo_plan, &p->scratch, &p->redacted, &pl);
 
     source_resolve_workload(e->src, &p->meta, p->cfg->enrich.workload,
                             p->cfg->generation);
@@ -1374,7 +1381,7 @@ bool pipeline_emit(void *ud, const entry *e)
     uint32_t edited = 0;
     if (p->edits && p->edits->count) {
         pl.layout = RECORD_KEYS_DYNAMIC;
-        pl.logfmt_layout_id = 0;
+        pl.layout_id = 0;
         uint16_t         steps;
         const cond_insn *edit_plan = edits_for(p, e->src, &steps);
         if (steps > 1)
@@ -1477,7 +1484,8 @@ bool pipeline_emit(void *ud, const entry *e)
         // Only a single owner can expand the record on a sink replacement.
         .allow_compact = (sinks & p->compact_sinks) && !(sinks & (sinks - 1)),
         .layout      = pl.layout,
-        .logfmt_layout_id = masked || pl.lift_incomplete ? 0 : pl.logfmt_layout_id,
+        .json_value_bytes = pl.json_value_bytes,
+        .layout_id   = masked || pl.lift_incomplete ? 0 : pl.layout_id,
         .line_count  = e->line_count,
         .fields      = pl.fields,
         .field_count = pl.field_count,

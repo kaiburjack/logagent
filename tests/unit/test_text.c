@@ -435,23 +435,23 @@ static void test_logfmt_layout_identity(void)
     parsed_line out;
     parsed_line_reset(&out);
     CHECK(text_parse_logfmt_scan(a, &cfg, other, n, &out, nullptr));
-    CHECK_U64(out.logfmt_layout_id, id);
+    CHECK_U64(out.layout_id, id);
     CHECK(field_is(&out, "aa", "two") && field_is(&out, "bb", "four"));
     // Stripping CR or clipping values leaves a different representation.
     parsed_line_reset(&out);
     CHECK(text_parse_logfmt_scan(a, &cfg, other, n + 1, &out, nullptr));
     CHECK_MEM(out.msg, out.msg_len, other);
-    CHECK_U64(out.logfmt_layout_id, 0);
+    CHECK_U64(out.layout_id, 0);
     static const char joined[] = "aa=two bb=\"four\" cc=4 dd=5 ee=6 ff=7\n   detail";
     parsed_line_reset(&out);
     CHECK(text_parse(TEXT_ISTIO, a, &cfg, joined, sizeof(joined) - 1, &out));
-    CHECK(out.lift_incomplete && out.logfmt_layout_id == 0);
+    CHECK(out.lift_incomplete && out.layout_id == 0);
     CHECK_MEM(out.msg, out.msg_len, joined);
     CHECK(field_is(&out, "ff", "7"));
     cfg.max_field_bytes = 3;
     parsed_line_reset(&out);
     CHECK(text_parse_logfmt_scan(a, &cfg, other, n, &out, nullptr));
-    CHECK(out.lift_incomplete && out.logfmt_layout_id == 0);
+    CHECK(out.lift_incomplete && out.layout_id == 0);
 
     // Both the key set and the quote mask are part of the identity.
     const char *rows[] = { moved, renamed, first };

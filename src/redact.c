@@ -331,6 +331,10 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
             open_add(plan, &turn, r->keys[k], n, OPEN_KEY);
         }
     }
+    plan->checked_json   = 0;
+    plan->checked_spring = false;
+    plan->spring_keys    = true;
+    plan->json_keys      = true;
     if (r->shapes & REDACT_SHAPE_BEARER) {
         open_add(plan, &turn, "bearer ", 7, OPEN_CASELESS);
         open_add(plan, &turn, "basic ", 6, OPEN_CASELESS);
@@ -1612,8 +1616,9 @@ uint32_t redact_apply(const redact_rule *r, arena *scratch, buf *out, const char
     return redact_apply_plan(&plan, scratch, out, msg, msg_len, fields, field_count);
 }
 
-uint32_t redact_apply_plan(const redact_plan *plan, arena *scratch, buf *out, const char **msg,
-                           size_t *msg_len, log_field *fields, uint32_t field_count)
+static uint32_t apply_plan(const redact_plan *plan, arena *scratch, buf *out, const char **msg,
+                           size_t *msg_len, log_field *fields, uint32_t field_count,
+                           bool in_message, bool names_clear)
 {
     redact_span spans[REDACT_MAX_SPANS];
     uint32_t    total = 0;
@@ -1621,6 +1626,8 @@ uint32_t redact_apply_plan(const redact_plan *plan, arena *scratch, buf *out, co
     if (*msg && *msg_len) {
         bool possible = may_mask(plan, *msg, *msg_len, plan->scan_min);
         if (!possible && *msg_len >= plan->scan_min && field_count && fields[0].key == *msg) {
+            if (in_message)
+                return 0;
             uint32_t i = 0;
             while (i < field_count && log_field_in_message(&fields[i], *msg, *msg_len))
                 i++;
@@ -1644,7 +1651,7 @@ uint32_t redact_apply_plan(const redact_plan *plan, arena *scratch, buf *out, co
         log_field *fld = &fields[f];
         if (fld->val_len == 0)
             continue;
-        if (key_names_secret(plan, fld->key, fld->key_len)) {
+        if (!names_clear && key_names_secret(plan, fld->key, fld->key_len)) {
             if (is_mask(fld->val, fld->val_len))
                 continue;
             fld->val     = REDACT_MASK;
@@ -1667,4 +1674,51 @@ uint32_t redact_apply_plan(const redact_plan *plan, arena *scratch, buf *out, co
         total += n;
     }
     return total;
+}
+
+uint32_t redact_apply_plan(const redact_plan *plan, arena *scratch, buf *out, const char **msg,
+                           size_t *msg_len, log_field *fields, uint32_t field_count)
+{
+    return apply_plan(plan, scratch, out, msg, msg_len, fields, field_count, false, false);
+}
+
+static bool masks_any_key(const redact_plan *plan, const parsed_line *pl)
+{
+    for (uint32_t i = 0; i < pl->field_count; i++)
+        if (key_names_secret(plan, pl->fields[i].key, pl->fields[i].key_len))
+            return true;
+    return false;
+}
+
+uint32_t redact_apply_line(redact_plan *plan, arena *scratch, buf *out, parsed_line *pl)
+{
+    uint32_t count       = pl->field_count;
+    bool     names_clear = false;
+    if (pl->layout == RECORD_KEYS_JSON && pl->layout_id && !plan->unproven) {
+        // The layout verifies every key. Only the decision about names
+        // survives a line. Each new value is still checked by length.
+        if (plan->checked_json != pl->layout_id) {
+            plan->checked_json = pl->layout_id;
+            plan->json_keys    = masks_any_key(plan, pl);
+        }
+        names_clear = !plan->json_keys;
+        if (names_clear && pl->json_longest < plan->scan_min)
+            count = 0;
+    } else if (pl->layout == RECORD_KEYS_SPRING && count == 4) {
+        if (!plan->checked_spring) {
+            plan->checked_spring = true;
+            plan->spring_keys    = masks_any_key(plan, pl);
+        }
+        names_clear = !plan->spring_keys;
+        // These four values share the input with the message suffix.
+        // Screen them together, bounding the extra work on padded headers.
+        const char *start  = pl->fields[0].val;
+        size_t      header = (size_t)(pl->msg - start);
+        if (names_clear && header <= 256 &&
+            !may_mask(plan, start, header + pl->msg_len, plan->scan_min))
+            return 0;
+    }
+    bool in_message = pl->layout == RECORD_KEYS_LOGFMT && pl->layout_id && !pl->lift_incomplete;
+    return apply_plan(plan, scratch, out, &pl->msg, &pl->msg_len, pl->fields, count,
+                      in_message, names_clear);
 }

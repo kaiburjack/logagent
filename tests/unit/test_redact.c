@@ -7,6 +7,7 @@
 #include "redact.h"
 #include "suites.h"
 #include "test.h"
+#include "text.h"
 #include "util.h"
 
 static arena g_scratch;
@@ -163,6 +164,128 @@ static void test_borrowed_fields_agree_with_copies(void)
     log_field short_field = { short_msg, 4, short_msg + 4, 1 };
     CHECK_U64(redact_apply_plan(&plan, scratch(), &g_out, &short_msg, &len, &short_field, 1), 1);
     CHECK_MEM(short_field.val, short_field.val_len, REDACT_MASK);
+}
+
+// Compare the pipeline's fresh parsed-line entry point with the public
+// span API. Changing a rule on the same plan must reset every cached decision.
+static uint32_t compare_parsed_mask(redact_plan *plan, parsed_line *pl)
+{
+    parsed_line copy = *pl;
+    buf ref = { 0 };
+    uint32_t want = redact_apply_plan(plan, scratch(), &ref, &copy.msg, &copy.msg_len,
+                                      copy.fields, copy.field_count);
+    uint32_t got = redact_apply_line(plan, scratch(), &g_out, pl);
+    CHECK_U64(got, want);
+    CHECK(pl->msg_len == copy.msg_len && !memcmp(pl->msg, copy.msg, copy.msg_len));
+    CHECK_U64(pl->field_count, copy.field_count);
+    for (uint32_t i = 0; i < pl->field_count; i++) {
+        const log_field *a = &pl->fields[i], *b = &copy.fields[i];
+        CHECK(a->key_len == b->key_len && !memcmp(a->key, b->key, b->key_len));
+        CHECK(a->val_len == b->val_len && !memcmp(a->val, b->val, b->val_len));
+    }
+    buf_free(&ref);
+    return got;
+}
+
+static void test_mask_parsed_text(void)
+{
+    static const char *const keys[] = { "PiD", "application", "THREAD", "logger", "unused" };
+    static const char *const lines[] = {
+        "2026-08-24T10:11:33Z  INFO 9 --- [api] [thread1] a.B : ok",
+        "2026-08-24T10:11:33Z  INFO 9 --- [token=fake] [thread1] a.B : ok",
+        "2026-08-24T10:11:33Z  INFO 9 --- [api] [ token=fake] a.B : ok",
+        "2026-08-24T10:11:33Z  INFO 9 --- [api] [thread1] token=fake : ok",
+        "2026-08-24T10:11:33Z  INFO 9 --- [api] [thread1] a.B : token=fake",
+        "2026-08-24T10:11:33Z  INFO 9 --- [api] [thread1] a.B : trace\n  token=fake",
+        "2026-08-24T10:11:33Z  INFO 9 --- [api] [thread1] a.B : ",
+        "2026-08-24T10:11:33Z  INFO 9 --- [thread1] a.B : token=fake",
+    };
+    json_parse_config cfg;
+    parse_config_defaults(&cfg);
+    parse_config_index(&cfg);
+    redact_plan plan;
+    for (size_t j = 0; j < _Countof(keys); j++) {
+        redact_rule rule = { .keys = { "token", keys[j] }, .key_count = 2 };
+        redact_plan_init(&plan, &rule);
+        for (size_t i = 0; i < _Countof(lines); i++) {
+            arena_reset(scratch());
+            parsed_line pl = { 0 };
+            CHECK(text_parse(TEXT_SPRING, scratch(), &cfg, lines[i], strlen(lines[i]), &pl));
+            CHECK((pl.layout == RECORD_KEYS_SPRING) == (i + 1 < _Countof(lines)));
+            uint32_t masked = compare_parsed_mask(&plan, &pl);
+            if (i == 0)
+                CHECK_U64(masked, j < 4 ? 1 : 0);
+            if (i >= 1 && i <= 5)
+                CHECK(masked > 0);
+        }
+    }
+
+    redact_rule rule = std_rule();
+    redact_plan_init(&plan, &rule);
+    for (unsigned i = 0; i < 306; i++) {
+        char line[480];
+        int n = snprintf(line, sizeof(line),
+                         "2026-08-24T10:11:33Z  INFO 9 --- [api] [%*s] a.B : token=fake",
+                         (int)i, "w");
+        arena_reset(scratch());
+        parsed_line pl = { 0 };
+        CHECK(text_parse(TEXT_SPRING, scratch(), &cfg, line, (size_t)n, &pl));
+        CHECK_U64(compare_parsed_mask(&plan, &pl), 1);
+    }
+
+    bool verified = false;
+    for (unsigned i = 0; i < 200; i++) {
+        const char *line = i % 2 ? "a=0 b=1 c=2 d=3 e=4 f=\"token=fake\""
+                                 : "a=0 b=1 c=2 d=3 e=4 f=\"trace=okay\"";
+        arena_reset(scratch());
+        parsed_line pl = { 0 };
+        CHECK(text_probe_logfmt_single(scratch(), &cfg, line, strlen(line), &pl));
+        verified |= pl.layout_id != 0;
+        CHECK_U64(compare_parsed_mask(&plan, &pl), i % 2 ? 2 : 0);
+    }
+    CHECK(verified);
+}
+
+static void test_mask_verified_json(void)
+{
+    static const char *const lines[] = {
+        "{\"msg\":\"ok\",\"a\":1,\"b\":\"ok\"}",
+        "{\"msg\":\"ok\",\"a\":2,\"b\":\"token=x\"}",
+        "{\"msg\":\"ok\",\"a\":1,\"b\":\"tok\\u0065n=fake\"}",
+        "{\"msg\":\"token=fake\",\"a\":1,\"b\":3}",
+        "{\"msg\":\"ok\",\"a\":4,\"TOKEN\":\"x\"}",
+        "{\"msg\":\"ok\",\"a\":1,\"b\":\"\"}",
+        "{\"msg\":\"ok\",\"a\":1,\"b\":\"token=\"}",
+    };
+    json_parse_config cfg;
+    parse_config_defaults(&cfg);
+    parse_config_index(&cfg);
+    parse_layout layout = { 0 };
+    parsed_line pl;
+    buf rendered = { 0 };
+    redact_plan plan;
+    for (unsigned pass = 0; pass < 4; pass++) {
+        redact_rule rule = { .keys = { "token", "B" }, .key_count = (pass % 2) + 1 };
+        redact_plan_init(&plan, &rule);
+        for (unsigned j = 0; j < 2; j++) {
+            for (size_t i = 0; i < _Countof(lines); i++) {
+                CHECK(parse_line_cached(scratch(), &rendered, &cfg, lines[i], strlen(lines[i]),
+                                        &pl, &layout));
+                if (i == 4)
+                    CHECK_U64(pl.layout_id, 0);
+                if (j && i == 0)
+                    CHECK(pl.layout_id && pl.layout_id == layout.id);
+                uint32_t masked = compare_parsed_mask(&plan, &pl);
+                if (i == 0)
+                    CHECK_U64(masked, pass % 2);
+                if (i >= 1 && i <= 4)
+                    CHECK(masked >= 1);
+                if (i == 5)
+                    CHECK_U64(masked, 0);
+            }
+        }
+    }
+    buf_free(&rendered);
 }
 
 static void test_plan_is_the_rule(void)
@@ -1260,6 +1383,8 @@ static void test_value_on_the_next_line(void)
 
 void suite_redact(void)
 {
+    test_run("redact/mask-parsed-text", test_mask_parsed_text);
+    test_run("redact/mask-verified-json", test_mask_verified_json);
     test_run("redact/clean_line_untouched", test_clean_line_untouched);
     test_run("redact/scan_with_no_room", test_scan_with_no_room);
     test_run("redact/logfmt_password", test_logfmt_password);

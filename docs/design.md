@@ -181,7 +181,7 @@ an open group. A changed join program closes the old group before the next
 line, while a format change applies when an event is emitted. See
 [reload and recovery](join.md#reload-and-recovery).
 
-**Repeated JSON keys can share one layout.** The pipeline uses 1,232 bytes on a 64-bit build
+**Repeated JSON keys can share one layout.** The pipeline uses 1,256 bytes on a 64-bit build
 to remember the ordered names and roles of a complete, flat object with fewer than 32 members.
 Each name must fit in 32 bytes and be safe to write between quotes without escaping. The scanner
 compares each key together with its quotes, colon and opening brace or comma. For prefixes up
@@ -197,11 +197,24 @@ duplicates. On fallback the pipeline waits 64 eligible lines before learning ano
 During that wait the scanner can still match the leading keys shared by successive records.
 Reloading the configuration discards the layout.
 
+A full match with field values of at most 255 bytes gives the line a layout ID.
+The scanner records the sum and maximum of the current decoded field lengths.
+The layout also identifies the range of fields that could supply a severity or
+HTTP status. Default severity inference reads their values in the original order.
+A different name, a partial match or a wide value uses the full field list.
+
 **Redaction can skip short strings.** A key in a message needs room for a separator
 and at least one byte of value. The shortest token shape is `Basic ` followed by four
 encoded bytes. The redactor computes a minimum length from the configured rules. Even
 when the message is too short to scan, the redactor checks structured field names
 so a secret field with a one-byte value is still masked.
+
+The redactor remembers whether any field name matches a rule for one verified
+JSON layout and for the four fixed Spring fields. Changing the rules clears both
+decisions. If the names are clear and all JSON values are shorter than the minimum,
+only the message needs scanning. For a Spring header of up to 256 bytes from the PID
+to the message, a single pass can screen the original field values and message
+together. A possible match still requires the individual checks.
 
 For logfmt messages starting with the first field's key, the redactor can check the
 message and fields together. It must have searched the whole message and found no
@@ -245,7 +258,8 @@ if the file was removed or its read position reset in the meantime.
 The table keeps the total number of name bytes used when sizing outgoing requests. Every
 name and length must match in order. The Spring parser can identify the fixed sequence
 `pid`, `application`, `thread`, `logger`. When both the table and the record have that
-layout, the sizing pass only needs to check the value lengths. Edits disable this shortcut.
+layout, the sizing pass only needs to check the value lengths. For an exact JSON layout
+match it can use the sum from the scanner. Editing or masking clears the JSON ID.
 For other layouts it checks each name as it goes. At the first mismatch or wide value it
 continues counting from that field. A different set of names stays in its own record while the
 table is in use. The same fallback handles large fields, allocation failure and a source still

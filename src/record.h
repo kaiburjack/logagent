@@ -78,6 +78,7 @@ typedef enum : uint8_t {
     RECORD_KEYS_DYNAMIC = 0,
     RECORD_KEYS_SPRING,
     RECORD_KEYS_LOGFMT,
+    RECORD_KEYS_JSON,
 } record_layout;
 
 typedef struct {
@@ -133,6 +134,7 @@ typedef struct {
     uint32_t     read_ms;
     log_stream   stream;
     log_severity severity;
+    uint16_t     json_value_bytes; // Sum for this verified JSON line only.
     const char  *msg;
     size_t       msg_len;
     bool         truncated;
@@ -147,9 +149,10 @@ typedef struct {
     uint32_t         line_count;
     uint32_t         field_count;
     const log_field *fields;
-    // Only valid for the original complete logfmt line and its unmodified
-    // fields. Leave zero when the encoder must validate their positions.
-    uint64_t         logfmt_layout_id;
+    // Set only for verified names in their original order. Logfmt also
+    // requires matching offsets and quotes. JSON requires the current
+    // json_value_bytes and a one-byte length for every value.
+    uint64_t         layout_id;
 } record_spec;
 
 static inline uint32_t record_stamp(uint64_t ns)

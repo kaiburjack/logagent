@@ -328,20 +328,49 @@ static bool column_role(const json_parse_config *cfg, const json_scan_member *m,
     return true;
 }
 
+static bool level_name(const char *s, size_t n)
+{
+    return (n == 5 && memcmp(s, "level", 5) == 0) ||
+           (n == 8 && memcmp(s, "severity", 8) == 0);
+}
+
+static bool status_name(const char *s, size_t n)
+{
+    return (n == 6 && memcmp(s, "status", 6) == 0) ||
+           (n == 13 && memcmp(s, "response_code", 13) == 0);
+}
+
 [[gnu::noinline]] static void remember_layout(parse_layout *layout, const json_parse_config *cfg,
                                               const json_scan_member *batch, uint32_t n,
                                               const parsed_line *out)
 {
-    bool plain = true;
+    bool    plain = true;
+    uint8_t field = 0;
+    layout->infer_first = 0;
+    layout->infer_end   = 0;
+    layout->before_last = 0;
     for (uint32_t i = 0; i < n; i++) {
         const json_scan_member *m = &batch[i];
         if (!m->val.s || !json_key_prefix_init(&layout->columns[i], m->key, m->key_len, i == 0))
             return;
         if (!column_role(cfg, m, &layout->roles[i]))
             return;
-        if (layout->roles[i] == PARSE_ROLE_FIELD)
+        if (layout->roles[i] == PARSE_ROLE_FIELD) {
             plain &= record_name_is_plain(m->key, m->key_len);
+            if (level_name(m->key, m->key_len) || status_name(m->key, m->key_len)) {
+                if (!layout->infer_end)
+                    layout->infer_first = field;
+                layout->infer_end = (uint8_t)(field + 1);
+            }
+            field++;
+            if (i + 1 < n)
+                layout->before_last |= key_bloom_bit(m->key, m->key_len);
+        }
     }
+    // A replacement or reload must never give queued keys a new meaning.
+    // Zero disables reuse if the process ever exhausts the counter.
+    static uint64_t serial;
+    layout->id           = serial < UINT64_MAX ? ++serial : 0;
     layout->key_bloom    = out->key_bloom;
     layout->plain        = plain;
     layout->count        = n;
@@ -362,13 +391,23 @@ static bool column_role(const json_parse_config *cfg, const json_scan_member *m,
             continue;
         uint8_t role;
         if (!verified || layout->roles[i] != PARSE_ROLE_FIELD ||
-            !m->key_len || m->key_len > PARSE_MAX_KEY_BYTES ||
-            !column_role(cfg, m, &role) || role != PARSE_ROLE_FIELD)
+            !m->key_len || m->key_len > PARSE_MAX_KEY_BYTES)
+            return false;
+        unsigned shape = parse_key_shape(m->key[0], m->key_len);
+        if (((cfg->role_shapes[shape >> 6] >> (shape & 63u)) & 1u) &&
+            (!column_role(cfg, m, &role) || role != PARSE_ROLE_FIELD))
             return false;
         out->keys_plain &= record_name_is_plain(m->key, m->key_len);
         changed = true;
     }
-    if (changed) {
+    // A varying final field only needs a duplicate check against the
+    // verified prefix. Both the name and value come from this line.
+    if (changed && layout->count == verified + 1) {
+        uint64_t bit = key_bloom_bit(batch[verified].key, batch[verified].key_len);
+        if (layout->before_last & bit)
+            return false;
+        out->key_bloom = layout->before_last | bit;
+    } else if (changed) {
         uint64_t bloom = 0;
         for (uint32_t i = 0; i < layout->count; i++) {
             if (layout->roles[i] != PARSE_ROLE_FIELD)
@@ -391,7 +430,8 @@ static bool apply_layout(const parse_layout *layout, const json_scan_member *bat
     out->keys_plain = layout->plain;
     if (verified != layout->count && !check_remaining_keys(layout, batch, cfg, verified, out))
         return false;
-    uint32_t field = 0;
+    static_assert(PARSE_LAYOUT_MAX * UINT8_MAX <= UINT16_MAX);
+    uint32_t field = 0, bytes = 0, longest = 0;
     for (uint32_t i = 0; i < layout->count; i++) {
         const json_key_prefix  *col = &layout->columns[i];
         const json_scan_member *m   = &batch[i];
@@ -400,6 +440,9 @@ static bool apply_layout(const parse_layout *layout, const json_scan_member *bat
         case PARSE_ROLE_FIELD:
             if (!v->s || v->len > cap || (v->kind == JSON_NULL && !cfg->lift_nulls))
                 return false;
+            bytes += (uint32_t)v->len;
+            if (v->len > longest)
+                longest = (uint32_t)v->len;
             out->fields[field++] =
                 (log_field){ m->key, (uint32_t)m->key_len, v->s, (uint32_t)v->len };
             break;
@@ -425,6 +468,14 @@ static bool apply_layout(const parse_layout *layout, const json_scan_member *bat
         default:
             return false;
         }
+    }
+    // A changed suffix can keep the same roles. Only a complete key
+    // match permits reuse of a key table or a decision about masking.
+    if (verified == layout->count && longest <= UINT8_MAX) {
+        out->layout           = RECORD_KEYS_JSON;
+        out->layout_id        = layout->id;
+        out->json_value_bytes = (uint16_t)bytes;
+        out->json_longest     = longest;
     }
     out->field_count = field;
     return true;
@@ -606,8 +657,7 @@ bool parse_severity_from_fields(const log_field *fields, uint32_t count, log_sev
     for (uint32_t i = 0; i < count; i++) {
         const log_field *f = &fields[i];
 
-        if ((f->key_len == 5 && memcmp(f->key, "level", 5) == 0) ||
-            (f->key_len == 8 && memcmp(f->key, "severity", 8) == 0)) {
+        if (level_name(f->key, f->key_len)) {
             log_severity sev;
             if (log_severity_parse(f->val, f->val_len, &sev)) {
                 *out = sev;
@@ -617,8 +667,7 @@ bool parse_severity_from_fields(const log_field *fields, uint32_t count, log_sev
         }
 
         if (status == LOG_SEV_UNKNOWN &&
-            ((f->key_len == 6 && memcmp(f->key, "status", 6) == 0) ||
-             (f->key_len == 13 && memcmp(f->key, "response_code", 13) == 0)) &&
+            status_name(f->key, f->key_len) &&
             f->val_len == 3 && f->val[0] >= '1' && f->val[0] <= '5' &&
             f->val[1] >= '0' && f->val[1] <= '9' && f->val[2] >= '0' && f->val[2] <= '9')
             status = http_status_severity(f->val[0]);

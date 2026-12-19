@@ -191,7 +191,7 @@ struct record_keys {
     bool          sampled;
     uint8_t       alternates;
     uint32_t      columns;
-    uint64_t      logfmt_layout_id;
+    uint64_t      layout_id;
     uint32_t      logfmt_quotes;
     uint32_t      changed_columns;
     uint32_t      tag_rows;
@@ -227,7 +227,7 @@ static record_keys *learn_keys(record_keys **cache, const record_spec *spec)
             return nullptr;
         *cache = keys;
     }
-    keys->logfmt_layout_id = 0;
+    keys->layout_id = spec->layout == RECORD_KEYS_JSON ? spec->layout_id : 0;
     keys->layout  = spec->layout;
     keys->count   = (uint8_t)spec->field_count;
     keys->bytes   = (uint16_t)(bytes - spec->field_count);
@@ -351,7 +351,8 @@ static record_keys *logfmt_values(const record_spec *spec, record_keys **cache,
             return nullptr;
         // The scanner rechecked the same names, quotes and boundaries.
         // Reuse only the sizes established by a successful full check.
-        if (spec->logfmt_layout_id && keys->logfmt_layout_id == spec->logfmt_layout_id) {
+        if (spec->layout_id && keys->layout == RECORD_KEYS_LOGFMT &&
+            keys->layout_id == spec->layout_id) {
             *quotes = keys->logfmt_quotes;
             *blob = keys->logfmt_bytes;
             return keys;
@@ -393,8 +394,9 @@ static record_keys *logfmt_values(const record_spec *spec, record_keys **cache,
         return nullptr;
     if (!names && !(keys = learn_keys(cache, spec)))
         return nullptr;
-    if (spec->logfmt_layout_id) {
-        keys->logfmt_layout_id = spec->logfmt_layout_id;
+    if (spec->layout_id) {
+        keys->layout = RECORD_KEYS_LOGFMT;
+        keys->layout_id = spec->layout_id;
         keys->logfmt_quotes = mask;
         keys->logfmt_bytes = (uint16_t)bytes;
         keys->column_tag = 0;
@@ -423,7 +425,7 @@ static record_keys *size_fields(const record_spec *spec, record_keys **cache,
     record_keys *keys = cache ? *cache : nullptr;
     uint32_t i = 0;
     if (keys && keys->count == spec->field_count) {
-        // Only the unedited four-field Spring parser promises fixed names in order.
+        // The unedited four-field Spring parser always has the same names in order.
         if (spec->layout == RECORD_KEYS_SPRING && keys->layout == spec->layout &&
             spec->field_count == 4) {
             const log_field *f = spec->fields;
@@ -431,6 +433,13 @@ static record_keys *size_fields(const record_spec *spec, record_keys **cache,
                 *blob = keys->bytes + f[0].val_len + f[1].val_len + f[2].val_len + f[3].val_len;
                 return keys;
             }
+        }
+        // The JSON scanner checked all names and summed the current
+        // one-byte value lengths. Never reuse lengths across lines.
+        if (spec->layout == RECORD_KEYS_JSON && keys->layout == RECORD_KEYS_JSON &&
+            spec->layout_id && keys->layout_id == spec->layout_id) {
+            *blob = keys->bytes + spec->json_value_bytes;
+            return keys;
         }
         const char *p = keys->names;
         for (; i < spec->field_count; i++) {
@@ -441,8 +450,13 @@ static record_keys *size_fields(const record_spec *spec, record_keys **cache,
             p += 1 + f->key_len;
             *blob += f->key_len + f->val_len;
         }
-        if (i == spec->field_count)
+        if (i == spec->field_count) {
+            if (spec->layout == RECORD_KEYS_JSON && spec->layout_id) {
+                keys->layout = RECORD_KEYS_JSON;
+                keys->layout_id = spec->layout_id;
+            }
             return keys;
+        }
     }
 
     uint32_t lengths = 0;
@@ -803,7 +817,7 @@ record *record_new(const record_spec *spec)
         if (keys->columns || !keys->sampled)
             saved = share_columns(keys, spec, &columns);
         // Even when every value changes, their lengths can be shared.
-        if (spec->logfmt_layout_id && !shared_tail && columns == keys->columns && keys->sources) {
+        if (spec->layout_id && !shared_tail && columns == keys->columns && keys->sources) {
             if (!keys->column_tag)
                 keys->column_tag = find_tags(keys, spec, columns, saved);
             if (keys->column_tag != TAG_FULL)

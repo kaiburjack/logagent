@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "record.h"
+#include "parse.h"
 #include "util.h"
 
 #define REDACT_MASK     "[REDACTED]"
@@ -49,7 +49,11 @@ typedef struct {
     uint8_t  scan_min;
     uint8_t  key_min;
     bool     unproven;
+    bool     checked_spring;
+    bool     spring_keys;
+    bool     json_keys;
     uint32_t group_open[8];
+    uint64_t checked_json;
 } redact_plan;
 
 static_assert(REDACT_MAX_KEYS <= 16, "redact_plan numbers a rule's keys in sixteen bits");
@@ -73,5 +77,8 @@ uint32_t redact_apply(const redact_rule *r, arena *scratch, buf *out, const char
 
 uint32_t redact_apply_plan(const redact_plan *plan, arena *scratch, buf *out, const char **msg,
                            size_t *msg_len, log_field *fields, uint32_t field_count);
+
+// Use only on a fresh parser result, before editing or replacing any spans.
+uint32_t redact_apply_line(redact_plan *plan, arena *scratch, buf *out, parsed_line *pl);
 
 #endif

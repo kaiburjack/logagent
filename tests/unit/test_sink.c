@@ -1153,7 +1153,7 @@ static void test_loki_switch_metadata_cache(void)
                     spec.field_count = 10;
                     spec.layout = RECORD_KEYS_LOGFMT;
                     spec.allow_compact = pass != 0;
-                    spec.logfmt_layout_id = info.logfmt_layout_id;
+                    spec.layout_id = info.logfmt_layout_id;
                 }
                 CHECK(source_track(spec.src, 24 * pass + j + 1, &spec.seq));
                 record_keys **cache = proxy ? &compact : &indexed;

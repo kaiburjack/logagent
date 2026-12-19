@@ -118,7 +118,9 @@ typedef struct {
     uint64_t      key_bloom;
     bool          keys_plain;
     record_layout layout;
-    uint64_t      logfmt_layout_id;
+    uint16_t      json_value_bytes;
+    uint32_t      json_longest;
+    uint64_t      layout_id;
     log_field     fields[PARSE_MAX_FIELDS];
 } parsed_line;
 
@@ -170,10 +172,14 @@ static constexpr uint32_t PARSE_LAYOUT_MAX = 32;
 
 typedef struct {
     uint64_t        key_bloom;
+    uint64_t        id;
+    uint64_t        before_last;
     uint32_t        count;
     uint8_t         prefix_count;
     uint8_t         skip;
     bool            plain;
+    uint8_t         infer_first;
+    uint8_t         infer_end;
     uint8_t         roles[PARSE_LAYOUT_MAX];
     json_key_prefix columns[PARSE_LAYOUT_MAX];
 } parse_layout;

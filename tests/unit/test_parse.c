@@ -498,6 +498,79 @@ static void check_cached(parse_layout *layout, const char *line)
             CHECK(record_name_is_plain(pl.fields[i].key, pl.fields[i].key_len));
 }
 
+static void test_verified_json_layout(void)
+{
+    setup();
+    g_cfg.max_field_bytes = 512;
+    parse_config_index(&g_cfg);
+    parse_layout layout = { 0 };
+    parsed_line pl;
+    static const char original[] = "{\"msg\":\"one\",\"alpha\":1,\"beta\":\"ok\"}";
+    static const char escaped[] = "{\"msg\":\"one\",\"alpha\":22,\"beta\":\"a\\nb\"}";
+    static const char changed[] = "{\"msg\":\"one\",\"alpha\":1,\"token\":\"x\"}";
+    static const char duplicate[] = "{\"msg\":\"one\",\"alpha\":1,\"alpha\":2}";
+
+    check_cached(&layout, original);
+    uint64_t id = layout.id;
+    CHECK(id != 0);
+    for (unsigned i = 0; i < 2; i++) {
+        const char *line = i ? changed : escaped;
+        CHECK(parse_line_cached(&g_arena, &g_rendered, &g_cfg, line, strlen(line), &pl, &layout));
+        CHECK_U64(pl.field_count, 2);
+        CHECK_U64(pl.layout_id, i ? 0 : id);
+        if (!i) {
+            CHECK(pl.layout == RECORD_KEYS_JSON);
+            CHECK_U64(pl.json_value_bytes, 5);
+            CHECK_U64(pl.json_longest, 3);
+            check_field(&pl, "beta", "a\nb");
+        } else {
+            CHECK(pl.layout == RECORD_KEYS_DYNAMIC);
+            check_field(&pl, "token", "x");
+        }
+    }
+
+    // Only sizes that fit in a one-byte field length qualify. Counts must
+    // be based on the current decoded values, including embedded NULs.
+    static const unsigned widths[] = { 0, 1, 254, 255, 256, 511, 2 };
+    for (size_t i = 0; i < _Countof(widths); i++) {
+        char line[640];
+        unsigned n = widths[i];
+        char pad[512];
+        memset(pad, 'v', n);
+        pad[n] = 0;
+        int len = snprintf(line, sizeof(line),
+                           "{\"msg\":\"two\",\"alpha\":\"\\u0000\",\"beta\":\"%s\"}",
+                           pad);
+        CHECK(len > 0 && (size_t)len < sizeof(line));
+        CHECK(parse_line_cached(&g_arena, &g_rendered, &g_cfg, line, (size_t)len, &pl, &layout));
+        CHECK_U64(pl.layout_id, n > UINT8_MAX ? 0 : id);
+        if (n <= UINT8_MAX) {
+            CHECK_U64(pl.json_value_bytes, 1 + n);
+            CHECK_U64(pl.json_longest, n ? n : 1);
+        }
+    }
+
+    check_cached(&layout, duplicate);
+    CHECK_U64(layout.count, 0);
+    layout = (parse_layout){ 0 };
+    check_cached(&layout, changed);
+    CHECK(layout.id && layout.id != id);
+    CHECK(parse_line_cached(&g_arena, &g_rendered, &g_cfg, changed, strlen(changed), &pl, &layout));
+    CHECK_U64(pl.layout_id, layout.id);
+
+    // Every fallback must forget an earlier verified identity, including
+    // a failure after the scanner already matched all the key prefixes.
+    static const char *const miss[] = {
+        "plain", "{", "{}", "{\"msg\":\"one\",\"alpha\":1,\"token\":false} trailing"
+    };
+    for (size_t i = 0; i < _Countof(miss); i++) {
+        pl.layout_id = id;
+        (void)parse_line_cached(&g_arena, &g_rendered, &g_cfg, miss[i], strlen(miss[i]),
+                                &pl, &layout);
+        CHECK_U64(pl.layout_id, 0);
+    }
+}
+
 static void test_repeated_json_keys(void)
 {
     setup();
@@ -986,6 +1059,7 @@ void suite_parse(void)
 {
     arena_init(&g_arena, 16 * 1024);
 
+    test_run("parse/verified-json-layout", test_verified_json_layout);
     test_run("parse/plain-line", test_plain_line_untouched);
     test_run("parse/severity-from-fields", test_severity_from_fields);
     test_run("parse/not-an-object", test_not_an_object);
