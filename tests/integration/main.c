@@ -31899,6 +31899,101 @@ static void scenario_loki_istio_logfmt_access_lines(void)
     env_done(&e);
 }
 
+static void scenario_loki_changing_logfmt_layouts(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "istio-proxy", "0.log");
+    loki_config(&e, port, "    batch_entries: 96\nparse: {text: {default: logfmt}}\n");
+
+    // Keep the lengths constant while moving quotes. Revisit the old
+    // layout after a different status, an escaped value and a wider path.
+    // This batch also crosses several protobuf stream pieces.
+    char lines[96][320], paths[96][32], ids[96][8];
+    buf input = BUF_INIT;
+    for (unsigned i = 0; i < _Countof(lines); i++) {
+        snprintf(ids[i], sizeof(ids[i]), "%06u", i);
+        snprintf(paths[i], sizeof(paths[i]), "/orders/%s%s", ids[i], i == 67 ? "/extra" : "");
+        bool moved = i >= 32 && i < 64;
+        const char *q = moved ? "" : "\"";
+        int n = snprintf(lines[i], sizeof(lines[i]),
+            "request_id=%s method=%s path=%s%s%s protocol=HTTP/1.1 response_code=%s "
+            "response_flags=- response_code_details=via_upstream user_agent=\"%s\" "
+            "upstream_host=10.244.0.26:8080 upstream_cluster=inbound|8080|| route_name=default empty=\"\"",
+            ids[i], moved ? "\"GET\"" : "GET", q, paths[i], q, i == 51 ? "503" : "200",
+            i == 61 ? "demo \\\"client\\\"" : "demo client");
+        CHECK(n > 0 && (size_t)n < sizeof(lines[i]));
+        CHECK(buf_printf(&input, TS " stdout F %s\n", lines[i]) == 0);
+    }
+    CHECK(it_append(log, input.p, input.len) == 0);
+    buf_free(&input);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", _Countof(lines), 5000));
+    size_t n = it_stub_last_body(&stub, g_pb_body, sizeof(g_pb_body));
+    buf plain = BUF_INIT;
+    CHECK(n && snappy_ref_uncompress(g_pb_body, n, &plain));
+    pb_reader push;
+    pb_read_init(&push, plain.p, plain.len);
+    pb_field stream;
+    size_t seen = 0;
+    while (pb_read(&push, &stream)) {
+        if (stream.field != 1 || stream.wire != PB_WIRE_LEN)
+            continue;
+        pb_reader entries;
+        pb_read_init(&entries, stream.data, stream.len);
+        pb_field entry;
+        while (pb_read(&entries, &entry)) {
+            if (entry.field != 2 || entry.wire != PB_WIRE_LEN)
+                continue;
+            size_t i = seen++;
+            if (i >= _Countof(lines))
+                continue;
+            pb_field line;
+            CHECK(pb_first(entry.data, entry.len, 2, &line) && pb_str_is(&line, lines[i]));
+            static const char *const keys[] = {
+                "request_id", "method", "path", "protocol", "response_code", "response_flags",
+                "response_code_details", "user_agent", "upstream_host", "upstream_cluster",
+                "route_name", "empty"
+            };
+            const char *values[] = {
+                ids[i], "GET", paths[i], "HTTP/1.1", i == 51 ? "503" : "200", "-",
+                "via_upstream", i == 61 ? "demo \"client\"" : "demo client", "10.244.0.26:8080",
+                "inbound|8080||", "default", ""
+            };
+            static_assert(_Countof(keys) == _Countof(values));
+            pb_reader fields;
+            pb_read_init(&fields, entry.data, entry.len);
+            pb_field field, key, val;
+            size_t matched = 0;
+            while (pb_read(&fields, &field)) {
+                if (field.field != 3 || field.wire != PB_WIRE_LEN ||
+                    !pb_first(field.data, field.len, 1, &key))
+                    continue;
+                for (unsigned k = 0; k < _Countof(keys); k++) {
+                    if (!pb_str_is(&key, keys[k]))
+                        continue;
+                    CHECK(pb_first(field.data, field.len, 2, &val) && pb_str_is(&val, values[k]));
+                    CHECK(!(matched & (1u << k)));
+                    matched |= 1u << k;
+                }
+            }
+            CHECK(pb_read_ok(&fields));
+            CHECK_U64(matched, (1u << _Countof(keys)) - 1);
+        }
+        CHECK(pb_read_ok(&entries));
+    }
+    CHECK(pb_read_ok(&push));
+    CHECK_U64(seen, _Countof(lines));
+    buf_free(&plain);
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_loki_shared_values_across_pushes(void)
 {
     env e;
@@ -33148,6 +33243,7 @@ int main(int argc, char **argv)
     test_run("loki structured metadata keys", scenario_loki_structured_metadata_keys);
     test_run("loki repeated metadata", scenario_loki_repeated_metadata);
     test_run("loki istio logfmt access lines", scenario_loki_istio_logfmt_access_lines);
+    test_run("loki changing logfmt layouts", scenario_loki_changing_logfmt_layouts);
     test_run("loki shared values across pushes", scenario_loki_shared_values_across_pushes);
     test_run("loki repeated timestamps and prefixes", scenario_loki_repeated_timestamps_and_prefixes);
     test_run("loki interleaved JSON messages", scenario_loki_interleaved_json_messages);

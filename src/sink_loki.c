@@ -778,8 +778,26 @@ static bool identity_metadata(loki_sink *ls, buf *w, const record *r)
 }
 
 typedef struct {
-    const record_keys *tables[RECORD_ROWS];
-    char               encoded[RECORD_ROWS][128];
+    uint16_t line, metadata, len;
+} value_offsets;
+
+typedef struct {
+    unsigned      count;
+    value_offsets values[32];
+    char          data[2048];
+} logfmt_template;
+
+typedef struct {
+    // Both caches are local to one push. A non-null layout selects the
+    // logfmt template and identifies its immutable row of field tags.
+    const char *layout;
+    union {
+        struct {
+            const record_keys *tables[RECORD_ROWS];
+            char               encoded[RECORD_ROWS][128];
+        };
+        logfmt_template logfmt;
+    };
     const record_keys *last_table;
     uint8_t            last_row;
     size_t             last_len;
@@ -852,12 +870,12 @@ static inline void write_both(char *restrict a, char *restrict b, const char *sr
 
 // The line and its structured metadata contain the same strings. Write
 // both while the shared names and packed values are in registers.
-static char *write_logfmt_entry(char *line, char *p, const record *r)
+[[gnu::always_inline]] static inline char *write_logfmt_fields(char *line, char *p, uint32_t quotes,
+                                                             record_field_iter it,
+                                                             logfmt_template *remember)
 {
-    uint32_t quotes = load_u32(r->msg + sizeof(uint32_t));
-    record_field_iter it;
+    char *start = line;
     log_field f;
-    record_fields_begin(r, &it);
     while (record_shared_next(&it, &f)) {
         short_headers(p, f.key_len, f.val_len);
         write_both(line, p + 4, f.key, f.key_len);
@@ -869,6 +887,11 @@ static char *write_logfmt_entry(char *line, char *p, const record *r)
             line[1 + f.val_len] = '"';
         }
         line += quoted;
+        if (remember && (uint8_t)it.p[-1] < RECORD_VALUE_REF) {
+            remember->values[remember->count++] = (value_offsets){
+                (uint16_t)(line - start), (uint16_t)(p + 6 + f.key_len - start), (uint16_t)f.val_len
+            };
+        }
         write_both(line, p + 6 + f.key_len, f.val, f.val_len);
         p += 6 + f.key_len + f.val_len;
         line += f.val_len + quoted;
@@ -879,14 +902,45 @@ static char *write_logfmt_entry(char *line, char *p, const record *r)
     return p;
 }
 
+static char *write_logfmt_entry(char *line, char *p, const record *r, push_metadata *memo, size_t len)
+{
+    uint32_t quotes = load_u32(r->msg + sizeof(uint32_t));
+    record_field_iter it;
+    record_fields_begin(r, &it);
+    if (!it.values || len > sizeof(memo->logfmt.data))
+        return write_logfmt_fields(line, p, quotes, it, nullptr);
+
+    // With shared tags the keys, quotes, lengths and shared values are
+    // identical. Replace each inline value in both copies of the event.
+    logfmt_template *t = &memo->logfmt;
+    if (it.p != memo->layout) {
+        memo->layout = it.p;
+        t->count = 0;
+        p = write_logfmt_fields(line, p, quotes, it, t);
+        memcpy(t->data, line, len);
+        return p;
+    }
+    memcpy(line, t->data, len);
+    for (unsigned i = 0; i < t->count; i++) {
+        const value_offsets *v = &t->values[i];
+        write_both(line + v->line, line + v->metadata, it.values, v->len);
+        it.values += v->len;
+    }
+    return line + len;
+}
+
 static void write_short_entry(char *line, size_t msg_len, const record *r, const buf *id,
                               const buf *sev, push_metadata *memo, size_t len)
 {
     char *p = line + msg_len;
     if (record_compact_logfmt(r)) {
-        p = write_logfmt_entry(line, p, r);
+        p = write_logfmt_entry(line, p, r, memo, msg_len + len);
     } else if (record_indexed(r) && len <= sizeof(memo->encoded[0])) {
         record_write_message(line, r);
+        if (memo->layout) {
+            memo->layout = nullptr;
+            memset(memo->tables, 0, sizeof(memo->tables));
+        }
         size_t slot = record_value_index(r);
         if (memo->tables[slot] != r->src->field_keys) {
             memo->tables[slot] = r->src->field_keys;
@@ -1082,6 +1136,7 @@ static bool encode_push(loki_sink *ls)
 {
     push_metadata memo;
     memset(memo.tables, 0, sizeof(memo.tables));
+    memo.layout     = nullptr;
     memo.last_table = nullptr;
     memo.stamp_len  = 0;
     buf_reset(&ls->packed);

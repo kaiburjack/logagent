@@ -20,6 +20,7 @@
 #include "source.h"
 #include "suites.h"
 #include "test.h"
+#include "text.h"
 #include "util.h"
 #include "workload.h"
 
@@ -1106,6 +1107,86 @@ static void test_loki_compact_logfmt(void)
     buf_free(&pushes[1]);
     if (s)
         sink_destroy(s);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+// Indexed metadata and compact logfmt share scratch storage for one
+// push. Alternate two sources on the same stream, including consecutive
+// hits of each kind, and compare with ordinary, independently owned fields.
+static void test_loki_switch_metadata_cache(void)
+{
+    setup();
+    evloop *l = loop_new();
+    int listener = listen_loopback();
+    sink *s = l && listener >= 0 ? loki_for_fields(l, listener, false, false) : nullptr;
+    source *other = source_new("/var/log/pods/ns_app-1_uid2/app/0.log", 1, 2, 64);
+    CHECK(s && g_src && other);
+    buf pushes[2] = { 0 };
+    if (s && g_src && other) {
+        record_keys *indexed = nullptr, *compact = nullptr;
+        for (unsigned pass = 0; pass < 2; pass++) {
+            unsigned tagged = 0;
+            // Three groups fit in a single request even with Loki's
+            // conservative per-entry estimate for structured metadata.
+            for (unsigned j = 0; j < 24; j++) {
+                bool proxy = j % 8 >= 3;
+                char line[256];
+                log_field fields[12] = { { "pid", 3, "42", 2 }, { "thread", 6, "main", 4 } };
+                record_spec spec = { .src = proxy ? other : g_src, .msg = "application", .msg_len = 11,
+                                     .fields = fields, .field_count = 2, .keys_plain = true,
+                                     .ts_ns = 1000000000 + j, .severity = j & 1 ? LOG_SEV_WARN : LOG_SEV_INFO };
+                if (proxy) {
+                    int n = snprintf(line, sizeof(line),
+                                     "id=%08u path=\"/route/%04u\" client=client-name service=service-name "
+                                     "server=server-name cluster=cluster-name route=route-name "
+                                     "host=backend.local status=200 empty=\"\"", j, j);
+                    logfmt_summary info = { 0 };
+                    for (unsigned i = 0; i < (j == 3 ? 160u : 1u); i++)
+                        CHECK_U64(text_scan_fields(line, (size_t)n, fields, _Countof(fields), &info), 10);
+                    CHECK(info.logfmt_layout_id != 0);
+                    spec.msg = line;
+                    spec.msg_len = (size_t)n;
+                    spec.field_count = 10;
+                    spec.layout = RECORD_KEYS_LOGFMT;
+                    spec.allow_compact = pass != 0;
+                    spec.logfmt_layout_id = info.logfmt_layout_id;
+                }
+                CHECK(source_track(spec.src, 24 * pass + j + 1, &spec.seq));
+                record_keys **cache = proxy ? &compact : &indexed;
+                record *r = record_new_cached(&spec, pass ? cache : nullptr);
+                CHECK(r && record_indexed(r) == (pass && !proxy));
+                CHECK(r && record_compact_logfmt(r) == (pass && proxy));
+                if (pass && proxy && r) {
+                    record_field_iter it;
+                    record_fields_begin(r, &it);
+                    tagged += it.values != nullptr;
+                }
+                CHECK(r && sink_submit(s, r));
+                (void)sink_tick(s, now_mono_ms());
+            }
+            CHECK_U64(tagged, pass ? 13 : 0);
+            sink_request_flush(s);
+            size_t raw = 0;
+            CHECK(answer_by_size(listener, l, s, FIELDS_LOKI_LIMIT, &raw, &pushes[pass]) == 1);
+            CHECK(raw && pushes[pass].len == raw);
+            CHECK_U64(g_src->safe_offset, 24 * pass + 19);
+            CHECK_U64(other->safe_offset, 24 * pass + 24);
+        }
+        CHECK(pushes[0].len && pushes[0].len == pushes[1].len &&
+              !memcmp(pushes[0].p, pushes[1].p, pushes[0].len));
+        record_keys_release(indexed);
+        record_keys_release(compact);
+    }
+    buf_free(&pushes[0]);
+    buf_free(&pushes[1]);
+    if (s)
+        sink_destroy(s);
+    if (other)
+        source_release(other);
     if (listener >= 0)
         close(listener);
     if (l)
@@ -2838,6 +2919,7 @@ void suite_sink(void)
     test_run("sink/loki-counts-pod-fields-in-a-push", test_loki_counts_pod_fields_in_a_push);
     test_run("sink/loki-promoted-label-streams", test_loki_promoted_label_streams);
     test_run("sink/loki-compact-logfmt", test_loki_compact_logfmt);
+    test_run("sink/loki-switch-metadata-cache", test_loki_switch_metadata_cache);
     test_run("sink/loki-reload-queue-limit", test_loki_reload_queue_limit);
     test_run("sink/loki-cuts-a-push-that-outgrew-its-estimate",
              test_loki_cuts_a_push_that_outgrew_its_estimate);
