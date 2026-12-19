@@ -1090,6 +1090,39 @@ python3 tools/perf/drills/queued.py "$before" "$after" --short-logfmt
 python3 tools/perf/drills/queued.py "$before" "$after" --loggen build/arm64/loggen
 ```
 
+### Repeated logfmt values and pending file offsets
+
+The dev proxy often changes the request ID while repeating service names
+and addresses. For a single Loki owner the agent samples the first
+compact line and stores values of 8 to 95 bytes in unused slots of the
+existing field table. It compares each candidate with the incoming bytes
+and stops checking a field when it changes. Below 64 bytes of combined
+savings it stops probing altogether. The stored bytes stay immutable
+until all records using that table drain. The next group can then learn
+different values. A short set of repeated JSON fields can also share an
+encoded Loki metadata entry.
+
+Pending file offsets take four bytes each until the file reaches the
+reserved offset of 2 GiB minus one byte. Offsets and acknowledgements
+then move together into eight-byte slots. A dropped line can extend the
+newest pending offset without allocating memory.
+
+These are medians from three runs of the queue drills above with static
+Linux ARM64 binaries, 16 files and 65,536 records waiting for a receiver.
+The offset slots count toward RSS and are separate from live record bytes.
+
+| Input | Live bytes on `f189acc` | Live bytes after | RSS on `f189acc` | RSS after |
+|---|---:|---:|---:|---:|
+| Dev Istio, Loki only | 23,822,148 | 14,348,415 | 29,888 KiB | 19,844 KiB |
+| Dev Istio, all three sinks | 53,028,644 | 53,028,648 | 71,180 KiB | 70,920 KiB |
+| Short logfmt | 13,635,124 | 13,635,128 | 19,532 KiB | 19,304 KiB |
+| Spring | 3,135,972 | 3,135,976 | 6,852 KiB | 6,608 KiB |
+
+Across 17 inputs of 20,000 lines each, all 341 compressed Loki requests
+matched byte for byte. Six additional comparisons with 10,000 records
+each delivered identical ordered entries to Loki, Elasticsearch and
+OTLP. Request boundaries sometimes differed.
+
 ## experiments/
 
 Changes measured but not taken, each with what it is waiting on.

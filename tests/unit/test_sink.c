@@ -1037,8 +1037,8 @@ static void test_loki_promoted_label_streams(void)
 }
 
 // Compare the entire decompressed protobuf. The first entry initializes
-// the identity memo, the second writes line and metadata together, and
-// the last carries an extra marker through the general encoder.
+// the identity memo. Exercise shared columns, changing values, both forms
+// of an empty final field and an extra marker through the general encoder.
 static void test_loki_compact_logfmt(void)
 {
     setup();
@@ -1050,7 +1050,7 @@ static void test_loki_compact_logfmt(void)
     if (s && g_src) {
         record_keys *keys = nullptr;
         for (unsigned pass = 0; pass < 2; pass++) {
-            for (unsigned row = 0; row < 3; row++) {
+            for (unsigned row = 0; row < 5; row++) {
                 char line[512];
                 char *p = line;
                 log_field fields[12];
@@ -1066,12 +1066,13 @@ static void test_loki_compact_logfmt(void)
                     *p++ = '=';
                     if (quote)
                         *p++ = '"';
-                    fields[i] = (log_field){ key, (uint32_t)n, p, lens[i] };
-                    // Keep the promoted label constant. Change other values
-                    // and alternate between a shared and a local last value.
-                    unsigned vary = !i || (i == 11 && row == 1) ? 0 : row;
-                    memset(p, 'a' + (int)(i + vary), lens[i]);
-                    p += lens[i];
+                    unsigned len = i == 11 && row >= 3 ? 0 : lens[i];
+                    fields[i] = (log_field){ key, (uint32_t)n, p, len };
+                    // The promoted label never changes. Keep the wide
+                    // fields stable for two rows before replacing them.
+                    unsigned vary = !i || (i >= 7 && row == 1) ? 0 : row;
+                    memset(p, 'a' + (int)(i + vary), len);
+                    p += len;
                     if (quote)
                         *p++ = '"';
                 }
@@ -1080,9 +1081,14 @@ static void test_loki_compact_logfmt(void)
                                      .ts_ns = 1000000000 + row, .severity = LOG_SEV_WARN,
                                      .keys_plain = true, .layout = RECORD_KEYS_LOGFMT,
                                      .allow_compact = pass != 0, .reassembled = row == 2 };
-                CHECK(source_track(g_src, 1 + row + 3 * pass, &spec.seq));
+                CHECK(source_track(g_src, 1 + row + 5 * pass, &spec.seq));
                 record *r = record_new_cached(&spec, pass ? &keys : nullptr);
                 CHECK(r && record_compact_logfmt(r) == (pass != 0));
+                if (r && pass) {
+                    record_field_iter it;
+                    record_fields_begin(r, &it);
+                    CHECK((it.columns != nullptr) == (row < 2));
+                }
                 CHECK(r && sink_submit(s, r));
                 (void)sink_tick(s, now_mono_ms());
             }
@@ -1093,7 +1099,7 @@ static void test_loki_compact_logfmt(void)
         }
         CHECK(pushes[0].len && pushes[0].len == pushes[1].len &&
               !memcmp(pushes[0].p, pushes[1].p, pushes[0].len));
-        CHECK_U64(g_src->safe_offset, 6);
+        CHECK_U64(g_src->safe_offset, 10);
         record_keys_release(keys);
     }
     buf_free(&pushes[0]);

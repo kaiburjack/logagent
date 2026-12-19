@@ -827,8 +827,13 @@ static char *write_short_fields(char *p, const record *r)
     record_field_iter it;
     log_field         f;
     record_fields_begin(r, &it);
-    while (r->shared_keys ? record_shared_next(&it, &f) : record_field_next(&it, &f))
-        p = write_short_pair(p, f.key, f.key_len, f.val, f.val_len);
+    if (r->shared_keys) {
+        while (record_shared_next(&it, &f))
+            p = write_short_pair(p, f.key, f.key_len, f.val, f.val_len);
+    } else {
+        while (record_field_next(&it, &f))
+            p = write_short_pair(p, f.key, f.key_len, f.val, f.val_len);
+    }
     return p;
 }
 
@@ -858,13 +863,15 @@ static char *write_logfmt_entry(char *line, char *p, const record *r)
         write_both(line, p + 4, f.key, f.key_len);
         line += f.key_len;
         *line++ = '=';
-        if (quotes & 1u)
-            *line++ = '"';
+        size_t quoted = quotes & 1u;
+        if (quoted) {
+            line[0] = '"';
+            line[1 + f.val_len] = '"';
+        }
+        line += quoted;
         write_both(line, p + 6 + f.key_len, f.val, f.val_len);
         p += 6 + f.key_len + f.val_len;
-        line += f.val_len;
-        if (quotes & 1u)
-            *line++ = '"';
+        line += f.val_len + quoted;
         quotes >>= 1;
         if (it.p != it.end)
             *line++ = ' ';
