@@ -19,6 +19,7 @@ pass cross    make -j"$jobs" static-amd64
 pass hardening sh -c 'sh tools/perf/hardening-selftest.sh && sh scripts/hardening-check.sh build/amd64/logagent build/arm64/logagent build/logagent'
 pass fuzz-build make -j"$jobs" fuzz-build
 pass unit     make test
+pass drill    python3 tools/perf/drills/test_loki_cpu.py
 pass native   sh tools/perf/redact-native.sh build/redact-native
 pass smoke    sh tests/smoke.sh ./build/logagent
 pass valgrind make valgrind

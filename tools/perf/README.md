@@ -136,10 +136,18 @@ compare them only with each other.
   repeated JSON keys, JSON access logs, a changing final key and plain text.
   Use an isolated Linux container with loopback ports 19701 and 19864 free.
   Each round runs the pair in both orders against the same files and checks
-  that every record reached the local Loki stub. The drill reports median
+  that every record reached the local Loki stub. It rejects excess deliveries,
+  dropped records, sink errors, unverified sends and missing wire bytes.
+  The drill reports median
   agent CPU seconds, peak RSS and compressed bytes. Defaults are five rounds
   and 80,000 lines per file across 16 files. Use `--files 1 --lines 1280000`
   to concentrate the same traffic in a single pod.
+  Add `--verify-output` to compare one untimed push per input shape. The
+  check uses up to 257 lines from one file, sets the batch size to that
+  sample and compares the request path, tenant, encoding and compressed
+  body exactly. It also works with bursts and paced Spring input. Omit
+  this flag for changes that intentionally alter the compressed bytes.
+  Run `python3 tools/perf/drills/test_loki_cpu.py` to test the checks.
   Use `--parsing auto` to run the built-in text and multiline detectors
   for all inputs, including proxies. Use `--parsing omit` to leave the
   entire `parse` section out. JSON remains enabled, text stays raw and

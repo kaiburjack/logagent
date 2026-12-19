@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 import argparse
+import itertools
 import json
 import os
+import re
 import resource
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from statistics import median
 
@@ -17,6 +21,7 @@ SHAPES = ("json", "access", "rotate", "plain")
 FIELD_ROWS = ("5fields", "vary5", "12fields")
 PROXY_ROWS = ("istio", "logfmt", "istio-msg", "default")
 ESCAPED_ROWS = ("stack", "late", "unicode", "tiny", "dense")
+BURST_LINE = b"2026-08-23T10:00:00.000000000Z stdout F request completed\n"
 
 
 def escaped_message(shape, n):
@@ -193,6 +198,13 @@ def wait_for_delivery(agent, expected, proxy=None, destinations=(), verify=None)
             continue
         counts = [s for s in metrics if s.startswith("logagent_sink_sent_total{")]
         sent = sum(int(s.split()[-1]) for s in counts)
+        if sent > total:
+            raise RuntimeError(f"sent {sent} records, expected only {total}")
+        failures = ("logagent_records_dropped_total{", "logagent_sink_dropped_total{",
+                    "logagent_sink_errors_total{", "logagent_sink_sent_unverified_total{")
+        for line in metrics:
+            if line.startswith(failures) and int(line.split()[-1]):
+                raise RuntimeError(f"delivery failed during measurement: {line}")
         if sent == total:
             for name in destinations:
                 delivered = sum(int(s.split()[-1]) for s in counts if f'sink="{name}"' in s)
@@ -210,8 +222,11 @@ def wait_for_delivery(agent, expected, proxy=None, destinations=(), verify=None)
                              if s.startswith("logagent_fields_lifted_total"))
                 if lifted != 24 * expected:
                     raise RuntimeError(f"{proxy} lifted {lifted} fields, expected {24 * expected}")
-            return sum(int(s.split()[-1]) for s in metrics
+            wire = sum(int(s.split()[-1]) for s in metrics
                        if s.startswith("logagent_loki_sent_bytes_total"))
+            if not wire:
+                raise RuntimeError("no compressed Loki bytes reported")
+            return wire
     raise TimeoutError(f"sent {sent} of {total} records")
 
 
@@ -229,7 +244,7 @@ def wait_for_receiver(stub):
 
 
 def deliver_bursts(agent, path):
-    block = b"2026-08-23T10:00:00.000000000Z stdout F request completed\n" * 8192
+    block = BURST_LINE * 8192
     with path.open("ab") as log:
         for i in range(32):
             log.write(block)
@@ -281,6 +296,57 @@ def measure(binary, root, expected, bursts=False, paced=False, proxy=None, desti
     return cpu, rss, wire
 
 
+class Capture(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.pushes.append((self.path, self.headers.get("X-Scope-OrgID"),
+                                   self.headers.get("Content-Encoding"), body))
+        self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, *_):
+        pass
+
+
+def verify_output(before, after, root, proxy, verify, bursts):
+    # One file and one full batch remove scheduling differences. Leave the
+    # original workload and the timed receiver untouched.
+    path = next(root.glob("pods/*/*/0.log"))
+    if bursts:
+        rows = [BURST_LINE] * 257
+    else:
+        with path.open("rb") as source:
+            rows = list(itertools.islice(source, 257))
+    with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(("127.0.0.1", 0), Capture) as srv:
+        sample = Path(work)
+        log = sample / path.relative_to(root)
+        log.parent.mkdir(parents=True)
+        log.write_bytes(b"".join(rows))
+        cfg = (root / "config.yaml").read_text().replace(str(root / "pods"), str(sample / "pods"))
+        cfg = cfg.replace("127.0.0.1:19701", f"127.0.0.1:{srv.server_port}")
+        cfg = re.sub(r"batch_entries: \d+", f"batch_entries: {len(rows)}", cfg)
+        cfg = re.sub(r"batch_timeout: \w+", "batch_timeout: 30s", cfg)
+        (sample / "config.yaml").write_text(cfg)
+        thread = threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        try:
+            pushes = []
+            for binary in (before, after):
+                srv.pushes = []
+                _, _, wire = measure(binary, sample, len(rows), proxy=proxy, verify=verify)
+                if len(srv.pushes) != 1 or not wire or len(srv.pushes[0][-1]) != wire:
+                    raise RuntimeError(f"{binary} expected one {wire}-byte Loki push")
+                if srv.pushes[0][0] != "/loki/api/v1/push" or srv.pushes[0][2] != "snappy":
+                    raise RuntimeError(f"{binary} sent a request with an unexpected path or encoding")
+                pushes.append(srv.pushes[0])
+            if pushes[0] != pushes[1]:
+                raise RuntimeError(f"Loki request changed on the first {len(rows)} records")
+        finally:
+            srv.shutdown()
+            thread.join()
+    return len(rows)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("before")
@@ -301,6 +367,8 @@ def main():
     parser.add_argument("--parsing", choices=("auto", "omit"),
                         help="force built-in text and multiline auto or omit the parse section")
     parser.add_argument("--paced", action="store_true", help="feed loggen lines at 30000/s")
+    parser.add_argument("--verify-output", action="store_true",
+                        help="compare one exact Loki request per shape before timed runs")
     args = parser.parse_args()
     if args.files is None:
         args.files = 1 if args.loggen or args.proxy or args.escaped_json else FILES
@@ -328,6 +396,9 @@ def main():
                 generate(root, shape, args.lines, args.files, args.loggen, args.parsing)
                 proxy = shape if args.proxy and args.parsing != "omit" else None
                 verify = expected_parser(shape, args.parsing)
+                if args.verify_output:
+                    n = verify_output(args.before, args.after, root, proxy, verify, args.bursts)
+                    print(f"{shape:7} verified {n} records in a byte-identical push", flush=True)
                 if args.paced:
                     path = next(root.glob("pods/*/*/0.log"))
                     path.rename(root / "spring.log")
