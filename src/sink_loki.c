@@ -12,7 +12,10 @@
 #include "snappy.h"
 #include "util.h"
 
-static constexpr int LOKI_MAX_STREAMS       = 64;
+static constexpr unsigned LOKI_STREAM_BITS = 6;
+static constexpr int LOKI_MAX_STREAMS       = 1 << LOKI_STREAM_BITS;
+static constexpr unsigned LOKI_NEXT_BITS   = 18;
+static constexpr unsigned LOKI_BATCH_MAX   = 1u << (LOKI_NEXT_BITS - 1);
 static constexpr int LOKI_LABELS_MAX        = 512;
 
 static constexpr unsigned LOKI_ENTRY_OVERHEAD = 1336;
@@ -50,6 +53,18 @@ typedef struct {
     uint8_t  tenant;
 } loki_stream;
 
+// Configuration allows 100,000 records. A signed link also holds the -1
+// terminator, leaving six bits for the stream and a full byte for cuts.
+typedef struct {
+    uint32_t est;
+    int32_t  next   : LOKI_NEXT_BITS;
+    uint32_t stream : LOKI_STREAM_BITS;
+    uint32_t cut    : 8;
+} loki_item;
+
+static_assert(sizeof(loki_item) == 8);
+static_assert(sizeof(record *) <= sizeof(loki_item), "tenant scratch must also fit pointers");
+
 typedef struct {
     netsink ns;
 
@@ -82,10 +97,7 @@ typedef struct {
     sink_ceiling ceiling;
     uint64_t     max_push_said;
 
-    int         *next;
-    uint32_t    *est;
-    uint8_t     *sidx;
-    uint8_t     *lcut;
+    loki_item   *items;
     uint64_t     push_cuts;
     uint32_t     enc_cuts;
     uint32_t     send_count;
@@ -125,8 +137,6 @@ typedef struct {
     metric *m_configured;
     bool ceiling_shown;
 } loki_sink;
-
-static_assert(LOKI_MAX_STREAMS <= 256, "a record's stream index is one byte");
 
 static int append_escaped(char *out, size_t cap, size_t at, const char *v, size_t len)
 {
@@ -433,21 +443,27 @@ static int stream_index_for(loki_sink *ls, const record *r)
     return remember_stream(ls, r, (int)ls->stream_count++, &promoted, cut);
 }
 
+static void link_record(loki_sink *ls, loki_stream *st, uint32_t i)
+{
+    ls->items[i].next = -1;
+    if (st->tail < 0)
+        st->head = (int)i;
+    else
+        ls->items[st->tail].next = (int)(i & (LOKI_BATCH_MAX - 1u));
+    st->tail = (int)i;
+}
+
 static void batch_append(loki_sink *ls, record *r, int si, uint32_t est, uint32_t cut)
 {
     uint32_t     i  = ls->ns.rec_count++;
     loki_stream *st = &ls->streams[si];
 
     ls->ns.recs[i] = r;
-    ls->est[i]     = est;
-    ls->sidx[i]    = (uint8_t)si;
-    ls->lcut[i]    = cut < UINT8_MAX ? (uint8_t)cut : UINT8_MAX;
-    ls->next[i]    = -1;
-    if (st->tail < 0)
-        st->head = (int)i;
-    else
-        ls->next[st->tail] = (int)i;
-    st->tail = (int)i;
+    ls->items[i] = (loki_item){
+        .est = est, .stream = (unsigned)si & (LOKI_MAX_STREAMS - 1u),
+        .cut = cut < UINT8_MAX ? (uint8_t)cut : UINT8_MAX,
+    };
+    link_record(ls, st, i);
     st->est += est;
 
     ls->ns.rec_bytes += record_footprint(r);
@@ -488,14 +504,9 @@ static void batch_settle(loki_sink *ls)
         record_release(ls->ns.recs[i]);
 
     uint32_t rest = ls->ns.rec_count - n;
-    memmove(ls->ns.recs, ls->ns.recs + n, rest * sizeof(*ls->ns.recs));
-    memmove(ls->est, ls->est + n, rest * sizeof(*ls->est));
-    memmove(ls->sidx, ls->sidx + n, rest * sizeof(*ls->sidx));
-    memmove(ls->lcut, ls->lcut + n, rest * sizeof(*ls->lcut));
-
     bool used[LOKI_MAX_STREAMS] = { false };
     for (uint32_t i = 0; i < rest; i++)
-        used[ls->sidx[i]] = true;
+        used[ls->items[n + i].stream] = true;
 
     uint8_t  map[LOKI_MAX_STREAMS] = { 0 };
     uint32_t kept                  = 0;
@@ -537,8 +548,11 @@ static void batch_settle(loki_sink *ls)
     ls->ns.rec_count = 0;
     ls->ns.rec_bytes = 0;
     ls->est_bytes    = ls->label_bytes;
-    for (uint32_t i = 0; i < rest; i++)
-        batch_append(ls, ls->ns.recs[i], map[ls->sidx[i]], ls->est[i], ls->lcut[i]);
+    // Rebuilding the links also slides the unsent records down by n.
+    for (uint32_t i = 0; i < rest; i++) {
+        loki_item item = ls->items[n + i];
+        batch_append(ls, ls->ns.recs[n + i], map[item.stream], item.est, item.cut);
+    }
 
     ls->send_count = 0;
     ls->est_full   = false;
@@ -566,8 +580,8 @@ static uint32_t fitting_prefix(const loki_sink *ls)
         ls->ceiling.bytes > ls->label_bytes ? ls->ceiling.bytes - ls->label_bytes : 0;
     uint64_t sum = 0;
     uint32_t n   = 0;
-    while (n < ls->ns.rec_count && sum + ls->est[n] <= budget) {
-        sum += ls->est[n];
+    while (n < ls->ns.rec_count && sum + ls->items[n].est <= budget) {
+        sum += ls->items[n].est;
         n++;
     }
     if (n == 0 && ls->ns.rec_count)
@@ -661,20 +675,23 @@ static bool key_is_label(const char *k, size_t len)
 static constexpr size_t SHORT_PAIR_MAX = 123;
 static_assert(RECORD_SHORT_PAIR_MAX <= SHORT_PAIR_MAX);
 
+static inline void short_headers(char *p, size_t key_len, size_t val_len)
+{
+    p[0] = (char)((PB_ENTRY_METADATA << 3) | PB_WIRE_LEN);
+    p[1] = (char)(4 + key_len + val_len);
+    p[2] = (char)((PB_LABELPAIR_NAME << 3) | PB_WIRE_LEN);
+    p[3] = (char)key_len;
+    p[4 + key_len] = (char)((PB_LABELPAIR_VALUE << 3) | PB_WIRE_LEN);
+    p[5 + key_len] = (char)val_len;
+}
+
 static inline char *write_short_pair(char *p, const char *key, size_t key_len, const char *val,
                                      size_t val_len)
 {
-    size_t body = 4 + key_len + val_len;
-    p[0] = (char)((PB_ENTRY_METADATA << 3) | PB_WIRE_LEN);
-    p[1] = (char)body;
-    p[2] = (char)((PB_LABELPAIR_NAME << 3) | PB_WIRE_LEN);
-    p[3] = (char)key_len;
+    short_headers(p, key_len, val_len);
     mem_copy(p + 4, key, key_len);
-    p += 4 + key_len;
-    p[0] = (char)((PB_LABELPAIR_VALUE << 3) | PB_WIRE_LEN);
-    p[1] = (char)val_len;
-    mem_copy(p + 2, val, val_len);
-    return p + 2 + val_len;
+    mem_copy(p + 6 + key_len, val, val_len);
+    return p + 6 + key_len + val_len;
 }
 
 static bool put_metadata_raw_to(buf *b, const char *key, size_t key_len, const char *val,
@@ -815,10 +832,54 @@ static char *write_short_fields(char *p, const record *r)
     return p;
 }
 
-static void write_short_metadata(char *p, const record *r, const buf *id, const buf *sev,
-                                 push_metadata *memo, size_t len)
+static inline void write_both(char *restrict a, char *restrict b, const char *src, size_t n)
 {
-    if (record_indexed(r) && len <= sizeof(memo->encoded[0])) {
+    if (n >= 16 && n <= 32) {
+        memcpy(a, src, 16);
+        memcpy(b, src, 16);
+        memcpy(a + n - 16, src + n - 16, 16);
+        memcpy(b + n - 16, src + n - 16, 16);
+    } else {
+        mem_copy(a, src, n);
+        mem_copy(b, src, n);
+    }
+}
+
+// The line and its structured metadata contain the same strings. Write
+// both while the shared names and packed values are in registers.
+static char *write_logfmt_entry(char *line, char *p, const record *r)
+{
+    uint32_t quotes = load_u32(r->msg + sizeof(uint32_t));
+    record_field_iter it;
+    log_field f;
+    record_fields_begin(r, &it);
+    while (record_shared_next(&it, &f)) {
+        short_headers(p, f.key_len, f.val_len);
+        write_both(line, p + 4, f.key, f.key_len);
+        line += f.key_len;
+        *line++ = '=';
+        if (quotes & 1u)
+            *line++ = '"';
+        write_both(line, p + 6 + f.key_len, f.val, f.val_len);
+        p += 6 + f.key_len + f.val_len;
+        line += f.val_len;
+        if (quotes & 1u)
+            *line++ = '"';
+        quotes >>= 1;
+        if (it.p != it.end)
+            *line++ = ' ';
+    }
+    return p;
+}
+
+static void write_short_entry(char *line, size_t msg_len, const record *r, const buf *id,
+                              const buf *sev, push_metadata *memo, size_t len)
+{
+    char *p = line + msg_len;
+    if (record_compact_logfmt(r)) {
+        p = write_logfmt_entry(line, p, r);
+    } else if (record_indexed(r) && len <= sizeof(memo->encoded[0])) {
+        record_write_message(line, r);
         size_t slot = record_value_index(r);
         if (memo->tables[slot] != r->src->field_keys) {
             memo->tables[slot] = r->src->field_keys;
@@ -826,8 +887,10 @@ static void write_short_metadata(char *p, const record *r, const buf *id, const 
         }
         memcpy(p, memo->encoded[slot], len);
         p += len;
-    } else
+    } else {
+        record_write_message(line, r);
         p = write_short_fields(p, r);
+    }
     if (id->len)
         memcpy(p, id->p, id->len);
     if (sev->len)
@@ -906,7 +969,7 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r, push_metadata *
             bool simple = !r->field_count ||
                           (r->keys_plain && !ls->lift_nulls &&
                            (bytes <= SHORT_PAIR_MAX || r->field_width == FIELD_IN_MESSAGE_SHORT ||
-                            r->field_width == FIELD_IN_MESSAGE_DELTA));
+                            r->field_width == FIELD_IN_MESSAGE_DELTA || record_compact_logfmt(r)));
             exact = simple && (r->severity == LOG_SEV_UNKNOWN || sev->len) &&
                     !r->truncated && !r->reassembled && !r->joined;
         }
@@ -940,12 +1003,13 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r, push_metadata *
     p += memo->stamp_len;
     *p++ = (char)((PB_ENTRY_LINE << 3) | PB_WIRE_LEN);
     p += pb_varint_put(p, msg_len);
-    record_write_message(p, r);
-    if (exact) {
-        if (ls->structured_metadata)
-            write_short_metadata(p + msg_len, r, id, sev, memo, pairs);
+    if (exact && ls->structured_metadata) {
+        write_short_entry(p, msg_len, r, id, sev, memo, pairs);
         return true;
     }
+    record_write_message(p, r);
+    if (exact)
+        return true;
 
     if (!encode_fields(ls, w, r, memo, pairs) || !identity_metadata(ls, w, r))
         return false;
@@ -1021,7 +1085,7 @@ static bool encode_push(loki_sink *ls)
     if (ls->send_count < ls->ns.rec_count) {
         total = ls->label_bytes;
         for (uint32_t i = 0; i < ls->send_count; i++)
-            total += ls->est[i];
+            total += ls->items[i].est;
     }
     ls->push_est = total;
     buf *const w = stream_window();
@@ -1041,13 +1105,13 @@ static bool encode_push(loki_sink *ls)
         unsigned width;
         if (!piece_open(ls, w, st, left, &start, &width))
             return false;
-        for (int i = st->head; i >= 0 && (uint32_t)i < ls->send_count; i = ls->next[i]) {
-            ls->enc_cuts = ls->lcut[i];
+        for (int i = st->head; i >= 0 && (uint32_t)i < ls->send_count; i = ls->items[i].next) {
+            ls->enc_cuts = ls->items[i].cut;
             if (!encode_entry(ls, w, ls->ns.recs[i], &memo))
                 return false;
             ls->push_cuts += ls->enc_cuts < UINT8_MAX ? ls->enc_cuts : UINT8_MAX;
-            left    = left > ls->est[i] ? left - ls->est[i] : 0;
-            int nx  = ls->next[i];
+            left    = left > ls->items[i].est ? left - ls->items[i].est : 0;
+            int nx  = ls->items[i].next;
             if (nx >= 0 && (uint32_t)nx < ls->send_count &&
                 w->len - (start + 1 + width) >= LOKI_PIECE &&
                 (!piece_close(ls, w, start, width) ||
@@ -1088,11 +1152,11 @@ static uint32_t lead_of_one_tenant(loki_sink *ls)
     if (ls->due_count == 0 || ls->due_count > ls->ns.rec_count)
         ls->due_count = ls->ns.rec_count;
 
-    uint8_t  t     = ls->streams[ls->sidx[0]].tenant;
+    uint8_t  t     = ls->streams[ls->items[0].stream].tenant;
     uint32_t lead  = 0;
     bool     moved = false;
     for (uint32_t i = 0; i < ls->due_count; i++) {
-        ls->part_mark[i] = ls->streams[ls->sidx[i]].tenant == t;
+        ls->part_mark[i] = ls->streams[ls->items[i].stream].tenant == t;
         if (ls->part_mark[i])
             moved |= i != lead++;
     }
@@ -1101,21 +1165,12 @@ static uint32_t lead_of_one_tenant(loki_sink *ls)
         return lead;
 
     part_array(ls, ls->ns.recs, sizeof(*ls->ns.recs), ls->due_count);
-    part_array(ls, ls->est, sizeof(*ls->est), ls->due_count);
-    part_array(ls, ls->sidx, sizeof(*ls->sidx), ls->due_count);
-    part_array(ls, ls->lcut, sizeof(*ls->lcut), ls->due_count);
+    part_array(ls, ls->items, sizeof(*ls->items), ls->due_count);
 
     for (uint32_t s = 0; s < ls->stream_count; s++)
         ls->streams[s].head = ls->streams[s].tail = -1;
-    for (uint32_t i = 0; i < ls->ns.rec_count; i++) {
-        loki_stream *st = &ls->streams[ls->sidx[i]];
-        ls->next[i]     = -1;
-        if (st->tail < 0)
-            st->head = (int)i;
-        else
-            ls->next[st->tail] = (int)i;
-        st->tail = (int)i;
-    }
+    for (uint32_t i = 0; i < ls->ns.rec_count; i++)
+        link_record(ls, &ls->streams[ls->items[i].stream], i);
     return lead;
 }
 
@@ -1478,10 +1533,7 @@ static bool loki_tick(sink *s, uint64_t now_ms)
 static void loki_free(loki_sink *ls)
 {
     netsink_free(&ls->ns);
-    free(ls->next);
-    free(ls->est);
-    free(ls->sidx);
-    free(ls->lcut);
+    free(ls->items);
     free(ls->tenant);
     free(ls->tenant_field);
     free(ls->tenants);
@@ -1532,9 +1584,9 @@ static bool loki_check(const sink *s, char *why, size_t why_len)
             FAIL("stream %u is of tenant %u of %u", si, ls->streams[si].tenant,
                  ls->tenant_count);
     for (uint32_t i = 0; ls->tenants && i < ls->send_count; i++)
-        if (strcmp(ls->tenants[ls->streams[ls->sidx[i]].tenant], ls->push_tenant) != 0)
+        if (strcmp(ls->tenants[ls->streams[ls->items[i].stream].tenant], ls->push_tenant) != 0)
             FAIL("record %u of a push under \"%s\" is of tenant \"%s\"", i, ls->push_tenant,
-                 ls->tenants[ls->streams[ls->sidx[i]].tenant]);
+                 ls->tenants[ls->streams[ls->items[i].stream].tenant]);
 
     uint64_t labels = 0, est_sum = 0, footprint = 0;
     uint32_t threaded = 0;
@@ -1543,12 +1595,13 @@ static bool loki_check(const sink *s, char *why, size_t why_len)
         uint64_t           est = 0;
         int                last = -1;
         labels += st->labels_len + 8;
-        for (int i = st->head; i >= 0; i = ls->next[i]) {
+        for (int i = st->head; i >= 0; i = ls->items[i].next) {
             if ((uint32_t)i >= ls->ns.rec_count || i <= last)
                 FAIL("stream %u threads record %d after %d of %u", si, i, last, ls->ns.rec_count);
-            if (ls->sidx[i] != si)
-                FAIL("stream %u threads record %d, which is stream %u's", si, i, ls->sidx[i]);
-            est += ls->est[i];
+            if (ls->items[i].stream != si)
+                FAIL("stream %u threads record %d, which is stream %u's", si, i,
+                     (unsigned)ls->items[i].stream);
+            est += ls->items[i].est;
             last = i;
             threaded++;
         }
@@ -1608,6 +1661,10 @@ static const netsink_kind LOKI_KIND = {
 
 sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
 {
+    if (sc->batch_entries > LOKI_BATCH_MAX) {
+        log_error("sink %s: batch_entries exceeds %u", sc->name, LOKI_BATCH_MAX);
+        return nullptr;
+    }
     netsink_url u;
     if (!netsink_parse_url(&u, sc->name, sc->url, "; expected http://host:port/path",
                            "/loki/api/v1/push"))
@@ -1668,18 +1725,15 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
             ls->tenant_field_len = strlen(ls->tenant_field);
         }
         ls->tenants      = calloc(LOKI_MAX_TENANTS, sizeof(*ls->tenants));
-        ls->part_scratch = calloc(sc->batch_entries, sizeof(*ls->ns.recs));
+        ls->part_scratch = calloc(sc->batch_entries, sizeof(*ls->items));
         ls->part_mark    = calloc(sc->batch_entries, sizeof(*ls->part_mark));
         if (!ls->tenants || !ls->part_scratch || !ls->part_mark)
             goto fail;
     }
 
     ls->ns.recs = calloc(sc->batch_entries, sizeof(*ls->ns.recs));
-    ls->next    = calloc(sc->batch_entries, sizeof(*ls->next));
-    ls->est     = calloc(sc->batch_entries, sizeof(*ls->est));
-    ls->sidx    = calloc(sc->batch_entries, sizeof(*ls->sidx));
-    ls->lcut    = calloc(sc->batch_entries, sizeof(*ls->lcut));
-    if (!ls->ns.recs || !ls->next || !ls->est || !ls->sidx || !ls->lcut)
+    ls->items   = calloc(sc->batch_entries, sizeof(*ls->items));
+    if (!ls->ns.recs || !ls->items)
         goto fail;
     ls->fit = 1024;
 
@@ -1714,6 +1768,7 @@ sink *sink_loki_new(const sink_config *sc, evloop *l, const char *node)
         ls->ns.base.name);
 
     log_info("sink %s: pushing to %s%s", sc->name, sc->url, u.tls ? "" : " (plain HTTP)");
+    ls->ns.base.accepts_compact = true;
     return &ls->ns.base;
 
 fail:

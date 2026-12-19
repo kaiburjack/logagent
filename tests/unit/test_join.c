@@ -362,6 +362,22 @@ static void test_decoded_maps_survive_group_growth_and_retry(void)
     CHECK_STR(f.events[1].msg, "kind=open user=A");
     CHECK_STR(f.events[2].msg, "kind=close user=B");
     cleanup(&f);
+    // Repeat with a learned plain layout and a new scratch arena on retry.
+    // The opening map has to outlive the scan that produced it.
+    setup(&f, &c->multiline.dflt);
+    for (unsigned i = 0; i < 24; i++)
+        CHECK(feed(&f, OUT "kind=ready user=A a=1 b=2 c=3 d=4\n"));
+    CHECK_U64(f.n, 24);
+    CHECK(feed(&f, OUT "kind=open user=alice a=1 b=2 c=3 d=4\n"));
+    f.refuse = 24;
+    CHECK(!feed(&f, OUT "  detail\n" OUT "kind=close user=alice a=5 b=6 c=7 d=8\n"));
+    CHECK(f.src->join_active && f.src->join_lines == 2);
+    CHECK(feed(&f, ""));
+    CHECK_U64(f.n, 25);
+    CHECK_U64(f.events[24].lines, 3);
+    CHECK_STR(f.events[24].msg, "kind=open user=alice a=1 b=2 c=3 d=4\n"
+                               "  detail\nkind=close user=alice a=5 b=6 c=7 d=8");
+    cleanup(&f);
     config_free(c);
 }
 
@@ -457,6 +473,39 @@ static void test_previous_and_include(void)
     CHECK_STR(f.events[0].msg, "head\nCaused by: x");
     CHECK_STR(f.events[1].msg, "Suppressed: y\nAGAIN\ntail");
     CHECK_STR(f.events[2].msg, "malformed");
+    cleanup(&f);
+    config_free(c);
+}
+
+static void test_shared_probe_conditions(void)
+{
+    config *c = parse(PROGRAM
+        "        select: [{include: base}]\n"
+        "        rules:\n"
+        "          - {include: base, except: [date]}\n"
+        "          - {when: 'mode = dated && open && indented', action: append}\n"
+        "        fallback: start\n"
+        "      base:\n"
+        "        select:\n"
+        "          - {probe: go, when: '!mode', remember: dump}\n"
+        "          - {probe: timestamp, when: '!mode', remember: dated}\n"
+        "        rules:\n"
+        "          - {probe: map, when: '!mode', action: single}\n"
+        "          - {probe: object, when: '!mode', action: single}\n"
+        "          - {id: date, probe: timestamp, when: '!mode', action: single}\n"
+        "        fallback: start\n" USE);
+    if (!c)
+        return;
+    fixture f;
+    setup(&f, &c->multiline.dflt);
+    // Try the second probe on success. A changed mode must invalidate the
+    // selector's condition, and the excluded step must not extend a skip.
+    CHECK(feed(&f, OUT "{\"n\":1}\n" OUT TS " ready\n" OUT "  {\"n\":2}\n"
+                   OUT "  more\n" ERR "{\"n\":3}\n"));
+    CHECK_U64(f.n, 3);
+    CHECK_STR(f.events[0].msg, "{\"n\":1}");
+    CHECK_STR(f.events[1].msg, TS " ready\n  {\"n\":2}\n  more");
+    CHECK_STR(f.events[2].msg, "{\"n\":3}");
     cleanup(&f);
     config_free(c);
 }
@@ -1045,6 +1094,7 @@ void suite_join(void)
     test_run("join/end-retry", test_end_refusal_does_not_change_mode);
     test_run("join/single-override", test_short_single_overrides);
     test_run("join/previous-include", test_previous_and_include);
+    test_run("join/shared-probe-conditions", test_shared_probe_conditions);
     test_run("join/proxy-handoff", test_proxy_capture_handoff);
     test_run("join/declined-scan-scratch", test_declined_scans_release_scratch);
     test_run("join/blocked-reload", test_blocked_reload_releases_generations);

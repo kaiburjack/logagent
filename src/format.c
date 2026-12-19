@@ -1373,6 +1373,42 @@ static pat_context subject_view(const pat_context *ctx, subject on)
     return view;
 }
 
+// The scanner has already compared every name and separator. Copy the
+// slices in one pass, optionally consuming a leading message.
+static bool copy_logfmt(const pat_context *view, const pat_value *map, bool roles,
+                        parsed_line *out)
+{
+    const json_parse_config *cfg = view->json;
+    const logfmt_summary *s = map->logfmt;
+    if (!s || !cfg->lift_fields || s->longest > cfg->max_field_bytes)
+        return false;
+    if (roles && (!cfg->indexed || (s->tail_shapes[0] & cfg->role_shapes[0]) ||
+                  (s->tail_shapes[1] & cfg->role_shapes[1])))
+        return false;
+    unsigned bit = s->first_shape;
+    bool message = roles && ((cfg->role_shapes[bit >> 6] >> (bit & 63u)) & 1u);
+    uint32_t count = map->count - (unsigned)message;
+    const log_field *fields = map->fields;
+    if (count > cfg->max_fields || count > PARSE_MAX_FIELDS ||
+        (message && !text_message_only(cfg, fields->key, fields->key_len)))
+        return false;
+    if (message) {
+        out->msg = fields->val;
+        out->msg_len = fields->val_len;
+        fields++;
+    } else {
+        out->msg = view->event;
+        out->msg_len = view->event_len;
+        out->layout = RECORD_KEYS_LOGFMT;
+    }
+    memcpy(out->fields, fields, count * sizeof(*fields));
+    out->field_count = count;
+    out->key_bloom = message ? s->tail_bloom : s->unique_bloom;
+    out->keys_plain = true;
+    out->matched = true;
+    return true;
+}
+
 static bool apply_action(const format_action *a, const pat_context *view, const pat_match *match,
                          parsed_line *out)
 {
@@ -1383,6 +1419,8 @@ static bool apply_action(const format_action *a, const pat_context *view, const 
             if (head < view->event_len && head && view->event[head - 1] == '\r')
                 head--;
             out->lift_incomplete = map->incomplete;
+            if (head == view->event_len && copy_logfmt(view, map, true, out))
+                return true;
             return text_project_logfmt(view->scratch, view->json, view->event, head,
                                        view->event_len, out, map->fields, map->keys_plain, map->count);
         }
@@ -1395,6 +1433,8 @@ static bool apply_action(const format_action *a, const pat_context *view, const 
     if (a->raw_map && view->len == view->event_len) {
         const pat_value *map = &match->values[a->fields.map];
         out->lift_incomplete = map->incomplete;
+        if (copy_logfmt(view, map, false, out))
+            return true;
         out->keys_plain = true;
         import_fields(view, out, map);
         out->msg = view->event;

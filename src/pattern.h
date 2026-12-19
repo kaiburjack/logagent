@@ -17,7 +17,10 @@ typedef struct format_program format_program;
 typedef struct {
     const char *s; // nullptr means absent
     size_t len;
-    uint64_t ts_ns;
+    union {
+        uint64_t ts_ns;
+        const logfmt_summary *logfmt; // Only for maps, borrowed for synchronous emission.
+    };
     bool has_ts;
     bool partial_clock; // Validated clock components with no absolute instant.
     bool incomplete;
@@ -84,8 +87,8 @@ typedef struct {
     unsigned depth;
 } pat_builder;
 
-// The configuration owns its YAML nodes and compiled tables in the same
-// arena. Copy strings from temporary expression or template buffers.
+// The configuration retains scanner definitions for boundary comparisons.
+// Format and join YAML can be temporary. Copy strings into the plan.
 bool pat_library(pat_builder *b, yaml_node *node);
 bool pat_presets(pat_builder *b);
 const char *pat_preset_yaml(const char *kind);
@@ -98,6 +101,7 @@ bool pat_contextual(const pat_guard *guard);
 bool pat_uses_json(const pat_guard *guard);
 bool pat_reads_head(const pat_guard *guard, const char *name);
 bool pat_guard_equal(const pat_guard *a, const pat_guard *b);
+bool pat_guard_source_is(const pat_guard *guard, const yaml_node *node);
 bool pat_heads(pat_builder *b, const yaml_node *node, const pat_guard *guard,
                const pattern *const *patterns, unsigned n);
 bool pat_result_ok(pat_builder *b, const yaml_node *node, const pat_guard *guard);

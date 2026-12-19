@@ -173,6 +173,45 @@ static void test_short_literals(void)
     round_trip("digits between copies", data, n);
 }
 
+static void test_one_byte_between_matches(void)
+{
+    char data[64];
+    for (size_t i = 0; i < 32; i++)
+        data[i] = (char)('A' + i);
+
+    // Place the mismatch in each byte of the first word after the four-byte
+    // match. The next probe needs the fifth byte starting at that mismatch.
+    for (size_t match = 4; match < 12; match++) {
+        memcpy(data + 32, data + 1, match);
+        data[32 + match] = '-';
+        memcpy(data + 33 + match, data + 13, 16);
+        size_t n = 49 + match;
+        round_trip("one literal byte between matches", data, n);
+
+        // A missed probe still decodes, but leaves the final 16 bytes literal.
+        buf packed = BUF_INIT;
+        MUST_OK(sn_whole(&packed, data, n));
+        CHECK(packed.len < 50);
+        buf_free(&packed);
+    }
+}
+
+static void test_match_ends_at_table_wrap(void)
+{
+    char *data = malloc(2 * 65536 + 32);
+    CHECK(data != nullptr);
+    if (!data)
+        return;
+    for (size_t at = 65536; at <= 2 * 65536; at += 65536) {
+        // The first match ends exactly where an untouched slot's zero offset
+        // would point back to the current position.
+        memset(data, 'a', at);
+        memset(data + at, 'b', 32);
+        round_trip("zero distance after table wrap", data, at + 32);
+    }
+    free(data);
+}
+
 static void test_multiple_blocks(void)
 {
     size_t n    = 200 * 1024;
@@ -437,6 +476,8 @@ void suite_snappy(void)
     test_run("snappy/repetitive", test_repetitive);
     test_run("snappy/log-lines", test_log_lines);
     test_run("snappy/short-literals", test_short_literals);
+    test_run("snappy/one-byte-between-matches", test_one_byte_between_matches);
+    test_run("snappy/match-ends-at-table-wrap", test_match_ends_at_table_wrap);
     test_run("snappy/multiple-blocks", test_multiple_blocks);
     test_run("snappy/stream-round-trips", test_stream_round_trips);
     test_run("snappy/stream-region-reach", test_stream_region_reach);

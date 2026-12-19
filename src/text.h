@@ -65,8 +65,29 @@ typedef struct logfmt_scan {
 } logfmt_scan;
 
 bool text_scan_logfmt(const char *line, size_t len, logfmt_scan *scan);
+
+// A nonzero bloom certifies a complete match against distinct plain names.
+// The summary belongs to this scan, even if another line replaces the cache.
+typedef struct {
+    uint64_t unique_bloom;
+    uint64_t tail_bloom;
+    uint64_t tail_shapes[2];
+    size_t   longest;
+    uint8_t  first_shape;
+    bool     plain;
+} logfmt_summary;
+
+// A leading message is safe to consume only when it cannot instead supply
+// a higher-priority time or severity. All other fields must be ordinary.
+static inline bool text_message_only(const json_parse_config *cfg, const char *key, size_t n)
+{
+    return parse_key_rank(cfg->message_keys, cfg->message_key_count, key, n) != UINT32_MAX &&
+           parse_key_rank(cfg->time_keys, cfg->time_key_count, key, n) == UINT32_MAX &&
+           parse_key_rank(cfg->severity_keys, cfg->severity_key_count, key, n) == UINT32_MAX;
+}
+
 unsigned text_scan_fields(const char *s, size_t len, log_field *fields, unsigned cap,
-                          bool *plain);
+                          logfmt_summary *summary);
 
 static inline bool text_logfmt_lead(const char *line, size_t len)
 {

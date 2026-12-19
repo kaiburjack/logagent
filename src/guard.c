@@ -373,6 +373,13 @@ bool pat_uses_json(const pat_guard *guard)
     return guard && guard->uses_json;
 }
 
+bool pat_guard_source_is(const pat_guard *guard, const yaml_node *node)
+{
+    return guard && node && node->kind == YAML_SCALAR &&
+           strlen(guard->source) == node->u.scalar.len &&
+           !memcmp(guard->source, node->u.scalar.s, node->u.scalar.len);
+}
+
 bool pat_guard_equal(const pat_guard *a, const pat_guard *b)
 {
     if (a == b)
@@ -507,10 +514,28 @@ static pat_value span(const char *s, size_t n)
     return (pat_value){ .s = s, .len = n };
 }
 
+static const log_field *find_field(const operand *src, const log_field *fields, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++)
+        if (fields[i].key_len == src->len && !memcmp(fields[i].key, src->key, src->len))
+            return &fields[i];
+    return nullptr;
+}
+
+static bool flag_value(part kind, const pat_context *ctx)
+{
+    switch (kind) {
+    case OPEN: return ctx->open;
+    case MALFORMED: return ctx->malformed;
+    case INDENTED: return ctx->len && (ctx->raw[0] == '\t' || ctx->raw[0] == ' ');
+    case JOINED: return ctx->event && ctx->event_len > ctx->first_len;
+    default: return false;
+    }
+}
+
 static pat_value read_part(const operand *src, const pat_context *ctx, const pat_match *match)
 {
     const char *s = nullptr;
-    bool truth;
     switch (src->kind) {
     case CAPTURE: {
         if (!match || !match->pat || (unsigned)src->slot >= match->pat->count)
@@ -518,9 +543,9 @@ static pat_value read_part(const operand *src, const pat_context *ctx, const pat
         const pat_value *v = &match->values[src->slot];
         if (!src->key)
             return *v;
-        for (uint32_t i = 0; i < v->count; i++)
-            if (v->fields[i].key_len == src->len && !memcmp(v->fields[i].key, src->key, src->len))
-                return span(v->fields[i].val, v->fields[i].val_len);
+        const log_field *f = find_field(src, v->fields, v->count);
+        if (f)
+            return span(f->val, f->val_len);
         break;
     }
     case HEAD_CAPTURE: {
@@ -542,14 +567,8 @@ static pat_value read_part(const operand *src, const pat_context *ctx, const pat
     case STREAM: s = log_stream_name(ctx->stream); break;
     case MODE: s = ctx->mode; break;
     case STATE: s = ctx->state; break;
-    case MALFORMED: truth = ctx->malformed; goto boolean;
-    case INDENTED:
-        truth = ctx->len && (ctx->raw[0] == '\t' || ctx->raw[0] == ' ');
-        goto boolean;
-    case JOINED: truth = ctx->event && ctx->event_len > ctx->first_len; goto boolean;
-    case OPEN: truth = ctx->open;
-    boolean:
-        return truth ? span("true", 4) : span("false", 5);
+    case MALFORMED: case INDENTED: case JOINED: case OPEN:
+        return flag_value(src->kind, ctx) ? span("true", 4) : span("false", 5);
     case LEVEL:
         if (ctx->result && ctx->result->severity)
             s = log_severity_name(ctx->result->severity);
@@ -560,12 +579,11 @@ static pat_value read_part(const operand *src, const pat_context *ctx, const pat
                                     : span(ctx->event, ctx->event_len);
         break;
     case FIELD:
-        if (ctx->result)
-            for (uint32_t i = 0; i < ctx->result->field_count; i++) {
-                const log_field *f = &ctx->result->fields[i];
-                if (f->key_len == src->len && !memcmp(f->key, src->key, src->len))
-                    return span(f->val, f->val_len);
-            }
+        if (ctx->result) {
+            const log_field *f = find_field(src, ctx->result->fields, ctx->result->field_count);
+            if (f)
+                return span(f->val, f->val_len);
+        }
         break;
     }
     return span(s, s ? strlen(s) : 0);
@@ -598,6 +616,25 @@ static bool count_test(cmp_op op, uint64_t n, uint64_t limit)
 
 static bool test_value(const predicate *p, const pat_context *ctx, const pat_match *m)
 {
+    // Presence tests need no temporary string or copy of the captured map.
+    if (p->fn == VALUE && p->op == OP_PRESENT) {
+        const operand *src = &p->left;
+        switch (src->kind) {
+        case OPEN: case INDENTED: case MALFORMED: case JOINED: return flag_value(src->kind, ctx);
+        case MODE: return ctx->mode != nullptr;
+        case STATE: return ctx->state != nullptr;
+        case CAPTURE: {
+            if (!m || !m->pat || (unsigned)src->slot >= m->pat->count)
+                return false;
+            const pat_value *v = &m->values[src->slot];
+            if (!src->key)
+                return v->s || v->fields;
+            const log_field *f = find_field(src, v->fields, v->count);
+            return f && f->val;
+        }
+        default: break;
+        }
+    }
     if (p->level) {
         log_severity level = ctx->result ? ctx->result->severity : LOG_SEV_UNKNOWN;
         if (!level)
@@ -642,11 +679,8 @@ static bool test_value(const predicate *p, const pat_context *ctx, const pat_mat
             return false;
         v = result;
     }
-    if (p->op == OP_PRESENT) {
-        part kind = p->left.kind;
-        return (kind != OPEN && kind != INDENTED && kind != MALFORMED && kind != JOINED) ||
-               v.len == 4;
-    }
+    if (p->op == OP_PRESENT)
+        return true;
     char digits[32];
     if (p->fn == LENGTH) {
         v.len = u64_decimal(digits, v.len);

@@ -135,6 +135,7 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
 {
     str_copy(s->name, sizeof(s->name), name);
     s->vt               = vt;
+    s->accepts_compact  = false;
     s->resting          = false;
     s->resting_since_ms = 0;
     if (!rqueue_init(&s->q, cap, max_bytes))
@@ -485,7 +486,9 @@ uint32_t sink_pass_queue(sink *from, sink *to)
 {
     uint32_t moved = 0;
     while (!rqueue_full(&to->q)) {
-        record *r = rqueue_pop_for_handoff(&from->q);
+        // Expanding records during a Loki reload would consume extra
+        // queue bytes and could prevent the rest of the batch fitting.
+        record *r = to->accepts_compact ? rqueue_pop(&from->q) : rqueue_pop_for_handoff(&from->q);
         if (!r)
             break;
         (void)rqueue_push(&to->q, r);
@@ -515,7 +518,7 @@ typedef struct {
 static void put_down_one(sink *s, record *r, put_down_tally *t)
 {
     if (s->leaving.to && !rqueue_full(&s->leaving.to->q)) {
-        record *next = record_for_handoff(r);
+        record *next = s->leaving.to->accepts_compact ? r : record_for_handoff(r);
         if (next) {
             (void)rqueue_push(&s->leaving.to->q, next);
             t->handed++;

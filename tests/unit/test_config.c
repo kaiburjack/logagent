@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include "config.h"
+#include "join.h"
 #include "suites.h"
 #include "test.h"
 
@@ -2722,6 +2723,80 @@ static void test_a_configuration_knows_its_text(void)
     config_free(d);
 }
 
+static void test_parser_plan_storage(void)
+{
+    buf yaml = BUF_INIT;
+    MUST_OK(buf_printf(&yaml, "parse:\n  library:\n    version: 1\n"
+                       "    patterns: {request: {scan: [{ref: builtin.access}], require: kv.path}}\n"
+                       "    formats:\n"));
+    for (unsigned i = 0; i < 64; i++)
+        MUST_OK(buf_printf(&yaml, "      f%u: {rules: [{include: builtin.istio}], fallback: raw}\n", i));
+    MUST_OK(buf_printf(&yaml, "    joins:\n"));
+    for (unsigned i = 0; i < 64; i++)
+        MUST_OK(buf_printf(&yaml, "      j%u: {select: [{include: builtin.auto}], "
+                           "rules: [{include: builtin.auto}], fallback: start}\n", i));
+    MUST_OK(buf_printf(&yaml, "      proxy: {select: [{include: j63}], rules: "
+                       "[{pattern: request, action: single}, {include: j63}], fallback: start}\n"
+                       "  text: {use: f63}\n  multiline: {use: proxy}\n"));
+    config *first = load(yaml.p);
+    config *next = load(yaml.p);
+    buf_free(&yaml);
+    source *src = source_new("/var/log/pods/demo_api_uid/istio-proxy/0.log", 1, 2, 8);
+    CHECK(first && next && src);
+    if (first && next && src) {
+        size_t kept = arena_bytes(&next->arena);
+        if (kept > 128 * 1024)
+            test_failf(__FILE__, __LINE__, "compiled formats and joins retained %zu bytes", kept);
+
+        // The text and temporary YAML trees are gone. Compare the user
+        // pattern and its embedded scanner across generations, then parse
+        // with the replacement after dropping the first owner's reference.
+        arena scratch;
+        arena_init(&scratch, 16384);
+        static const char line[] = "path=/ready level=info msg=ready";
+        entry e = { .src = src, .msg = line, .msg_len = sizeof(line) - 1 };
+        join_decision d;
+        CHECK(join_decide(&first->multiline.dflt, &e, &scratch, 4096, &d));
+        config_free(first);
+        first = nullptr;
+        CHECK(join_matches(src, &next->multiline.dflt));
+        if (join_decide(&next->multiline.dflt, &e, &scratch, 4096, &d)) {
+            CHECK(d.action == ML_SINGLE && d.captures);
+            pat_context ctx = { .scratch = &scratch, .json = &next->json, .cached = d.captures,
+                                .raw = e.msg, .len = e.msg_len };
+            parsed_line out = { 0 };
+            CHECK(format_run(next->text.program, &ctx, &out, nullptr));
+            CHECK_MEM(out.msg, out.msg_len, "ready");
+            CHECK(out.severity == LOG_SEV_INFO);
+        } else {
+            test_failf(__FILE__, __LINE__, "join failed after reload");
+        }
+        arena_free(&scratch);
+    }
+    if (src)
+        source_release(src);
+    config_free(first);
+    config_free(next);
+}
+
+static void test_parser_plan_diagnostics(void)
+{
+    // Load the preset once, then reach it from too deep a chain after
+    // the preset's temporary YAML has been released.
+    buf yaml = BUF_INIT;
+    MUST_OK(buf_puts(&yaml, "parse:\n  library:\n    version: 1\n    joins:\n"
+                     "      first: {rules: [{include: builtin.indented}], fallback: start}\n"));
+    for (unsigned i = 1; i < PAT_MAX_DEPTH; i++)
+        MUST_OK(buf_printf(&yaml, "      j%u: {rules: [{include: j%u}], fallback: start}\n", i, i + 1));
+    MUST_OK(buf_printf(&yaml, "      j%u: {rules: [{include: builtin.indented}], fallback: start}\n",
+                       (unsigned)PAT_MAX_DEPTH));
+    reject(yaml.p, "too deeply nested reference to 'builtin.indented'");
+    CHECK(!strncmp(g_err, "line ", 5));
+    buf_free(&yaml);
+    reject("parse:\n  library:\n    version: 1\n    formats:\n"
+           "      loop: {rules: [{include: loop}], fallback: raw}\n", "line 5: ");
+}
+
 static void test_parser_selector_storage(void)
 {
     buf yaml = BUF_INIT;
@@ -2754,6 +2829,8 @@ static void test_parser_selector_storage(void)
 
 void suite_config(void)
 {
+    test_run("config/parser-plan-storage", test_parser_plan_storage);
+    test_run("config/parser-plan-diagnostics", test_parser_plan_diagnostics);
     test_run("config/parser-selector-storage", test_parser_selector_storage);
     test_run("config/a-control-plane-source-needs-an-endpoint",
              test_a_control_plane_source_needs_an_endpoint);

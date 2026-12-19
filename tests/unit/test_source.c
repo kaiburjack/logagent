@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "parse.h"
+#include "queue.h"
 #include "record.h"
 #include "route.h"
 #include "metrics.h"
@@ -1380,6 +1381,156 @@ static void test_record_short_message_fields(void)
     source_release(s);
 }
 
+static void test_logfmt_values_only(void)
+{
+    uint64_t before = record_live_bytes();
+    source *s = make_source(8);
+    s->ring_head = s->ring_tail = UINT64_C(1) << 34;
+    record_keys *keys = nullptr;
+    rqueue q;
+    CHECK(rqueue_init(&q, 8, 8192));
+    char expected[2][640], line[640];
+    log_field fields[32];
+    record_spec spec = { .src = s, .layout = RECORD_KEYS_LOGFMT, .allow_compact = true,
+                         .keys_plain = true, .msg = line, .fields = fields,
+                         .field_count = _Countof(fields), .stamp_ns = 17 };
+    for (unsigned j = 0; j < 2; j++) {
+        char *p = line;
+        size_t bytes = 0;
+        for (unsigned i = 0; i < _Countof(fields); i++) {
+            if (i)
+                *p++ = ' ';
+            bool quoted = (i + j) % 2 != 0;
+            char *key = p;
+            snprintf(key, 5, "k%02u=", i);
+            p += 4;
+            if (quoted)
+                *p++ = '"';
+            // Exercise the last quote bit, both empty forms, the largest
+            // short metadata pair, and a shared final value.
+            unsigned len = !i ? 0 : i == 1 ? 120 : i == 31 ? 20 : 6;
+            fields[i] = (log_field){ key, 3, p, len };
+            memset(p, 'a' + (int)(i % 26), len);
+            p += len;
+            if (quoted)
+                *p++ = '"';
+            bytes += 3 + len;
+        }
+        *p = '\0';
+        spec.msg_len = (size_t)(p - line);
+        memcpy(expected[j], line, spec.msg_len + 1);
+        spec.end_offset = 101 + j;
+        CHECK(source_track(s, spec.end_offset, &spec.seq));
+        record *r = record_new_cached(&spec, &keys);
+        CHECK(r && record_compact_logfmt(r) && r->shared_tail);
+        if (!r)
+            break;
+        CHECK_U64(record_field_data_bytes(r), bytes);
+        CHECK(record_footprint(r) < spec.msg_len);
+        CHECK(r->extra == UINT8_MAX);
+        CHECK(rqueue_push(&q, r));
+    }
+    memset(line, '!', sizeof(line));
+    record_keys_release(keys);
+    for (unsigned j = 0; j < 2; j++) {
+        record *r = rqueue_peek(&q);
+        CHECK(r);
+        if (!r)
+            break;
+        size_t n = strlen(expected[j]);
+        CHECK_U64(record_message_len(r), n);
+        char written[sizeof(line)];
+        memset(written, '!', sizeof(written));
+        record_write_message(written, r);
+        CHECK_MEM(written, n, expected[j]);
+        CHECK(written[n] == '!');
+        size_t queued = rqueue_bytes(&q), compact = record_footprint(r);
+        record_ref(r);
+        CHECK(!rqueue_pop_for_handoff(&q));
+        CHECK_U64(rqueue_bytes(&q), queued);
+        record_release(r);
+        r = rqueue_pop_for_handoff(&q);
+        CHECK(r);
+        if (!r)
+            break;
+        CHECK_U64(rqueue_bytes(&q), queued - compact);
+        CHECK(!record_compact_logfmt(r));
+        CHECK_MEM(r->msg, r->msg_len, expected[j]);
+        CHECK_U64(record_origin_of(r).stamp, record_stamp(17));
+        CHECK_U64(record_origin_of(r).end_offset, 101 + j);
+        record_field_iter it;
+        log_field got;
+        record_fields_begin(r, &it);
+        for (unsigned i = 0; i < _Countof(fields); i++) {
+            char key[4];
+            snprintf(key, sizeof(key), "k%02u", i);
+            CHECK(record_field_next(&it, &got));
+            CHECK_MEM(got.key, got.key_len, key);
+            CHECK_U64(got.val_len, fields[i].val_len);
+            for (unsigned b = 0; b < got.val_len; b++)
+                CHECK(got.val[b] == 'a' + (int)(i % 26));
+        }
+        CHECK(!record_field_next(&it, &got));
+        record_release(r);
+        CHECK_U64(s->safe_offset, 101 + j);
+    }
+    rqueue_free(&q);
+    source_release(s);
+    CHECK_U64(record_live_bytes(), before);
+}
+
+static void test_logfmt_values_fallback(void)
+{
+    source *s = make_source(64);
+    record_keys *keys = nullptr;
+    char line[160] = "key=";
+    memset(line + 4, 'x', 120);
+    memcpy(line + 124, " path=\"/a b\" ", 13);
+    log_field fields[] = { {line, 3, line + 4, 120}, {line + 125, 4, line + 131, 4} };
+    record_spec spec = { .src = s, .msg = line, .msg_len = 136, .fields = fields, .field_count = 2,
+                         .layout = RECORD_KEYS_LOGFMT, .allow_compact = true, .keys_plain = true };
+    CHECK(source_track(s, 1, &spec.seq));
+    record *first = record_new_cached(&spec, &keys);
+    CHECK(first && record_compact_logfmt(first));
+    // Keep the table in use. Changing a name, delimiter or span must
+    // preserve both the literal bytes and the separately parsed values.
+    static const unsigned changed[] = { 0, 3, 124, 129, 130, 135 };
+    for (unsigned i = 0; i < _Countof(changed) + 6; i++) {
+        record_spec other = spec;
+        if (i < _Countof(changed))
+            line[changed[i]] ^= 1;
+        else switch (i - _Countof(changed)) {
+        case 0: other.allow_compact = false; break;
+        case 1: other.msg_len++; break;
+        case 2: other.msg_len--; break;
+        case 3: fields[1].val = "safe"; break;
+        case 4: fields[1].val_len--; break;
+        case 5: other.layout = RECORD_KEYS_DYNAMIC; break;
+        }
+        CHECK(source_track(s, 2 + i, &other.seq));
+        record *r = record_new_cached(&other, &keys);
+        CHECK(r && !record_compact_logfmt(r));
+        if (r) {
+            char out[sizeof(line)];
+            record_write_message(out, r);
+            CHECK(record_message_len(r) == other.msg_len && !memcmp(out, line, other.msg_len));
+            record_field_iter it;
+            log_field f;
+            record_fields_begin(r, &it);
+            CHECK(record_field_next(&it, &f) && record_field_next(&it, &f));
+            CHECK(f.val_len == fields[1].val_len && !memcmp(f.val, fields[1].val, f.val_len));
+            record_release(r);
+        }
+        if (i < _Countof(changed))
+            line[changed[i]] ^= 1;
+        fields[1].val = line + 131;
+        fields[1].val_len = 4;
+    }
+    record_keys_release(keys);
+    record_release(first);
+    source_release(s);
+}
+
 static void test_logfmt_short_values(void)
 {
     uint64_t before = record_live_bytes();
@@ -1714,19 +1865,19 @@ static void test_record_shared_value_rows(void)
     record_spec spec = { .msg = message, .msg_len = sizeof(message) - 1,
                          .fields = fields, .field_count = 3 };
     for (uint32_t len = 12; len <= sizeof(value); len++) {
-        record *rows[6];
+        record *rows[7];
         size_t  at = len >= 24 ? 20 : 6;
         fields[1].val_len = len;
         memset(value, 'a', len);
-        // Only the middle byte changes in rows 0, 1, 4 and 5. The first
-        // two occupy adjacent slots, the third stays inline and the last
-        // must find the second slot again, even from a different source.
-        static const char middle[] = { '\0', 'x', '\0', '\0', 'z', 'x' };
+        // Rows 0, 1 and 4 have the same hash and fill the three probes.
+        // Row 5 must stay inline. Row 6 finds the second slot again,
+        // even from a different source.
+        static const char middle[] = { '\0', 'x', '\0', '\0', 'z', 'y', 'x' };
         for (unsigned i = 0; i < _Countof(rows); i++) {
             value[at] = middle[i];
             value[0] = i == 2 ? 'b' : 'a';
             spec.src = i >= 2 ? b : a;
-            spec.share_prefix = i >= 2;
+            spec.allow_compact = i >= 2;
             spec.end_offset = 100 * len + i;
             CHECK(source_track(spec.src, spec.end_offset, &spec.seq));
             rows[i] = record_new_cached(&spec, &keys);
@@ -1741,7 +1892,7 @@ static void test_record_shared_value_rows(void)
             record *r = rows[i];
             if (!r)
                 continue;
-            bool indexed = len >= 13 && len <= 92 && i != 4;
+            bool indexed = len >= 13 && len <= 92 && i != 5;
             // Three length bytes and the thread fill the start of the row.
             // A prefix can use the remaining space down to 16 bytes.
             bool prefixed = indexed && len + 3 + 16 <= 95 && i >= 2;
@@ -1782,7 +1933,7 @@ static void test_record_shared_value_rows(void)
             record_release(r);
         }
         CHECK_U64(a->safe_offset, 100 * len + 1);
-        CHECK_U64(b->safe_offset, 100 * len + 5);
+        CHECK_U64(b->safe_offset, 100 * len + 6);
         CHECK_U64(record_live_bytes(), before);
     }
     source_release(a);
@@ -1803,7 +1954,7 @@ static void test_record_variable_prefix(void)
     memset(msg, 'a', sizeof(msg));
     msg[23] = (char)0xc3;
     msg[24] = (char)0xa9;
-    record_spec spec = { .src = s, .msg = msg, .share_prefix = true, .line_count = 2,
+    record_spec spec = { .src = s, .msg = msg, .allow_compact = true, .line_count = 2,
                          .fields = fields, .field_count = _Countof(fields) };
     // A short first message must not limit later matches to its length.
     spec.msg_len = 16;
@@ -1876,22 +2027,22 @@ static void test_record_rows_with_short_last_values(void)
         { "worker", 6, value, sizeof(value) - 1 },
         { "status", 6, "200", 3 },
     };
-    record_spec spec = { .src = s, .msg = msg, .msg_len = sizeof(msg), .share_prefix = true,
+    record_spec spec = { .src = s, .msg = msg, .msg_len = sizeof(msg), .allow_compact = true,
                          .fields = fields, .field_count = _Countof(fields) };
     for (unsigned pass = 0; pass < 2; pass++) {
         // The second pass starts with a drained table and a new prefix.
         memset(msg, pass ? 'y' : 'x', sizeof(msg));
         fields[1].val_len = pass ? 0 : 3;
         record *first = nullptr;
-        for (unsigned i = 0; i <= 130; i++) {
-            // Fill both slots, then miss eight times with the same hash.
-            value[7] = i == 1 ? 'r' : i >= 2 && i < 10 ? 'g' : 'b';
-            CHECK(source_track(s, 1 + i + pass * 131, &spec.seq));
+        for (unsigned i = 0; i <= 131; i++) {
+            // Fill all three slots, then miss eight times with the same hash.
+            value[7] = i == 1 ? 'r' : i == 2 ? 'y' : i >= 3 && i < 11 ? 'g' : 'b';
+            CHECK(source_track(s, 1 + i + pass * 132, &spec.seq));
             record *r = record_new_cached(&spec, &keys);
             CHECK(r && !r->shared_tail);
             if (!r)
                 continue;
-            CHECK((r->field_width == FIELD_VALUES_PREFIXED) == (i < 2 || i == 130));
+            CHECK((r->field_width == FIELD_VALUES_PREFIXED) == (i < 3 || i == 131));
             CHECK_U64(record_field_data_bytes(r), 28 + fields[1].val_len);
             record_field_iter it;
             log_field field;
@@ -1910,7 +2061,7 @@ static void test_record_rows_with_short_last_values(void)
                 record_release(r);
         }
         record_release(first);
-        CHECK_U64(s->safe_offset, (pass + 1) * 131);
+        CHECK_U64(s->safe_offset, (pass + 1) * 132);
         CHECK_U64(record_live_bytes(), before);
     }
     record_keys_release(keys);
@@ -2331,6 +2482,8 @@ void suite_source(void)
     test_run("record/field-blob-round-trip", test_record_field_blob_round_trip);
     test_run("record/fields-in-message", test_record_fields_in_message);
     test_run("record/short-message-fields", test_record_short_message_fields);
+    test_run("record/logfmt-values-only", test_logfmt_values_only);
+    test_run("record/logfmt-values-fallback", test_logfmt_values_fallback);
     test_run("record/logfmt-short-values", test_logfmt_short_values);
     test_run("record/logfmt-delta-boundaries", test_logfmt_delta_boundaries);
     test_run("record/logfmt-shared-tail-stays-indexed", test_logfmt_shared_tail_stays_indexed);

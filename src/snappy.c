@@ -100,7 +100,27 @@ static char *emit_copy(char *op, size_t offset, size_t len)
 static constexpr size_t SN_MAX_OFFSET = 65535u;
 static_assert((SN_MAX_OFFSET & (SN_MAX_OFFSET + 1)) == 0, "a mask: one less than a power of two");
 
-static inline size_t match_length(const char *a, const char *b, size_t n, uint32_t *next)
+static inline const char *find_match(const char *base, const char *ip, uint16_t *slot,
+                                     uint32_t bytes)
+{
+    size_t   at  = (size_t)(ip - base);
+    uint16_t pos = *slot;
+    *slot        = (uint16_t)at;
+
+    // Until the first wrap, the stored offset points strictly before ip.
+    const char *candidate;
+    if (at <= SN_MAX_OFFSET) {
+        candidate = base + pos;
+    } else {
+        size_t distance = (at - pos) & SN_MAX_OFFSET;
+        if (!distance)
+            return nullptr;
+        candidate = ip - distance;
+    }
+    return bytes == load_u32(candidate) ? candidate : nullptr;
+}
+
+static inline size_t match_length(const char *a, const char *b, size_t n, uint64_t *next)
 {
     size_t i = 4;
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -108,18 +128,22 @@ static inline size_t match_length(const char *a, const char *b, size_t n, uint32
         uint64_t word = load_u64(a + i);
         uint64_t diff = word ^ load_u64(b + i);
         if (diff) {
-            // The next hash starts at the mismatch. Two overlapping words let us
-            // load all four bytes without waiting for the mismatch position.
+            // Shifting either word by at most three bytes leaves five bytes
+            // for the hashes at the mismatch and one byte beyond it.
             unsigned off = (unsigned)__builtin_ctzll(diff) >> 3;
             uint64_t hi  = load_u64(a + i + 4);
-            *next = (uint32_t)((off < 4 ? word : hi) >> (8 * (off & 3u)));
+            *next = (off < 4 ? word : hi) >> (8 * (off & 3u));
             return i + off;
         }
         i += 8;
     }
 #endif
     i += mem_same(a + i, b + i, n - i);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    *next = n - i > SN_INPUT_MARGIN ? load_u64(a + i) : 0;
+#else
     *next = n - i > SN_INPUT_MARGIN ? load_u32(a + i) : 0;
+#endif
     return i;
 }
 
@@ -130,7 +154,7 @@ static inline size_t match_length(const char *a, const char *b, size_t n, uint32
     const char *next_emit = base;
     const char *ip_end    = base + n;
 
-    if (n < SN_INPUT_MARGIN)
+    if (n <= SN_INPUT_MARGIN)
         goto remainder;
 
     {
@@ -147,18 +171,16 @@ static inline size_t match_length(const char *a, const char *b, size_t n, uint32
                 uint32_t h            = next_hash;
                 uint32_t bytes_between = skip >> 5;
                 skip += bytes_between;
-                next_ip = ip + bytes_between;
-                if (next_ip > ip_limit)
+                if ((size_t)(ip_limit - ip) < bytes_between)
                     goto remainder;
+                next_ip   = ip + bytes_between;
                 next_hash = hash4(load_u32(next_ip), shift);
-                uint32_t at = (uint32_t)(ip - base);
-                candidate   = ip - ((at - table[h]) & SN_MAX_OFFSET);
-                table[h]    = (uint16_t)at;
-            } while (candidate == ip || load_u32(ip) != load_u32(candidate));
+                candidate = find_match(base, ip, &table[h], load_u32(ip));
+            } while (!candidate);
 
             op = emit_literal(op, next_emit, (size_t)(ip - next_emit), true);
 
-            uint32_t bytes;
+            uint64_t bytes;
             do {
                 const char *match_start = ip;
                 size_t matched = match_length(ip, candidate, (size_t)(ip_end - ip), &bytes);
@@ -170,13 +192,16 @@ static inline size_t match_length(const char *a, const char *b, size_t n, uint32
                     goto remainder;
 
                 table[hash4(load_u32(ip - 1), shift)] = (uint16_t)(ip - 1 - base);
-                uint32_t cur = hash4(bytes, shift);
-                uint32_t at  = (uint32_t)(ip - base);
-                candidate    = ip - ((at - table[cur]) & SN_MAX_OFFSET);
-                table[cur]   = (uint16_t)at;
-            } while (candidate != ip && bytes == load_u32(candidate));
+                uint32_t cur = hash4((uint32_t)bytes, shift);
+                candidate    = find_match(base, ip, &table[cur], (uint32_t)bytes);
+            } while (candidate);
 
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+            ++ip;
+            next_hash = hash4((uint32_t)(bytes >> 8), shift);
+#else
             next_hash = hash4(load_u32(++ip), shift);
+#endif
         }
     }
 

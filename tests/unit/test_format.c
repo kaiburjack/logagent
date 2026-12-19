@@ -439,6 +439,17 @@ static void test_raw_field_coverage(void)
             CHECK(run(&f, "WARN id=3 msg=ready") && !f.out.lift_incomplete);
             CHECK_MEM(f.out.msg, f.out.msg_len, "ready");
         }
+        // A warmed map can cover the entire scan without covering the raw
+        // event. The leading literal and duplicate keys still matter.
+        parse_config_index(&f.json);
+        for (unsigned j = 0; j < 32; j++)
+            CHECK(run(&f, "id=3 path=/ a=1 b=2 c=3 d=4") && !f.out.lift_incomplete);
+        CHECK(run(&f, "WARN id=3 path=/ a=1 b=2 c=3 d=4") && f.out.lift_incomplete);
+        CHECK_MEM(f.out.msg, f.out.msg_len, "WARN id=3 path=/ a=1 b=2 c=3 d=4");
+        CHECK_U64(f.out.field_count, 6);
+        CHECK(run(&f, "id=3 path=/ a=1 b=2 c=3 id=4") && f.out.lift_incomplete);
+        CHECK_U64(f.out.field_count, 5);
+        field(&f, 0, "id", "3");
     }
     select_format(&f, "custom");
     CHECK(run(&f, "id=3 path=/ tail") && f.out.lift_incomplete);
@@ -508,6 +519,106 @@ static void test_copied_crlf(void)
     select_format(&f, "simple");
     CHECK(run(&f, "first\r\nlast"));
     CHECK_MEM(f.out.msg, f.out.msg_len, "H first\r\nlast");
+    teardown(&f);
+}
+
+static void test_logfmt_cached_projection(void)
+{
+    fixture f;
+    compile(&f, "version: 1\nformats:\n  custom:\n"
+                "    rules: [{pattern: builtin.access, emit: {message: raw, fields: {from: kv}}}]\n"
+                "    fallback: raw\n");
+    static const char access[] = "method=GET path=/orders protocol=HTTP/2 response_code=200 "
+                                 "response_flags=- route_name=inbound";
+    static const char other[] = "a=1 b=2 c=3 d=4 e=5 f=6";
+    yaml_node name = scalar("builtin.access");
+    const pattern *p = pat_get(&f.b, &name);
+    CHECK(p);
+    if (!p) {
+        teardown(&f);
+        return;
+    }
+
+    arena scratch;
+    arena_init(&scratch, 4096);
+    pat_match match;
+    pat_context ctx = { .raw = access, .len = sizeof(access) - 1, .scratch = &scratch, .json = &f.json };
+    for (unsigned i = 0; i < 32; i++) {
+        arena_reset(&scratch);
+        CHECK(pat_run(p, &ctx, &match));
+    }
+    CHECK(match.values[0].logfmt);
+    // A previous group can be emitted after scanning the new single line.
+    // Replace the learned names while that line's captures are still live.
+    for (unsigned i = 0; i < 32; i++)
+        CHECK(run(&f, other));
+    ctx.cached = &match;
+    ctx.scratch = &f.scratch;
+    uint64_t bloom = 0, tail = 0;
+    for (unsigned i = 0; i < match.values[0].count; i++) {
+        const log_field *v = &match.values[0].fields[i];
+        bloom |= key_bloom_bit(v->key, v->key_len);
+        if (i)
+            tail |= key_bloom_bit(v->key, v->key_len);
+    }
+    const char *formats[] = { "custom", "builtin.istio" };
+    for (unsigned i = 0; i < _Countof(formats); i++) {
+        select_format(&f, formats[i]);
+        parse_config_defaults(&f.json);
+        parse_config_index(&f.json);
+        CHECK(format_run(f.program, &ctx, &f.out, nullptr));
+        CHECK(f.out.keys_plain && !f.out.lift_incomplete && f.out.layout == RECORD_KEYS_LOGFMT);
+        CHECK_U64(f.out.key_bloom, bloom);
+        CHECK_MEM(f.out.msg, f.out.msg_len, access);
+        CHECK_U64(f.out.field_count, 6);
+        field(&f, 5, "route_name", "inbound");
+        f.json.max_fields = 5;
+        CHECK(format_run(f.program, &ctx, &f.out, nullptr));
+        CHECK(f.out.lift_incomplete && f.out.field_count == 5);
+        f.json.max_fields = 6;
+        f.json.max_field_bytes = 6;
+        CHECK(format_run(f.program, &ctx, &f.out, nullptr) && f.out.lift_incomplete);
+        field(&f, 5, "route_name", "inb...");
+        f.json.lift_fields = false;
+        CHECK(format_run(f.program, &ctx, &f.out, nullptr) && !f.out.field_count);
+    }
+    // The executing format determines roles, including the first field.
+    parse_config_defaults(&f.json);
+    f.json.message_keys[0] = "method";
+    f.json.max_fields = 5;
+    parse_config_index(&f.json);
+    CHECK(format_run(f.program, &ctx, &f.out, nullptr) && f.out.field_count == 5);
+    CHECK_MEM(f.out.msg, f.out.msg_len, "GET");
+    CHECK(f.out.keys_plain && !f.out.lift_incomplete && f.out.layout == RECORD_KEYS_DYNAMIC);
+    CHECK_U64(f.out.key_bloom, tail);
+    field(&f, 0, "path", "/orders");
+    field(&f, 4, "route_name", "inbound");
+    f.json.indexed = false;
+    CHECK(format_run(f.program, &ctx, &f.out, nullptr) && f.out.field_count == 5);
+    CHECK_MEM(f.out.msg, f.out.msg_len, "GET");
+    CHECK_U64(f.out.key_bloom, tail);
+    f.json.message_keys[0] = "route_name";
+    parse_config_index(&f.json);
+    CHECK(format_run(f.program, &ctx, &f.out, nullptr) && f.out.field_count == 5);
+    CHECK_MEM(f.out.msg, f.out.msg_len, "inbound");
+    // A name in both lists must still prefer a valid severity or timestamp.
+    f.json.message_keys[0] = "method";
+    f.json.severity_keys[0] = "method";
+    f.json.time_keys[0] = "method";
+    parse_config_index(&f.json);
+    for (unsigned i = 0; i < 32; i++) {
+        static const char error[] = "method=ERROR path=/orders protocol=HTTP/2 response_code=200 "
+                                    "response_flags=- route_name=inbound";
+        static const char dated[] = "method=2026-01-02T03:04:05Z path=/orders protocol=HTTP/2 "
+                                    "response_code=200 response_flags=- route_name=inbound";
+        CHECK(run(&f, error) && f.out.severity == LOG_SEV_ERROR);
+        CHECK_MEM(f.out.msg, f.out.msg_len, error);
+        CHECK(run(&f, dated) && f.out.has_ts);
+        CHECK_MEM(f.out.msg, f.out.msg_len, dated);
+        CHECK(run(&f, access) && !f.out.has_ts && f.out.field_count == 5);
+        CHECK_MEM(f.out.msg, f.out.msg_len, "GET");
+    }
+    arena_free(&scratch);
     teardown(&f);
 }
 
@@ -1213,6 +1324,7 @@ void suite_format(void)
     test_run("format/bounded-detail", test_bounded_detail);
     test_run("format/detail-last-line", test_detail_last_line);
     test_run("format/copied-crlf", test_copied_crlf);
+    test_run("format/logfmt-cached-projection", test_logfmt_cached_projection);
     test_run("format/configured-role-crlf", test_configured_role_crlf);
     test_run("format/unzoned-numeric-date", test_unzoned_numeric_date);
     test_run("format/auto-initial-go-indent", test_auto_initial_go_indent);

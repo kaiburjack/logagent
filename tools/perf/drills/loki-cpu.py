@@ -142,8 +142,9 @@ routes:
                 log.write(f"2026-08-23T10:00:00.{n:09d}Z stdout F {body}\n")
 
 
-def wait_for_delivery(agent, expected, proxy=None):
+def wait_for_delivery(agent, expected, proxy=None, destinations=()):
     deadline = time.monotonic() + 30
+    total = expected * max(1, len(destinations))
     sent = 0
     while time.monotonic() < deadline:
         time.sleep(0.025)
@@ -154,8 +155,13 @@ def wait_for_delivery(agent, expected, proxy=None):
                 metrics = stream.read().decode().splitlines()
         except OSError:
             continue
-        sent = sum(int(s.split()[-1]) for s in metrics if s.startswith("logagent_sink_sent_total"))
-        if sent == expected:
+        counts = [s for s in metrics if s.startswith("logagent_sink_sent_total{")]
+        sent = sum(int(s.split()[-1]) for s in counts)
+        if sent == total:
+            for name in destinations:
+                delivered = sum(int(s.split()[-1]) for s in counts if f'sink="{name}"' in s)
+                if delivered != expected:
+                    raise RuntimeError(f"{name} sent {delivered} of {expected} records")
             if proxy:
                 parsed = sum(int(s.split()[-1]) for s in metrics
                              if s.startswith("logagent_text_parsed_total"))
@@ -165,7 +171,7 @@ def wait_for_delivery(agent, expected, proxy=None):
                     raise RuntimeError(f"{proxy} parsed {parsed} lines and lifted {lifted} fields")
             return sum(int(s.split()[-1]) for s in metrics
                        if s.startswith("logagent_loki_sent_bytes_total"))
-    raise TimeoutError(f"sent {sent} of {expected} records")
+    raise TimeoutError(f"sent {sent} of {total} records")
 
 
 def wait_for_receiver(stub):
@@ -201,7 +207,7 @@ def feed_spring(path, source, lines):
             out.flush()
 
 
-def measure(binary, root, expected, bursts=False, paced=False, proxy=None):
+def measure(binary, root, expected, bursts=False, paced=False, proxy=None, destinations=()):
     positions = root / "positions"
     if bursts or paced:
         path = next(root.glob("pods/*/*/0.log"))
@@ -212,7 +218,8 @@ def measure(binary, root, expected, bursts=False, paced=False, proxy=None):
     try:
         if paced:
             feed_spring(path, root / "spring.log", expected)
-        wire = deliver_bursts(agent, path) if bursts else wait_for_delivery(agent, expected, proxy)
+        wire = (deliver_bursts(agent, path) if bursts
+                else wait_for_delivery(agent, expected, proxy, destinations))
         filename, key = ("smaps_rollup", "Rss:") if bursts else ("status", "VmHWM:")
         status = Path(f"/proc/{agent.pid}/{filename}").read_text().splitlines()
         rss = int(next(s.split()[1] for s in status if s.startswith(key)))

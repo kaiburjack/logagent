@@ -330,10 +330,68 @@ static void store_message_fields(char *p, const record_spec *spec, uint32_t byte
     }
 }
 
+// For a single Loki owner the line can be assembled at encode time.
+// Check every byte outside the spans, including the final delimiter.
+// Escapes, redaction, clipped fields and extra whitespace fall back.
+static record_keys *logfmt_values(const record_spec *spec, record_keys **cache,
+                                  uint32_t *quotes, size_t *blob)
+{
+    record_keys *keys = *cache;
+    if (keys && keys->sources && keys->count != spec->field_count)
+        return nullptr;
+    const char *names = keys && keys->sources ? keys->names : nullptr;
+    const char *at = spec->msg, *end = at + spec->msg_len;
+    size_t bytes = 0;
+    uint32_t mask = 0;
+    for (unsigned i = 0; i < spec->field_count; i++) {
+        const log_field *f = &spec->fields[i];
+        size_t pair = (size_t)f->key_len + f->val_len;
+        if (f->key != at || !f->key_len || pair > RECORD_SHORT_PAIR_MAX ||
+            pair >= (size_t)(end - at) || at[f->key_len] != '=')
+            return nullptr;
+        if (names) {
+            if ((uint8_t)*names != f->key_len || !mem_eq(names + 1, at, f->key_len))
+                return nullptr;
+            names += 1 + f->key_len;
+        }
+        bytes += pair;
+        at += f->key_len + 1;
+        if (at == f->val) {
+            at += f->val_len;
+        } else {
+            if ((size_t)(end - at) < f->val_len + 2 || f->val != at + 1 ||
+                *at != '"' || at[f->val_len + 1] != '"')
+                return nullptr;
+            mask |= 1u << i;
+            at += f->val_len + 2;
+        }
+        if (i + 1 < spec->field_count) {
+            if (at == end || *at != ' ')
+                return nullptr;
+            at++;
+        }
+    }
+    if (at != end)
+        return nullptr;
+    if (!names && !(keys = learn_keys(cache, spec)))
+        return nullptr;
+    *quotes = mask;
+    *blob = bytes;
+    return keys;
+}
+
 static record_keys *size_fields(const record_spec *spec, record_keys **cache,
-                                record_width *width, size_t *blob)
+                                record_width *width, size_t *blob, uint32_t *quotes)
 {
     if (spec->layout == RECORD_KEYS_LOGFMT) {
+        if (cache && spec->allow_compact && spec->msg && spec->msg_len >= 128 &&
+            spec->field_count >= 2 && spec->field_count <= 32) {
+            record_keys *compact = logfmt_values(spec, cache, quotes, blob);
+            if (compact) {
+                *width = FIELD_WIDTH_16;
+                return compact;
+            }
+        }
         *blob = message_field_bytes(spec, width);
         if (*blob)
             return nullptr;
@@ -455,9 +513,9 @@ static bool row_matches(const value_row *row, const char *data, size_t len)
 {
     uint32_t hash = load_u32(data) ^ load_u32(data + len - 4);
     uint32_t idx  = ((hash ^ (hash >> 16)) * UINT32_C(0x9e3779b9)) >> (32 - RECORD_ROW_BITS);
-    // Try one neighbor on collision. A live record can still refer to either
-    // slot, so a miss in both leaves the new values inline.
-    for (unsigned probe = 0; probe < 2; probe++) {
+    // Try the neighbor, then the opposite half to escape a cluster of
+    // occupied slots. Live records may still refer to all three rows.
+    for (unsigned probe = 0; probe < 3; probe++) {
         value_row *row = &keys->rows[idx];
         if (!(keys->rows_used & (1u << idx))) {
             keys->rows_used |= 1u << idx;
@@ -467,7 +525,7 @@ static bool row_matches(const value_row *row, const char *data, size_t len)
         }
         if (row_matches(row, data, len))
             return (int)idx;
-        idx = (idx + 1) & (RECORD_ROWS - 1);
+        idx = (idx + (probe ? RECORD_ROWS / 2 - 1 : 1)) & (RECORD_ROWS - 1);
     }
     return -1;
 }
@@ -511,7 +569,9 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
         cache = nullptr;
     size_t       blob         = 0;
     record_width width        = FIELD_WIDTH_8;
-    record_keys *keys         = spec->field_count ? size_fields(spec, cache, &width, &blob) : nullptr;
+    uint32_t     quotes       = 0;
+    record_keys *keys         = spec->field_count ? size_fields(spec, cache, &width, &blob, &quotes) : nullptr;
+    bool         compact      = keys && width == FIELD_WIDTH_16;
     bool         shared_tail  = keys && share_tail(keys, &spec->fields[spec->field_count - 1]);
     uint32_t     bytes_in_msg = 0;
     if (keys) {
@@ -526,7 +586,7 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
         blob += 2u * width * spec->field_count;
 
     char   packed[ROW_BYTES];
-    bool   pack   = keys && blob >= 16 && blob <= sizeof(packed);
+    bool   pack   = keys && spec->field_count >= 2 && !compact && blob >= 16 && blob <= sizeof(packed);
     int    row    = -1;
     size_t prefix = 0;
     if (pack) {
@@ -542,7 +602,7 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
             pack = false;
         if (row >= 0) {
             width = FIELD_VALUES_INDEXED;
-            if (blob <= ROW_BYTES - MIN_PREFIX && spec->share_prefix && spec->msg_len >= MIN_PREFIX)
+            if (blob <= ROW_BYTES - MIN_PREFIX && spec->allow_compact && spec->msg_len >= MIN_PREFIX)
                 prefix = share_prefix(keys, (unsigned)row, spec->msg, spec->msg_len);
             if (prefix) {
                 row |= (int)((prefix / 8) << RECORD_ROW_BITS);
@@ -557,7 +617,8 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
     size_t extra    = blob + (origin ? sizeof(record_origin) : 0) + (wide_seq ? sizeof(uint64_t) : 0);
     if (extra >= UINT8_MAX)
         extra += sizeof(uint32_t);
-    size_t footprint = sizeof(record) + spec->msg_len - prefix + extra;
+    size_t inline_len = compact ? 2 * sizeof(uint32_t) : spec->msg_len - prefix;
+    size_t footprint = sizeof(record) + inline_len + extra;
     if (footprint + prefix > UINT32_MAX)
         return nullptr;
     record *r = block_take(footprint);
@@ -569,7 +630,7 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
     r->extra           = extra >= UINT8_MAX ? UINT8_MAX : (uint8_t)extra;
     r->src             = src;
     r->read_ms         = spec->read_ms;
-    r->msg_len         = (uint32_t)(spec->msg_len - prefix);
+    r->msg_len         = (uint32_t)inline_len;
     r->has_origin      = origin;
     r->refs            = 1;
     r->field_count     = (uint8_t)spec->field_count;
@@ -591,7 +652,12 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
             g_live_bytes += sizeof(*keys);
     }
 
-    record_copy_message(r->msg, prefix ? spec->msg + prefix : spec->msg, r->msg_len);
+    if (compact) {
+        uint32_t line[] = { (uint32_t)spec->msg_len, quotes };
+        memcpy(r->msg, line, sizeof(line));
+    } else {
+        record_copy_message(r->msg, prefix ? spec->msg + prefix : spec->msg, r->msg_len);
+    }
     char *fields = r->msg + r->msg_len;
     if (extra >= UINT8_MAX) {
         uint32_t bytes = (uint32_t)extra;
@@ -638,6 +704,29 @@ static const value_row *record_row(const record *r)
 
 void record_write_message(char *out, const record *r)
 {
+    if (record_compact_logfmt(r)) {
+        uint32_t quotes = load_u32(r->msg + sizeof(uint32_t));
+        const char *p = record_blob(r);
+        record_field_iter it = {
+            .p = p, .end = p + record_blob_len(r), .keys = r->src->field_keys->names,
+        };
+        log_field f;
+        while (record_shared_next(&it, &f)) {
+            mem_copy(out, f.key, f.key_len);
+            out += f.key_len;
+            *out++ = '=';
+            if (quotes & 1u)
+                *out++ = '"';
+            mem_copy(out, f.val, f.val_len);
+            out += f.val_len;
+            if (quotes & 1u)
+                *out++ = '"';
+            quotes >>= 1;
+            if (it.p != it.end)
+                *out++ = ' ';
+        }
+        return;
+    }
     if (r->field_width == FIELD_VALUES_PREFIXED) {
         const value_row *row = record_row(r);
         size_t           len = record_prefix_len(r);
@@ -655,23 +744,27 @@ void record_write_message(char *out, const record *r)
 // the row index, optional origin and wide sequence after the message.
 record *record_for_handoff(record *r)
 {
-    if (r->field_width != FIELD_VALUES_PREFIXED)
+    if (r->field_width != FIELD_VALUES_PREFIXED && !record_compact_logfmt(r))
         return r;
     if (r->refs != 1)
         return nullptr;
-    size_t           bytes  = record_footprint(r);
-    size_t           prefix = record_prefix_len(r);
-    const value_row *row    = record_row(r);
-    record          *full   = block_take(bytes + prefix);
+    size_t  bytes = record_footprint(r);
+    size_t  len   = record_message_len(r);
+    size_t  extra = len - r->msg_len;
+    record *full  = block_take(bytes + extra);
     if (!full)
         return nullptr;
     *full = *r;
-    full->field_width = FIELD_VALUES_INDEXED;
-    full->msg_len += (uint32_t)prefix;
-    memcpy(full->msg, row->data + row->len, prefix);
-    memcpy(full->msg + prefix, r->msg, bytes - sizeof(*r));
-    full->msg[full->msg_len] = (char)record_value_index(r);
-    g_live_bytes += prefix;
+    full->msg_len = (uint32_t)len;
+    record_write_message(full->msg, r);
+    memcpy(full->msg + len, r->msg + r->msg_len, record_extra(r));
+    if (record_compact_logfmt(r)) {
+        full->field_width = FIELD_WIDTH_8;
+    } else {
+        full->field_width = FIELD_VALUES_INDEXED;
+        full->msg[full->msg_len] = (char)record_value_index(r);
+    }
+    g_live_bytes += extra;
     block_give(r, bytes);
     return full;
 }

@@ -93,8 +93,8 @@ static void test_reference(void)
     arena_init(&a, 4096);
     char err[192] = "";
     pat_builder b = { .mem = &a, .err = err, .errcap = sizeof(err) };
-    const pat_slot slot = { .name = "x" };
-    const pattern p = { .slots = &slot, .count = 1 };
+    const pat_slot slots[] = { { .name = "x" }, { .name = "kv", .map = true } };
+    const pattern p = { .slots = slots, .count = _Countof(slots) };
     pat_match m = { .pat = &p };
     const char *const exprs[] = {
         "open && malformed || indented", "open || malformed && indented",
@@ -106,6 +106,8 @@ static void test_reference(void)
         "(x && same(x,raw)) || (malformed && open) || stream = stderr",
         "open && x || !open && !x", "raw = '[a-z]*' && x = 'f*'",
         "raw != '*o' || (x && !same(x,raw))",
+        "mode && !state", "joined && joined = true", "kv && kv.id && !kv.missing",
+        "kv.id && len(kv.id) = 0", "kv.id = foo", "malformed = false || !open",
     };
     const pat_guard *g[_Countof(exprs)];
     for (size_t j = 0; j < _Countof(g); j++) {
@@ -118,13 +120,18 @@ static void test_reference(void)
         bool o = i & 1, bad = i & 2, ind = i & 4, se = i & 8, x = i & 16, full = x && (i & 32);
         pat_context ctx = { .raw = ind ? " foo" : "foo", .len = ind ? 4u : 3u,
                             .open = o, .malformed = bad,
+                            .mode = se ? "go" : nullptr, .state = o ? "detail" : nullptr,
+                            .event = full ? "x\ny" : "x", .first_len = 1, .event_len = full ? 3u : 1u,
                             .stream = se ? LOG_STREAM_STDERR : LOG_STREAM_STDOUT };
         m.values[0] = (pat_value){ .s = full ? "foo" : x ? "" : nullptr, .len = full ? 3u : 0u };
+        log_field id = { .key = "id", .key_len = 2, .val = full ? "foo" : "", .val_len = full ? 3u : 0u };
+        m.values[1] = (pat_value){ .s = "", .map = true, .fields = x ? &id : nullptr, .count = x };
         const bool ref[] = {
             (o && bad) || ind, o || (bad && ind), (o || bad) && ind, !o && !bad && !ind,
             !(o && (bad || ind)), o || (bad && ind), !(o || bad) && (ind || se),
             se && (x || !ind), x && !full, !full, full && !bad, full && !ind, !ind,
-            (full && !ind) || (bad && o) || se, o == x, !ind && full, x && (!full || ind)
+            (full && !ind) || (bad && o) || se, o == x, !ind && full, x && (!full || ind),
+            se && !o, full, x, x && !full, full, !bad || !o
         };
         static_assert(_Countof(ref) == _Countof(g));
         for (size_t j = 0; j < _Countof(g); j++)

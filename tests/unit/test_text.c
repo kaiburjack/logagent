@@ -341,16 +341,17 @@ static void test_logfmt_changing_layouts(void)
     }
 
     log_field fields[8];
-    bool plain;
+    logfmt_summary info;
     for (unsigned i = 0; i < 24; i++)
-        CHECK(text_scan_fields(rows[0], strlen(rows[0]), fields, 8, &plain) == 6 && plain);
-    CHECK(!text_scan_fields(rows[0], strlen(rows[0]), fields, 5, &plain));
-    CHECK(!text_scan_fields(rows[2], strlen(rows[2]), fields, 8, &plain));
-    CHECK(text_scan_fields(rows[4], strlen(rows[4]), fields, 8, &plain) == 6 && plain);
+        CHECK(text_scan_fields(rows[0], strlen(rows[0]), fields, 8, &info) == 6 && info.plain);
+    CHECK(info.unique_bloom && info.longest == 4);
+    CHECK(!text_scan_fields(rows[0], strlen(rows[0]), fields, 5, &info));
+    CHECK(!text_scan_fields(rows[2], strlen(rows[2]), fields, 8, &info));
+    CHECK(text_scan_fields(rows[4], strlen(rows[4]), fields, 8, &info) == 6 && info.plain);
     CHECK_MEM(fields[5].key, fields[5].key_len, "port");
     CHECK_MEM(fields[5].val, fields[5].val_len, "8080");
     const char *tab = "id=1 path=/x code=203 user=tom duration=4 host=api\tzone=dev";
-    CHECK(text_scan_fields(tab, strlen(tab), fields, 8, &plain) == 6);
+    CHECK(text_scan_fields(tab, strlen(tab), fields, 8, &info) == 6);
     CHECK_MEM(fields[5].val, fields[5].val_len, "api\tzone=dev");
     CHECK(!text_logfmt_record(tab, strlen(tab), &(logfmt_scan){ 0 }));
 }
@@ -368,15 +369,15 @@ static void test_logfmt_cached_key_boundaries(void)
         memcpy(line + width - 1, REST, sizeof(REST));
         size_t len = width - 1 + sizeof(REST) - 1;
         log_field fields[6];
-        bool plain;
+        logfmt_summary info;
         for (unsigned i = 0; i < 24; i++)
-            CHECK_U64(text_scan_fields(line, len, fields, 6, &plain), 6);
+            CHECK_U64(text_scan_fields(line, len, fields, 6, &info), 6);
         for (unsigned i = 0; i < width; i++) {
             char save = line[i];
             line[i] = '!';
-            CHECK_U64(text_scan_fields(line, len, fields, 6, &plain), 0);
+            CHECK_U64(text_scan_fields(line, len, fields, 6, &info), 0);
             line[i] = save;
-            CHECK_U64(text_scan_fields(line, len, fields, 6, &plain), 6);
+            CHECK_U64(text_scan_fields(line, len, fields, 6, &info), 6);
         }
     }
 }

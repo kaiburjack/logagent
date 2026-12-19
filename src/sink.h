@@ -97,6 +97,7 @@ struct sink {
         metric *delay;
     } m;
 
+    bool     accepts_compact; // Can restore packed messages during encoding.
     bool     resting;
     uint64_t resting_since_ms;
 

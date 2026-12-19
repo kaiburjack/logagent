@@ -23,6 +23,7 @@ typedef struct {
     multiline_action action;
     join_op          op;
     uint8_t          transition;
+    uint16_t         same_when;
     field_mask       keep;
 } join_step;
 
@@ -111,7 +112,8 @@ static const char *identifier(pat_builder *b, yaml_node *node)
     return s;
 }
 
-static bool compile_step(pat_builder *b, yaml_node *node, bool select, join_step *s)
+static bool compile_step(pat_builder *b, yaml_node *node, bool select, join_step *s,
+                         const join_step *prev)
 {
     yaml_node *id = yaml_map_get(node, "id");
     if (id && !(s->id = identifier(b, id)))
@@ -127,7 +129,9 @@ static bool compile_step(pat_builder *b, yaml_node *node, bool select, join_step
     if (select && s->op >= J_AUTO_SINGLE)
         return pat_error(b, node, "automatic boundaries follow mode selection");
     yaml_node *when = yaml_map_get(node, "when");
-    if (when && !(s->when = pat_condition(b, when, s->pat)))
+    if (prev && prev->pat == s->pat && pat_guard_source_is(prev->when, when))
+        s->when = prev->when;
+    else if (when && !(s->when = pat_condition(b, when, s->pat)))
         return false;
     yaml_node *to = yaml_map_get(node, select ? "remember" : "next");
     if (select) {
@@ -225,9 +229,21 @@ static bool compile_list(pat_builder *b, yaml_node *items, join_program *p, bool
             if (n == PAT_MAX_STEPS)
                 return pat_error(b, item, "too many expanded join rules");
             work[n] = (join_step){ 0 };
-            if (!compile_step(b, item, select, &work[n++]))
+            if (!compile_step(b, item, select, &work[n], n ? &work[n - 1] : nullptr))
                 return false;
+            n++;
         }
+    }
+
+    // Recompute runs after include/except has changed the adjacency. Neither
+    // the mode nor the captures change between probes of the same pattern.
+    unsigned end = n;
+    for (unsigned i = n; i-- > 0;) {
+        join_step *s = &work[i];
+        if (!s->when || i + 1 == n || s->pat != work[i + 1].pat ||
+            !pat_guard_equal(s->when, work[i + 1].when))
+            end = i + 1;
+        s->same_when = (uint16_t)(end - i - 1);
     }
 
     p->hash = mix(p->hash, n);
@@ -704,6 +720,7 @@ static bool stage_header(header *h, const pat_match *m, field_mask keep)
                     return false;
             }
             c->value.fields = fields;
+            c->value.logfmt = nullptr;
         }
     }
     return true;
@@ -836,6 +853,7 @@ static bool evaluate(const join_program *p, pat_context *ctx, entry *e, join_dec
     bool hit = false, auto_ran = false;
     for (unsigned pass = 0; pass < 2; pass++) {
         join_list list = pass ? p->rules : p->select;
+        unsigned accepted = 0;
         for (unsigned i = 0; i < list.n; i++) {
             const join_step *s = &list.v[i];
             if (s->pat && s->pat != last) {
@@ -850,8 +868,15 @@ static bool evaluate(const join_program *p, pat_context *ctx, entry *e, join_dec
                 last = s->pat;
                 hit = pat_run(s->pat, ctx, match);
             }
-            if ((s->pat && !hit) || (s->when && !pat_test(s->when, ctx, s->pat ? match : nullptr)))
+            if (s->pat && !hit)
                 continue;
+            if (s->when && i >= accepted) {
+                if (!pat_test(s->when, ctx, s->pat ? match : nullptr)) {
+                    i += s->same_when;
+                    continue;
+                }
+                accepted = i + 1 + s->same_when;
+            }
             if (s->op >= J_AUTO_SINGLE) {
                 if (!auto_ran) {
                     run_auto(p, ctx, e, out);

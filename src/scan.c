@@ -1345,15 +1345,20 @@ static bool fast_logfmt(cursor *r, const step *s, pat_value *v)
     unsigned cap = (unsigned)LA_MIN(LA_MIN(s->max, 64u), (n + 1) / 3);
     if (cap < s->min || !cap)
         return false;
-    log_field *fields = arena_alloc(r->ctx->scratch, cap * sizeof(*fields));
-    if (!fields)
+    struct field_buffer {
+        logfmt_summary summary;
+        log_field fields[];
+    };
+    struct field_buffer *storage = arena_alloc(r->ctx->scratch, sizeof(*storage) + cap * sizeof(log_field));
+    if (!storage)
         return false;
-    bool plain;
-    unsigned count = text_scan_fields(line, n, fields, cap, &plain);
+    unsigned count = text_scan_fields(line, n, storage->fields, cap, &storage->summary);
     if (!count || count < s->min)
         return false;
-    v->fields = fields;
-    v->keys_plain = plain;
+    v->fields = storage->fields;
+    v->keys_plain = storage->summary.plain;
+    if (storage->summary.unique_bloom)
+        v->logfmt = &storage->summary;
     v->count = count;
     v->len = n;
     r->pos = r->n;
@@ -1578,6 +1583,7 @@ static bool run_steps(cursor *r, const step *first)
             break;
         case OP_PAIRS: case OP_TOKENS: case OP_JSON:
             v.map = true;
+            v.logfmt = nullptr;
             if (!read_map(r, s, &v))
                 return false;
             break;

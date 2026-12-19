@@ -19,7 +19,10 @@ typedef struct {
     union {
         struct {
             const char *name;
-            yaml_node *node;
+            union {
+                yaml_node *node;
+                int line; // Once compiled, keep the location for depth errors.
+            };
         };
         struct {
             const char *start;
@@ -317,38 +320,36 @@ static void offset_lines(yaml_node *node, int offset)
     }
 }
 
-static bool parse_preset(pat_builder *b, unsigned kind, definition *d)
+static bool parse_preset(pat_builder *b, unsigned kind, definition *d, arena *scratch)
 {
-    // Keep the definition subtree. The line index and outer map are only
-    // needed while parsing this slice, even in a large include chain.
+    // pat_equal compares scanner trees. For other presets only the name
+    // and compiled plan need to survive the binding of this slice.
     char key[UINT8_MAX + 1];
     memcpy(key, d->slice.start, d->key_len);
     key[d->key_len] = '\0';
-    arena scratch;
-    arena_init(&scratch, 1024);
     yaml_error error = { 0 };
-    yaml_node *map = yaml_parse_split(&scratch, b->mem, key, d->slice.start, d->slice.len, &error);
+    yaml_node *map = kind == SCANNER
+        ? yaml_parse_split(scratch, b->mem, key, d->slice.start, d->slice.len, &error)
+        : yaml_parse(scratch, d->slice.start, d->slice.len, &error);
     if (!map || map->kind != YAML_MAP || map->u.map.count != 1 ||
-        strcmp(map->u.map.first->key, key) != 0) {
-        pat_error(b, map, "invalid embedded %s: %s", KINDS_NAMES[kind], error.msg);
-        arena_free(&scratch);
-        return false;
-    }
+        strcmp(map->u.map.first->key, key) != 0)
+        return pat_error(b, map, "invalid embedded %s: %s", KINDS_NAMES[kind], error.msg);
     yaml_pair *e = map->u.map.first;
     offset_lines(e->value, d->slice.offset);
-    d->name = e->key;
+    const char *name = kind == SCANNER ? e->key : arena_strdup(b->mem, e->key);
+    if (!name)
+        return pat_error(b, map, "out of memory");
+    d->name = name;
     d->node = e->value;
     d->key_len = 0;
-    arena_free(&scratch);
     return true;
 }
 
-static const void *compile_definition(pat_builder *b, unsigned kind, definition *d)
+static const void *compile_node(pat_builder *b, unsigned kind, definition *d)
 {
-    if (d->key_len && !parse_preset(b, kind, d))
-        return nullptr;
     if (d->visiting || b->depth >= PAT_MAX_DEPTH || b->depth + d->depth > PAT_MAX_DEPTH) {
-        pat_error(b, d->node, "cyclic or too deeply nested reference to '%s'", d->name);
+        yaml_node where = { .line = d->plan ? d->line : d->node->line };
+        pat_error(b, &where, "cyclic or too deeply nested reference to '%s'", d->name);
         return nullptr;
     }
     definition *parent = b->lib->parent;
@@ -394,11 +395,25 @@ static const void *compile_definition(pat_builder *b, unsigned kind, definition 
             pat_error(&sub, d->node, "failed to compile definition");
             return nullptr;
         }
+        d->line = d->node->line;
         b->lib->builds++;
     }
     if (parent && parent->depth <= d->depth)
         parent->depth = d->depth + 1;
     return d->plan;
+}
+
+static const void *compile_definition(pat_builder *b, unsigned kind, definition *d)
+{
+    if (b->lib->failed)
+        return nullptr;
+    if (!d->key_len)
+        return compile_node(b, kind, d);
+    arena scratch;
+    arena_init(&scratch, 4096);
+    const void *plan = parse_preset(b, kind, d, &scratch) ? compile_node(b, kind, d) : nullptr;
+    arena_free(&scratch);
+    return plan;
 }
 
 // Only the embedded files use this index. Each top-level key is an unquoted

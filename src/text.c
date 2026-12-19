@@ -2852,9 +2852,10 @@ static void remember_pairs(const logfmt_pair *pairs, const log_field *fields, un
 [[gnu::always_inline]] static inline bool match_pairs(const char *s, size_t len,
                                                       logfmt_pair *pairs, log_field *fields,
                                                       const json_parse_config *direct,
-                                                      bool skip_first)
+                                                      bool skip_first, logfmt_summary *summary)
 {
     size_t i = 0, off = skip_first ? g_pairs.widths[0] : 0;
+    size_t longest = 0;
     for (unsigned j = skip_first; j < g_pairs.count; j++) {
         size_t width = g_pairs.widths[j];
         const char *key = s + i;
@@ -2869,6 +2870,8 @@ static void remember_pairs(const logfmt_pair *pairs, const log_field *fields, un
         if ((quoted && (value.s + value.len == s + len || (!pairs && esc))) ||
             (direct && value.len > direct->max_field_bytes))
             return false;
+        if (summary && value.len > longest)
+            longest = value.len;
         if (pairs)
             pairs[j] = (logfmt_pair){ { key, width - 1 }, value, true, esc };
         else
@@ -2881,6 +2884,14 @@ static void remember_pairs(const logfmt_pair *pairs, const log_field *fields, un
     }
     if (i != len)
         return false;
+    if (summary) {
+        summary->unique_bloom = g_pairs.unique_bloom;
+        summary->tail_bloom = g_pairs.tail_bloom;
+        summary->longest = longest;
+        summary->tail_shapes[0] = g_pairs.tail_shapes[0];
+        summary->tail_shapes[1] = g_pairs.tail_shapes[1];
+        summary->first_shape = g_pairs.first_shape;
+    }
     g_pairs.misses = 0;
     return true;
 }
@@ -2890,7 +2901,7 @@ static bool scan_logfmt(const char *s, size_t len, logfmt_scan *scan, bool stand
 {
     len = without_cr(s, len);
     if (g_pairs.count) {
-        if (len >= g_pairs.min_len && match_pairs(s, len, scan->pairs, nullptr, nullptr, false)) {
+        if (len >= g_pairs.min_len && match_pairs(s, len, scan->pairs, nullptr, nullptr, false, nullptr)) {
             scan->count = g_pairs.count;
             return true;
         }
@@ -2942,14 +2953,14 @@ bool text_scan_logfmt(const char *line, size_t len, logfmt_scan *scan)
 // their final map layout. Leave escapes and extended keys to the configured
 // scanner. The caller has already selected the view and leading-space policy.
 unsigned text_scan_fields(const char *s, size_t len, log_field *fields, unsigned cap,
-                          bool *plain)
+                          logfmt_summary *summary)
 {
     if (!g_keyclass_ready)
         keyclass_init();
     if (g_pairs.count) {
         if (g_pairs.count <= cap && len >= g_pairs.min_len &&
-            match_pairs(s, len, nullptr, fields, nullptr, false)) {
-            *plain = true;
+            match_pairs(s, len, nullptr, fields, nullptr, false, summary)) {
+            summary->plain = true;
             return g_pairs.count;
         }
         pair_miss();
@@ -2975,7 +2986,8 @@ unsigned text_scan_fields(const char *s, size_t len, log_field *fields, unsigned
     }
     if (simple && n >= PAIR_LAYOUT_MIN && n <= _Countof(g_pairs.widths) && !g_pairs.count)
         remember_pairs(nullptr, fields, n);
-    *plain = simple;
+    summary->plain = simple;
+    summary->unique_bloom = 0;
     return n;
 }
 
@@ -3001,10 +3013,7 @@ static bool direct_logfmt(const json_parse_config *cfg, const char *line, size_t
     size_t start = 0;
     if (message) {
         size_t k = g_pairs.widths[0] - 1u;
-        if (!mem_eq(line, g_pairs.names, k + 1) ||
-            parse_key_rank(cfg->message_keys, cfg->message_key_count, line, k) == UINT32_MAX ||
-            parse_key_rank(cfg->time_keys, cfg->time_key_count, line, k) != UINT32_MAX ||
-            parse_key_rank(cfg->severity_keys, cfg->severity_key_count, line, k) != UINT32_MAX)
+        if (!mem_eq(line, g_pairs.names, k + 1) || !text_message_only(cfg, line, k))
             return false;
         bool esc;
         start = pair_value(line, k + 1, n, true, &msg, &esc);
@@ -3012,7 +3021,7 @@ static bool direct_logfmt(const json_parse_config *cfg, const char *line, size_t
             return false;
         start++;
     }
-    if (!match_pairs(line + start, n - start, nullptr, out->fields, cfg, message))
+    if (!match_pairs(line + start, n - start, nullptr, out->fields, cfg, message, nullptr))
         return false;
     out->field_count = count;
     out->key_bloom = message ? g_pairs.tail_bloom : g_pairs.unique_bloom;

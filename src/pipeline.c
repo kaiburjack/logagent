@@ -34,7 +34,7 @@ struct pipeline {
     sink        **sinks;
     unsigned      sink_count;
     uint32_t      id_sinks;
-    uint32_t      loki_sinks;
+    uint32_t      compact_sinks;
 
     const route_table      *overlay;
     const config_logconfig *lc;
@@ -73,6 +73,7 @@ struct pipeline {
     arena        scratch;
     parse_layout layout;
     record_keys *keys;
+    record_keys *logfmt_keys;
     buf          rendered;
     buf          redacted;
 
@@ -564,6 +565,7 @@ void pipeline_free(pipeline *p)
         return;
     arena_free(&p->scratch);
     record_keys_release(p->keys);
+    record_keys_release(p->logfmt_keys);
     buf_free(&p->rendered);
     buf_free(&p->redacted);
     free(p->merge_buf);
@@ -584,11 +586,11 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
     p->layout     = (parse_layout){ 0 };
     p->tmemo_src  = nullptr;
     p->id_sinks   = 0;
-    p->loki_sinks = 0;
+    p->compact_sinks = 0;
     for (unsigned i = 0; i < sink_count; i++) {
         const sink_config *sc = &cfg->sinks[i];
-        if (strcmp(sc->type, "loki") == 0)
-            p->loki_sinks |= 1u << i;
+        if (sinks[i]->accepts_compact)
+            p->compact_sinks |= 1u << i;
         if (strcmp(sc->type, "cloud_logging") == 0 ||
             (strcmp(sc->type, "elasticsearch") == 0 && sc->document_ids))
             p->id_sinks |= 1u << i;
@@ -1471,15 +1473,17 @@ bool pipeline_emit(void *ud, const entry *e)
         .msg_parsed  = status.message,
         .lift_incomplete = pl.lift_incomplete,
         .keys_plain  = pl.keys_plain,
-        // Only a single Loki owner can expand the record on a sink replacement.
-        .share_prefix = (sinks & p->loki_sinks) && !(sinks & (sinks - 1)),
+        // Only a single owner can expand the record on a sink replacement.
+        .allow_compact = (sinks & p->compact_sinks) && !(sinks & (sinks - 1)),
         .layout      = pl.layout,
         .line_count  = e->line_count,
         .fields      = pl.fields,
         .field_count = pl.field_count,
     };
 
-    record *rec = record_new_cached(&spec, pl.keys_plain ? &p->keys : nullptr);
+    record_keys **cache = spec.allow_compact && spec.layout == RECORD_KEYS_LOGFMT
+                              ? &p->logfmt_keys : &p->keys;
+    record *rec = record_new_cached(&spec, pl.keys_plain ? cache : nullptr);
     if (!rec) {
         source_ack(e->src, seq);
         metric_inc(pml(p, e->src, PM_DROPPED_OOM, pl.severity));

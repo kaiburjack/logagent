@@ -2609,7 +2609,7 @@ config *config_defaults(void)
     config *c = calloc(1, sizeof(*c));
     if (!c)
         return nullptr;
-    arena_init(&c->arena, 16u * 1024u);
+    arena_init(&c->arena, 8u * 1024u);
     c->generation = next_generation();
 
     c->input.pods_dir          = "/var/log/pods";
@@ -2748,12 +2748,13 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
     c->text_hash               = fnv1a64(text, len);
     c->text_len                = len;
 
-    // Settings borrow strings, while parser plans also retain definition
-    // trees to compare boundaries on reload. Discard all other YAML nodes.
+    // Settings borrow strings. Only scanner definitions need their YAML
+    // trees to compare boundaries on reload. Format and join plans own
+    // their compiled rules.
     arena scratch;
     arena_init(&scratch, 4096);
     yaml_error yerr;
-    yaml_node *root = yaml_parse_split(&scratch, &c->arena, "library", text, len, &yerr);
+    yaml_node *root = yaml_parse_split(&scratch, &c->arena, "patterns", text, len, &yerr);
     if (!root) {
         if (errcap) {
             if (yerr.line > 0)

@@ -171,13 +171,21 @@ compare them only with each other.
   `--lines` for shorter runs. The drill checks delivery and field counts.
   It reports median agent CPU seconds, peak RSS, compressed bytes and idle
   reload latency from SIGHUP to the success log over 20 reloads after one
-  warmup. Min and max columns show the spread.
+  warmup. Min and max columns show the spread. Pass `--dev` to run both
+  binaries with native parsing and with the exact `parse` section from
+  [the dev ConfigMap](../../deploy/dev/agent.yaml). The input, redaction
+  and local receiver stay the same across all four cases. Use
+  `--dev-fanout` for the dev parser with Loki, Elasticsearch and OTLP.
+  This checks each destination's delivered record count. The wire byte
+  column measures the Loki requests in either mode.
 - `python3 tools/perf/drills/queued.py <old binary> <new binary>` holds
   65,536 records behind a local Loki listener that never replies. It prints
   live record bytes and process RSS in KiB for plain text and two JSON
   shapes. With `--proxy`, the drill holds the 24-field Istio logfmt
   workload from `loki-cpu.py` and checks the lifted field count. It raises
   the buffer and queue limits to 128 MB to fit the larger records.
+  Use `--dev` to queue the same proxy lines with the dev parser and join
+  rules, or `--dev-fanout` to stall Loki, Elasticsearch and OTLP together.
   Use `--short-logfmt` to hold 24 fields with changing six-digit values
   and measure the choice between packed values and offsets.
   Use `--loggen build/loggen` to hold Spring messages with changing paths,
@@ -968,6 +976,119 @@ The small proxy timing differences may be noise. The 17 non-Spring
 comparisons matched all 892 compressed requests byte for byte. Spring
 batch boundaries varied across builds. The decoded entries and stream
 labels matched in order.
+
+### Compiled Istio parsing and Loki queue storage
+
+The dev sidecar emits 24 logfmt pairs. On `05807c9`, task-clock samples
+attributed 6.6% of agent time to projecting the captured fields and 6.0%
+to testing conditions and reading their operands. The scanner can now
+pass verified key information to the formatter. The formatter checks
+the current field limits and role keys before copying the slices. The
+join compiler also shares identical conditions across adjacent probes
+and recalculates those groups after expanding includes and exclusions.
+
+For a single Loki destination, complete logfmt lines can share names
+across records and keep one copy of each value. The encoder restores the
+line and writes the metadata together. This requires an exact match of
+the field spans, delimiters and quotes. Edited values, extra separators
+and other layouts keep the existing representations. A replacement Loki
+sink can take packed records directly. A change to another sink type
+expands their messages, which can use more queue bytes during handoff.
+
+Loki batch bookkeeping now uses eight bytes per entry, down from ten.
+The Snappy compressor reuses a fifth byte from the previous comparison
+to compute the next hash on little-endian hosts. The shared value table
+also checks a third slot on collision, which helps Spring worker names.
+
+These are medians for the static Linux ARM64 release binaries against
+a local Loki receiver. Each parser ran ten times per binary, interleaved,
+with 200,000 lines from one file. Each run delivered 30,737,133 compressed
+bytes. A separate comparison matched all 140 compressed requests byte
+for byte across seven workloads, including redaction and split CRI lines.
+
+| Parser | CPU on `05807c9` | CPU after | Peak RSS before | Peak RSS after |
+|---|---:|---:|---:|---:|
+| Dev ConfigMap | 282.6 ms | 253.4 ms | 8,312 KiB | 5,556 KiB |
+| Native Istio | 241.7 ms | 233.7 ms | 8,308 KiB | 5,572 KiB |
+
+The dev manifest routes ordinary pods to Loki, Elasticsearch and OTLP.
+This keeps a complete message available to all three encoders. With
+local receivers and 60,000 Istio lines in each of ten interleaved runs,
+median CPU time fell from 239.6 to 232.2 ms. Peak RSS stayed close to
+9.5 MiB (9,732 and 9,726 KiB). Across six additional comparisons of
+10,000 records each, the decoded entries matched for all three sinks.
+OTLP sometimes split the same sequence of records at different points.
+
+Six-run checks with 200,000 lines each gave the following medians.
+The short logfmt input has 24 changing six-digit values. On JSON and
+bracketed Envoy, Linux reported a higher peak RSS. After draining, the
+private dirty pages in `smaps_rollup` fell from 692 to 680 KiB for JSON
+and from 1,812 to 1,768 KiB for bracketed Envoy in two follow-up runs.
+
+| Input | CPU on `05807c9` | CPU after | Peak RSS before | Peak RSS after |
+|---|---:|---:|---:|---:|
+| Dev Istio with `msg` | 263.1 ms | 235.8 ms | 6,008 KiB | 5,940 KiB |
+| Dev Istio with diagnostics | 271.0 ms | 242.2 ms | 8,312 KiB | 5,556 KiB |
+| Short logfmt | 278.2 ms | 257.0 ms | 8,180 KiB | 5,956 KiB |
+| Bracketed Envoy | 217.9 ms | 211.0 ms | 9,592 KiB | 9,652 KiB |
+| JSON | 33.9 ms | 33.5 ms | 1,780 KiB | 1,860 KiB |
+
+Across ten runs of 900,000 Spring lines, peak RSS fell from 3,060 to
+3,012 KiB. Median CPU time changed from 284.6 to 282.7 ms, within the
+run-to-run variation.
+
+A separate paced replay wrote 900 loggen lines and ten Istio access lines
+every 10 ms for three seconds. All three local destinations confirmed
+273,000 records each. With eight runs per binary, alternating which build
+ran first, median CPU time stayed within 0.5% for both inputs. The
+logfmt runs used the dev parser. The Spring runs selected `auto` for
+the application and kept the proxy rules. Peak RSS varied with batching.
+
+| Loggen input | CPU on `05807c9` | CPU after | Peak RSS before | Peak RSS after |
+|---|---:|---:|---:|---:|
+| Logfmt | 966.3 ms | 966.0 ms | 3,492 KiB | 3,892 KiB |
+| Spring | 902.3 ms | 906.3 ms | 3,172 KiB | 2,996 KiB |
+
+The higher logfmt peak was also visible in four follow-up runs per build.
+Sampling anonymous memory every 20 ms during those runs gave medians
+of 1,804 and 1,780 KiB. The median of the per-run 95th percentiles fell
+from 1,888 to 1,860 KiB.
+
+Sending 180,000 logfmt lines as fast as possible to the three receivers
+took 251.2 and 252.8 ms of CPU time in twenty runs per binary. Individual
+runs ranged from 238.1 to 265.7 ms before and 238.7 to 260.9 ms after.
+
+With debug symbols enabled, Callgrind counted 455.6 and 419.7 million
+instructions on a separate 20,000-line replay with the dev rules.
+With a leading `msg` field it counted 428.5 and 370.5 million.
+
+The stalled receiver held 65,536 records from 16 files. Each row gives
+the median of three runs per release binary.
+
+| Input | Live record bytes before | Live record bytes after | RSS before | RSS after |
+|---|---:|---:|---:|---:|
+| Dev Istio, Loki only | 51,980,068 | 23,822,148 | 55,936 KiB | 29,888 KiB |
+| Dev Istio, all three sinks | 53,028,644 | 53,028,644 | 71,208 KiB | 71,180 KiB |
+| Short logfmt | 29,949,952 | 13,635,124 | 35,912 KiB | 19,532 KiB |
+| Spring | 3,305,748 | 3,135,972 | 7,044 KiB | 6,852 KiB |
+
+The configuration loader releases format and join YAML after binding.
+It retains scanner definitions for comparisons across reloads. The dev
+manifest's configuration arena reserved 24,672 bytes, down from 32,832.
+With 64 formats and 65 joins in `config/parser-plan-storage`, the arena
+reserved 98,688 bytes, down from 180,576.
+
+To repeat with two binaries that support the same dev configuration, run
+these commands from the repository root in the Linux toolchain.
+
+```sh
+python3 tools/perf/drills/parser-cpu.py "$before" "$after" --dev
+python3 tools/perf/drills/parser-cpu.py "$before" "$after" --dev-fanout --lines 60000
+python3 tools/perf/drills/queued.py "$before" "$after" --dev
+python3 tools/perf/drills/queued.py "$before" "$after" --dev-fanout
+python3 tools/perf/drills/queued.py "$before" "$after" --short-logfmt
+python3 tools/perf/drills/queued.py "$before" "$after" --loggen build/arm64/loggen
+```
 
 ## experiments/
 

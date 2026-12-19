@@ -398,6 +398,7 @@ static void test_loki_prefix_survives_sink_replacement(void)
     uint64_t before = record_live_bytes();
     sink a = { 0 }, b = { 0 };
     CHECK(sink_init(&a, "a", &keeps, 8, 1u << 20) && sink_init(&b, "b", &keeps, 8, 1u << 20));
+    a.accepts_compact = true; // Emulate the Loki encoder in this in-memory sink.
     sink *sinks[] = { &a, &b };
     pipeline_configure(r.pipe, r.cfg, sinks, 2);
     source *src = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 64);

@@ -702,6 +702,55 @@ static void check_sink(sink *s, int line)
         test_failf(__FILE__, line, "the sink is inconsistent: %s", why);
 }
 
+static void test_loki_stream_links_past_65535(void)
+{
+    setup();
+    evloop *l = loop_new();
+    sink_config sc = {
+        .name             = "loki",
+        .type             = "loki",
+        .url              = "http://127.0.0.1:3100",
+        .labels           = SINK_LABEL_CONTAINER,
+        .queue_records    = 64,
+        .queue_bytes      = 1u << 20,
+        .batch_entries    = 100000,
+        .batch_bytes      = 32u << 20,
+        .max_push_bytes   = 256u << 20,
+        .batch_timeout_ms = 60000,
+        .timeout_ms       = 5000,
+    };
+    sink *s = l ? sink_loki_new(&sc, l, "node") : nullptr;
+    CHECK(s != nullptr);
+    if (s) {
+        // Keep the batch just short of a push and walk the entire stream.
+        source_set_ring_max(g_src, sc.batch_entries);
+        for (uint32_t i = 1; i < sc.batch_entries; i++) {
+            record *r = make_record(i);
+            if (!r || !sink_submit(s, r)) {
+                if (r)
+                    record_release(r);
+                break;
+            }
+            if (rqueue_full(&s->q))
+                (void)sink_tick(s, 1);
+        }
+        (void)sink_tick(s, 1);
+        CHECK(rqueue_empty(&s->q));
+        CHECK_U64(source_inflight(g_src), sc.batch_entries - 1);
+        check_sink(s, __LINE__);
+        sink_destroy(s);
+
+        sc.batch_entries = 131073; // One past the largest representable batch.
+        s = sink_loki_new(&sc, l, "node");
+        CHECK(s == nullptr);
+        if (s)
+            sink_destroy(s);
+    }
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
 static void test_loki_streams_hold_what_a_prefix_left(void)
 {
     setup();
@@ -980,6 +1029,77 @@ static void test_loki_promoted_label_streams(void)
         sink_destroy(s);
     if (other)
         source_release(other);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+// Compare the entire decompressed protobuf. The first entry initializes
+// the identity memo, the second writes line and metadata together, and
+// the last carries an extra marker through the general encoder.
+static void test_loki_compact_logfmt(void)
+{
+    setup();
+    evloop *l = loop_new();
+    int listener = listen_loopback();
+    sink *s = l && listener >= 0 ? loki_for_fields(l, listener, true, false) : nullptr;
+    CHECK(s && g_src);
+    buf pushes[2] = { 0 };
+    if (s && g_src) {
+        record_keys *keys = nullptr;
+        for (unsigned pass = 0; pass < 2; pass++) {
+            for (unsigned row = 0; row < 3; row++) {
+                char line[512];
+                char *p = line;
+                log_field fields[12];
+                static const unsigned lens[] = { 3, 0, 1, 4, 8, 15, 16, 17, 31, 32, 33, 120 };
+                static_assert(_Countof(fields) == _Countof(lens));
+                for (unsigned i = 0; i < _Countof(fields); i++) {
+                    if (i)
+                        *p++ = ' ';
+                    bool quote = (row + i) % 2 == 0;
+                    char *key = p;
+                    int n = snprintf(p, 8, "f%u", i);
+                    p += n;
+                    *p++ = '=';
+                    if (quote)
+                        *p++ = '"';
+                    fields[i] = (log_field){ key, (uint32_t)n, p, lens[i] };
+                    // Keep the promoted label constant. Change other values
+                    // and alternate between a shared and a local last value.
+                    unsigned vary = !i || (i == 11 && row == 1) ? 0 : row;
+                    memset(p, 'a' + (int)(i + vary), lens[i]);
+                    p += lens[i];
+                    if (quote)
+                        *p++ = '"';
+                }
+                record_spec spec = { .src = g_src, .msg = line, .msg_len = (size_t)(p - line),
+                                     .fields = fields, .field_count = _Countof(fields),
+                                     .ts_ns = 1000000000 + row, .severity = LOG_SEV_WARN,
+                                     .keys_plain = true, .layout = RECORD_KEYS_LOGFMT,
+                                     .allow_compact = pass != 0, .reassembled = row == 2 };
+                CHECK(source_track(g_src, 1 + row + 3 * pass, &spec.seq));
+                record *r = record_new_cached(&spec, pass ? &keys : nullptr);
+                CHECK(r && record_compact_logfmt(r) == (pass != 0));
+                CHECK(r && sink_submit(s, r));
+                (void)sink_tick(s, now_mono_ms());
+            }
+            sink_request_flush(s);
+            size_t raw = 0;
+            CHECK(answer_by_size(listener, l, s, FIELDS_LOKI_LIMIT, &raw, &pushes[pass]) == 1);
+            CHECK(raw && pushes[pass].len == raw);
+        }
+        CHECK(pushes[0].len && pushes[0].len == pushes[1].len &&
+              !memcmp(pushes[0].p, pushes[1].p, pushes[0].len));
+        CHECK_U64(g_src->safe_offset, 6);
+        record_keys_release(keys);
+    }
+    buf_free(&pushes[0]);
+    buf_free(&pushes[1]);
+    if (s)
+        sink_destroy(s);
     if (listener >= 0)
         close(listener);
     if (l)
@@ -2483,6 +2603,69 @@ static void two_of_a_name(sink *from, sink *to, uint32_t from_cap, uint32_t to_c
     CHECK(sink_init(to, "l", &inert, to_cap, 1u << 20));
 }
 
+static void test_loki_reload_queue_limit(void)
+{
+    setup();
+    evloop *l = loop_new();
+    int listener = listen_loopback();
+    sink *from = l && listener >= 0 ? loki_at(l, listener, 8, 1, 1000) : nullptr;
+    sink *to = from ? loki_at(l, listener, 8, 2, 1000) : nullptr;
+    sink plain = { 0 };
+    bool ready = to && sink_init(&plain, "replacement", &inert, 8, 4096);
+    CHECK(ready && g_src);
+    if (ready && g_src) {
+        char line[160];
+        memset(line, 't', sizeof(line));
+        memcpy(line, "a=", 2);
+        memcpy(line + 67, " b=", 3);
+        log_field fields[] = { { line, 1, line + 2, 65 }, { line + 68, 1, line + 70, 90 } };
+        record_spec spec = { .src = g_src, .msg = line, .msg_len = sizeof(line),
+                             .fields = fields, .field_count = 2, .keys_plain = true,
+                             .allow_compact = true, .layout = RECORD_KEYS_LOGFMT };
+        record_keys *keys = nullptr;
+        from->leaving.to = to;
+        for (unsigned i = 0; i < 2; i++) {
+            CHECK(source_track(g_src, i + 1, &spec.seq));
+            record *r = record_new_cached(&spec, &keys);
+            CHECK(r && record_compact_logfmt(r));
+            if (!r)
+                break;
+            if (!i) {
+                // There is room for both records if the in-flight one
+                // stays compact during the change to a multi-lane sink.
+                to->q.max_bytes = 2 * record_footprint(r);
+                sink_put_down(from, &r, 1, "in flight");
+            } else
+                CHECK(sink_submit(from, r));
+        }
+        record_keys_release(keys);
+        CHECK_U64(sink_pass_queue(from, to), 1);
+        CHECK_U64(rqueue_bytes(&to->q), to->q.max_bytes);
+        CHECK_U64(rqueue_len(&to->q), 2);
+        CHECK_U64(g_src->safe_offset, 0);
+        // A subsequent change of sink type requires the full message.
+        CHECK_U64(sink_pass_queue(to, &plain), 2);
+        for (record *r = rqueue_pop(&plain.q); r; r = rqueue_pop(&plain.q)) {
+            CHECK(!record_compact_logfmt(r) && r->msg_len == sizeof(line) &&
+                  !memcmp(r->msg, line, sizeof(line)));
+            record_release(r);
+        }
+        CHECK_U64(g_src->safe_offset, 2);
+        from->leaving.to = nullptr;
+    }
+    if (ready)
+        sink_destroy(&plain);
+    if (to)
+        sink_destroy(to);
+    if (from)
+        sink_destroy(from);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
 static void test_a_queue_is_passed_as_far_as_there_is_room(void)
 {
     setup();
@@ -2644,9 +2827,12 @@ void suite_sink(void)
     test_run("sink/a-requests-time-starts-when-it-leaves",
              test_a_requests_time_starts_when_it_leaves);
     test_run("sink/a-request-never-sent-has-not-ended", test_a_request_never_sent_has_not_ended);
+    test_run("sink/loki-stream-links-past-65535", test_loki_stream_links_past_65535);
     test_run("sink/loki-streams-hold-what-a-prefix-left", test_loki_streams_hold_what_a_prefix_left);
     test_run("sink/loki-counts-pod-fields-in-a-push", test_loki_counts_pod_fields_in_a_push);
     test_run("sink/loki-promoted-label-streams", test_loki_promoted_label_streams);
+    test_run("sink/loki-compact-logfmt", test_loki_compact_logfmt);
+    test_run("sink/loki-reload-queue-limit", test_loki_reload_queue_limit);
     test_run("sink/loki-cuts-a-push-that-outgrew-its-estimate",
              test_loki_cuts_a_push_that_outgrew_its_estimate);
     test_run("sink/loki-estimates-do-not-drop-records", test_loki_estimates_do_not_drop_records);

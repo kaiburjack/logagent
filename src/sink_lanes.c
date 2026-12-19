@@ -407,6 +407,7 @@ sink *sink_lanes_new(const sink_config *sc, evloop *l, sink_lane_fn make, void *
         return nullptr;
     }
     ls->lane[0].s->wait.lane = true;
+    ls->base.accepts_compact = ls->lane[0].s->accepts_compact;
     log_info("sink %s: up to %u batches in flight", sc->name, ls->cap);
     return &ls->base;
 }

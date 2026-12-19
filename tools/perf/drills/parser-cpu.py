@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import urllib.request
 from pathlib import Path
@@ -33,6 +34,37 @@ def custom_config(base, selectors):
     native, after = parse.split("redact:\n")
     json = next(line for line in native.splitlines() if line.startswith("  json:"))
     return before + example.replace("parse:\n", f"parse:\n{json}\n") + "\nredact:\n" + after
+
+
+def dev_config():
+    manifest = Path("deploy/dev/agent.yaml").read_text()
+    return textwrap.dedent(manifest.split("  config.yaml: |\n", 1)[1].split("\n---", 1)[0])
+
+
+def dev_parse():
+    # Keep the drill's local input, redaction and sink. Exercise the same
+    # format and multiline selectors as the running sidecar.
+    config = dev_config()
+    return config[config.index("\nparse:\n") + 1:config.index("\nredact:\n") + 1]
+
+
+def dev_fanout(base):
+    # Use the dev settings for ordinary pods. All three endpoints must
+    # point at the local drill receiver, including after manifest changes.
+    config = dev_config()
+    sinks = config[config.index("\nsinks:\n") + 1:config.index("\nroutes:\n") + 1]
+    sinks = sinks[:sinks.index("  - name: gcp\n")] + sinks[sinks.index("  - name: otlp\n"):]
+    urls = {
+        "http://loki.loki-dev:3100/loki/api/v1/push": "/loki/api/v1/push",
+        "http://elasticsearch.es-dev:9200": "",
+        "http://otelcol.otel-dev:4318": "",
+    }
+    if {s.strip() for s in sinks.splitlines() if "url:" in s} != {f"url: {u}" for u in urls}:
+        raise ValueError("unexpected dev sink URLs")
+    for url, path in urls.items():
+        sinks = sinks.replace(url, f"http://127.0.0.1:19701{path}")
+    return (base[:base.index("sinks:\n")] + sinks +
+            "routes:\n  - { match: {}, sinks: [loki, es, otlp] }\n")
 
 
 def reloads(binary, root):
@@ -97,15 +129,26 @@ def compare(root, args, stub):
     loki.generate(root, "istio", args.lines, files=1)
     config = root / "config.yaml"
     base = config.read_text()
-    selected = native_config(base, args.selectors)
     cases = {
         "old-native": (args.before, base),
         "new-native": (args.after, base),
-        "proxy": (args.after, custom_config(base, 0)),
-        f"old-native+{args.selectors}": (args.before, selected),
-        f"new-native+{args.selectors}": (args.after, selected),
-        f"proxy+{args.selectors}": (args.after, custom_config(base, args.selectors)),
     }
+    destinations = ()
+    if args.dev or args.dev_fanout:
+        dev = base[:base.index("parse:\n")] + dev_parse() + base[base.index("redact:\n"):]
+        if args.dev_fanout:
+            cases.clear()
+            destinations = ("loki", "es", "otlp")
+            dev = dev_fanout(dev)
+        cases.update({"old-dev": (args.before, dev), "new-dev": (args.after, dev)})
+    else:
+        selected = native_config(base, args.selectors)
+        cases.update({
+            "proxy": (args.after, custom_config(base, 0)),
+            f"old-native+{args.selectors}": (args.before, selected),
+            f"new-native+{args.selectors}": (args.after, selected),
+            f"proxy+{args.selectors}": (args.after, custom_config(base, args.selectors)),
+        })
     results = {name: [] for name in cases}
     for binary, text in cases.values():
         config.write_text(text)
@@ -116,7 +159,8 @@ def compare(root, args, stub):
                 raise RuntimeError("local receiver exited")
             binary, text = cases[name]
             config.write_text(text)
-            results[name].append(loki.measure(binary, root, args.lines, proxy="istio"))
+            results[name].append(loki.measure(binary, root, args.lines, proxy="istio",
+                                              destinations=destinations))
 
     next(root.glob("pods/*/*/0.log")).write_bytes(b"")
     print("case runs lines cpu_s cpu_min_s cpu_max_s peak_KiB wire_bytes reload_ms reload_max_ms")
@@ -135,7 +179,12 @@ def main():
     parser.add_argument("after")
     parser.add_argument("--lines", type=int, default=200000)
     parser.add_argument("--rounds", type=int, default=5)
-    parser.add_argument("--selectors", type=int, default=300)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--selectors", type=int, default=300)
+    group.add_argument("--dev", action="store_true",
+                       help="compare both binaries with native parsing and the dev ConfigMap rules")
+    group.add_argument("--dev-fanout", action="store_true",
+                       help="compare dev rules with local Loki, Elasticsearch and OTLP receivers")
     args = parser.parse_args()
     if min(args.lines, args.rounds, args.selectors) < 1:
         parser.error("lines, rounds and selectors must be positive")

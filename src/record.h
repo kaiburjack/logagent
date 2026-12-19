@@ -135,7 +135,7 @@ typedef struct {
     bool         msg_parsed;
     bool         lift_incomplete;
     bool         keys_plain;
-    bool         share_prefix;
+    bool         allow_compact;
     uint32_t     line_count;
 
     record_layout    layout;
@@ -196,6 +196,13 @@ static inline bool record_indexed(const record *r)
     return r->field_width == FIELD_VALUES_INDEXED || r->field_width == FIELD_VALUES_PREFIXED;
 }
 
+// Shared names always have byte-sized lengths. This otherwise unused
+// combination stores the original line length and quote bits in msg.
+static inline bool record_compact_logfmt(const record *r)
+{
+    return r->shared_keys && r->field_width == FIELD_WIDTH_16;
+}
+
 // Five bits identify the shared values. A prefixed record uses the top
 // three bits of that same byte for up to seven blocks of eight bytes.
 static inline size_t record_prefix_len(const record *r)
@@ -207,6 +214,8 @@ static inline size_t record_prefix_len(const record *r)
 
 static inline size_t record_message_len(const record *r)
 {
+    if (record_compact_logfmt(r))
+        return load_u32(r->msg);
     return (size_t)r->msg_len + record_prefix_len(r);
 }
 
