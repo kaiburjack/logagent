@@ -539,6 +539,65 @@ static void test_fields_masking(void)
     CHECK_MEM(msg, len, "m");
 }
 
+static void test_folded_field_suffixes(void)
+{
+    redact_rule rule = { .keys = { "x", "pw", "app-k", "id_", "pin" }, .key_count = 5 };
+    static const struct {
+        const char *name;
+        bool        mask;
+    } cases[] = {
+        { "x", true },          { "prefix.X", true },      { "prefixx", false },
+        { "request[pW]", true }, { "user_pw", true },       { "user_aw", false },
+        { "APP_K", true },      { "client.app-k", true },  { "app-k2", false },
+        { "id-", true },        { "user[id_]", true },     { "user.id", false },
+        { "pin", true },        { "user[pin]", true },     { "spin", false },
+    };
+    redact_plan plan;
+    for (unsigned pass = 0; pass < 2; pass++) {
+        redact_plan_init(&plan, &rule);
+        for (size_t i = 0; i < _Countof(cases); i++) {
+            log_field field = { cases[i].name, (uint32_t)strlen(cases[i].name), "v", 1 };
+            const char *msg = nullptr;
+            size_t len = 0;
+            uint32_t n = redact_apply_plan(&plan, scratch(), &g_out, &msg, &len, &field, 1);
+            bool mask = !pass && cases[i].mask;
+            CHECK_U64(n, mask);
+            CHECK_MEM(field.val, field.val_len, mask ? REDACT_MASK : "v");
+        }
+        rule = (redact_rule){ .keys = { "other" }, .key_count = 1 };
+    }
+}
+
+static void test_overlapping_openers(void)
+{
+    redact_rule rule = {
+        .keys = { "tok0", "tok1", "tok2", "tok3", "tok4", "tok5", "tok6", "tok7",
+                  "tok8", "tok9", "xx-k", "xx-m", "xx-n", "xx-p", "xx-q", "id" },
+        .key_count = REDACT_MAX_KEYS,
+        .shapes = REDACT_SHAPE_JWT | REDACT_SHAPE_BEARER | REDACT_SHAPE_AWS_KEY |
+                  REDACT_SHAPE_GCP_KEY | REDACT_SHAPE_PEM,
+    };
+    redact_plan plan;
+    redact_plan_init(&plan, &rule);
+    for (unsigned i = 0; i < rule.key_count; i++) {
+        for (size_t pos = 0; pos <= 48; pos++) {
+            char text[80];
+            memset(text, ' ', pos);
+            size_t n = strlen(rule.keys[i]);
+            memcpy(text + pos, rule.keys[i], n);
+            if (n == 4 && text[pos + 2] == '-')
+                text[pos + 2] = '_';
+            memcpy(text + pos + n, "=value", 6);
+            size_t len = pos + n + 6;
+            CHECK(redact_may_mask(&plan, text, len));
+            const char *msg = text;
+            CHECK_U64(redact_apply_plan(&plan, scratch(), &g_out, &msg, &len, nullptr, 0), 1);
+            CHECK(len == pos + n + 1 + REDACT_MASK_LEN &&
+                  !memcmp(msg + pos + n + 1, REDACT_MASK, REDACT_MASK_LEN));
+        }
+    }
+}
+
 static void test_a_long_field_name_is_read_by_its_tail(void)
 {
     redact_rule       r      = std_rule();
@@ -1188,6 +1247,8 @@ void suite_redact(void)
     test_run("redact/overflow_covers_a_credential_in_the_key",
              test_overflow_covers_a_credential_in_the_key);
     test_run("redact/fields_masking", test_fields_masking);
+    test_run("redact/folded_field_suffixes", test_folded_field_suffixes);
+    test_run("redact/overlapping_openers", test_overlapping_openers);
     test_run("redact/shortest_matches", test_shortest_matches);
     test_run("redact/a_long_field_name_is_read_by_its_tail", test_a_long_field_name_is_read_by_its_tail);
     test_run("redact/short_values", test_short_values);

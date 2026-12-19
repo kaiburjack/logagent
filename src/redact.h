@@ -34,6 +34,7 @@ static inline bool redact_rule_active(const redact_rule *r)
 typedef struct {
     const redact_rule *rule;
     uint16_t by_last[32];
+    uint16_t by_previous[32];
     uint8_t  key_len[REDACT_MAX_KEYS];
     uint8_t open_lo[4][16];
     uint8_t open_hi[4][16];

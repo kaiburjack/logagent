@@ -84,11 +84,15 @@ enum {
 };
 
 static uint8_t g_class[256];
+static uint8_t g_rank[256];
 static bool    g_class_ready;
+
+static unsigned commonness(unsigned char c);
 
 static void class_init(void)
 {
     for (unsigned c = 0; c < 256; c++) {
+        g_rank[c] = (uint8_t)commonness((unsigned char)c);
         uint8_t v = 0;
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
             v |= C_WORD | C_KEY | C_B64 | C_BEAR;
@@ -191,6 +195,21 @@ static unsigned commonness(unsigned char c)
     return 1;
 }
 
+// Sharing a group combines the allowed bytes independently at each
+// position. Reuse a group if at least three positions already match,
+// otherwise spread the windows across the seven full-width groups.
+static unsigned open_group(const redact_plan *pl, unsigned *turn, const unsigned char b[4])
+{
+    unsigned one = 0, two = 0, three = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        unsigned hits = pl->open_lo[i][b[i] & 15u] & pl->open_hi[i][b[i] >> 4] & 0x7fu;
+        three |= two & hits;
+        two |= one & hits;
+        one |= hits;
+    }
+    return three ? (unsigned)__builtin_ctz(three) : (*turn)++ % 7u;
+}
+
 static void open_add(redact_plan *pl, unsigned *turn, const char *lit, size_t n, unsigned how)
 {
     if (pl->open_count >= _Countof(pl->open)) {
@@ -204,14 +223,13 @@ static void open_add(redact_plan *pl, unsigned *turn, const char *lit, size_t n,
         for (size_t w = 0; w + 4 <= n; w++) {
             unsigned score = 0;
             for (size_t k = 0; k < 4; k++)
-                score += commonness((unsigned char)lit[w + k]);
+                score += g_rank[(unsigned char)lit[w + k]];
             if (score < best) {
                 best = score;
                 at   = w;
             }
         }
     }
-    unsigned group = m < 4 ? 7u : (*turn)++ % 7u;
     unsigned id    = pl->open_count++;
     if (n < pl->open_min)
         pl->open_min = (uint8_t)n;
@@ -219,7 +237,6 @@ static void open_add(redact_plan *pl, unsigned *turn, const char *lit, size_t n,
     pl->open[id].len  = (uint8_t)n;
     pl->open[id].at   = (uint8_t)at;
     pl->open[id].how  = (uint8_t)how;
-    pl->group_open[group] |= 1u << id;
 
     unsigned char b[4] = { 0 };
     unsigned      seps = 0;
@@ -228,6 +245,8 @@ static void open_add(redact_plan *pl, unsigned *turn, const char *lit, size_t n,
         b[k]   = (unsigned char)c | 0x20u;
         seps += how == OPEN_KEY && (c == '-' || c == '_');
     }
+    unsigned group = m < 4 ? 7u : open_group(pl, turn, b);
+    pl->group_open[group] |= 1u << id;
     for (unsigned spell = 0; spell < (1u << seps); spell++) {
         unsigned bit = 0;
         for (size_t k = 0; k < m; k++)
@@ -283,6 +302,7 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
 
     plan->rule = r;
     memset(plan->by_last, 0, sizeof(plan->by_last));
+    memset(plan->by_previous, 0, sizeof(plan->by_previous));
     memset(plan->key_len, 0, sizeof(plan->key_len));
     memset(plan->open_lo, 0, sizeof(plan->open_lo));
     memset(plan->open_hi, 0, sizeof(plan->open_hi));
@@ -298,6 +318,11 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
         plan->key_len[k] = n > REDACT_MAX_KEY_LEN ? 255 : (uint8_t)n;
         if (n)
             plan->by_last[(uint8_t)key_fold(r->keys[k][n - 1]) & 31u] |= (uint16_t)(1u << k);
+        if (n >= 2)
+            plan->by_previous[(uint8_t)key_fold(r->keys[k][n - 2]) & 31u] |= (uint16_t)(1u << k);
+        else if (n == 1)
+            for (unsigned i = 0; i < _Countof(plan->by_previous); i++)
+                plan->by_previous[i] |= (uint16_t)(1u << k);
         if (n && n <= REDACT_MAX_KEY_LEN) {
             if (n < plan->key_min)
                 plan->key_min = (uint8_t)n;
@@ -325,6 +350,30 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
         open_add(plan, &turn, "-----BEGIN ", 11, OPEN_EXACT);
 }
 
+#if defined(__aarch64__) || defined(__x86_64__)
+// Each nonzero byte is a set of candidate groups for that position.
+static bool verify_groups(const redact_plan *pl, const char *s, size_t len, size_t base,
+                          const uint8_t groups[16])
+{
+    for (size_t i = 0; i < 16; i += 8) {
+        uint64_t bits = load_u64(groups + i);
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        bits = __builtin_bswap64(bits);
+#endif
+        while (bits) {
+            unsigned shift = (unsigned)__builtin_ctzll(bits) & ~7u;
+            size_t pos = base + i + (shift >> 3);
+            if (pos >= len)
+                return false;
+            if (open_found(pl, s, len, pos, (uint8_t)(bits >> shift)))
+                return true;
+            bits &= ~(UINT64_C(255) << shift);
+        }
+    }
+    return false;
+}
+#endif
+
 #if defined(__aarch64__)
 static inline uint8x16_t open_mask_neon(const uint8x16_t t[8], uint8x16_t al, uint8x16_t ah,
                                         uint8x16_t bl, uint8x16_t bh)
@@ -344,10 +393,7 @@ static inline uint8x16_t open_mask_neon(const uint8x16_t t[8], uint8x16_t al, ui
 {
     uint8_t groups[16];
     vst1q_u8(groups, m);
-    for (size_t j = 0; j < 16 && base + j < len; j++)
-        if (groups[j] && open_found(pl, s, len, base + j, groups[j]))
-            return true;
-    return false;
+    return verify_groups(pl, s, len, base, groups);
 }
 
 static inline bool step_found_neon(const redact_plan *pl, const char *s, size_t len, size_t base,
@@ -423,10 +469,7 @@ step_verify_ssse3(const redact_plan *pl, const char *s, size_t len, size_t base,
 {
     uint8_t groups[16];
     _mm_storeu_si128((__m128i *)(void *)groups, m);
-    for (size_t j = 0; j < 16 && base + j < len; j++)
-        if (groups[j] && open_found(pl, s, len, base + j, groups[j]))
-            return true;
-    return false;
+    return verify_groups(pl, s, len, base, groups);
 }
 
 __attribute__((target("ssse3"))) static inline bool step_found_ssse3(const redact_plan *pl,
@@ -588,12 +631,15 @@ static bool matching_suffix(const redact_plan *pl, const char *tok, size_t tok_l
     return false;
 }
 
-static inline bool key_names_secret(const redact_plan *pl, const char *tok, size_t tok_len)
+[[gnu::always_inline]] static inline bool key_names_secret(const redact_plan *pl, const char *tok,
+                                                          size_t tok_len)
 {
     while (tok_len >= pl->key_min) {
         char last = tok[tok_len - 1];
         if (last != ']') {
             unsigned ks = pl->by_last[(uint8_t)key_fold(last) & 31u];
+            if (tok_len >= 2)
+                ks &= pl->by_previous[(uint8_t)key_fold(tok[tok_len - 2]) & 31u];
             return ks && matching_suffix(pl, tok, tok_len, ks);
         }
         size_t lb = tok_len - 1;
