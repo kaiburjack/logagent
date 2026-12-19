@@ -579,6 +579,82 @@ static void test_scan_batch_boundaries(void)
     CHECK_U64(count, 1);
 }
 
+// Try a learned layout on the same bytes as the general scanner. Compare
+// the usable members even when a later value is truncated or malformed.
+static void check_prefixed(const char *text, size_t len, const json_key_prefix *prefixes,
+                           uint32_t expected, uint32_t capacity)
+{
+    arena_reset(&g_arena);
+    json_scan plain, fast;
+    CHECK(json_scan_begin(&plain, &g_arena, text, len));
+    CHECK(json_scan_begin(&fast, &g_arena, text, len));
+    int rc;
+    do {
+        json_scan_member a[5], b[5];
+        uint32_t na, nb, matched;
+        bool first = fast.first;
+        rc = json_scan_batch(&plain, a, capacity, &na);
+        int got = json_scan_prefixed(&fast, b, capacity, &nb, prefixes, expected, &matched);
+        if (got != rc || na != nb || nb > capacity) {
+            test_failf(__FILE__, __LINE__, "prefix scan of %.*s returned %d/%u, expected %d/%u",
+                       (int)len, text, got, nb, rc, na);
+            return;
+        }
+        CHECK(matched <= nb && matched <= expected);
+        if (!first || expected >= capacity)
+            CHECK_U64(matched, 0);
+        CHECK(plain.open == fast.open);
+        for (uint32_t i = 0; i < na; i++) {
+            const json_scalar *x = &a[i].val, *y = &b[i].val;
+            CHECK(a[i].key_len == b[i].key_len && !memcmp(a[i].key, b[i].key, a[i].key_len));
+            CHECK(x->kind == y->kind && x->b == y->b && x->is_int == y->is_int && x->i == y->i);
+            CHECK(x->len == y->len && (!x->len || !memcmp(x->s, y->s, x->len)));
+            if (x->nested && y->nested) {
+                buf left = BUF_INIT, right = BUF_INIT;
+                MUST_OK(json_write(&left, x->nested));
+                MUST_OK(json_write(&right, y->nested));
+                CHECK(left.len == right.len && !memcmp(left.p, right.p, left.len));
+                buf_free(&left);
+                buf_free(&right);
+            } else
+                CHECK(!x->nested && !y->nested);
+        }
+    } while (rc > 0);
+}
+
+static void test_prefix_scanner_boundaries(void)
+{
+    json_key_prefix keys[3];
+    CHECK(!json_key_prefix_init(keys, "", 0, true));
+    CHECK(!json_key_prefix_init(keys, "123456789012345678901234567890123", 33, true));
+    CHECK(!json_key_prefix_init(keys, "a\0b", 3, true));
+    CHECK(!json_key_prefix_init(keys, "a\"b", 3, true));
+    CHECK(!json_key_prefix_init(keys, "a\\b", 3, true));
+    CHECK(json_key_prefix_init(&keys[0], "ts", 2, true));
+    CHECK(json_key_prefix_init(&keys[1], "message", 7, false));
+    CHECK(json_key_prefix_init(&keys[2], "request_duration", 16, false));
+    static const char *const INPUTS[] = {
+        "{\"ts\":1755766800.123456789,\"message\":\"abc\\u0000\\n\\ud83d\\ude00\",\"request_duration\":-1e-2}",
+        "{\"ts\":9223372036854775808,\"message\":null,\"request_duration\":false,\"more\":true}",
+        "{\"ts\":0, \"message\": \"abc\",\"request_duration\": 1.0}",
+        "{\"ts\":true,\"message\":{\"k\":[1,2]},\"request_duration\":[\"x\",{}]}",
+        "{\"ts\":null,\"mess\\u0061ge\":\"ok\",\"request_duration\":1}",
+        "{\"ts\":-9223372036854775808,\"message\":\"ok\",\"message\":\"again\"}",
+        "{\"ts\":1,\"message\":\"bad\\ud800x\",\"request_duration\":0}",
+        "{\"ts\":1,\"message\":\"x\",\"request_duration\":1e+}",
+        "{\"ts\":1,\"message\":false,\"request_duration\":null}junk",
+        "{\"ts\":1,\"message\":2,\"request_duration\":3,\"a\":4,\"b\":5,\"c\":6}",
+    };
+    for (size_t i = 0; i < _Countof(INPUTS); i++) {
+        size_t n = strlen(INPUTS[i]);
+        for (size_t len = 1; len <= n; len++)
+            check_prefixed(INPUTS[i], len, keys, _Countof(keys), 5);
+        for (uint32_t cap = 1; cap <= 5; cap++)
+            for (uint32_t expected = 0; expected <= _Countof(keys); expected++)
+                check_prefixed(INPUTS[i], n, keys, expected, cap);
+    }
+}
+
 void suite_json(void)
 {
     arena_init(&g_arena, 16 * 1024);
@@ -598,6 +674,7 @@ void suite_json(void)
     test_run("json/unicode-escape-digits", test_unicode_escape_digits);
     test_run("json/escaped-arena-space", test_escaped_arena_space);
     test_run("json/scan-batch-boundaries", test_scan_batch_boundaries);
+    test_run("json/prefix-scanner-boundaries", test_prefix_scanner_boundaries);
 
     arena_free(&g_arena);
 }

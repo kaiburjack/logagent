@@ -612,6 +612,15 @@ static void check_boundaries(const boundary_case *cases, size_t count)
         multiline_action explicit_action = multiline_classify(&r, c->group, head, c->line, len);
         multiline_action auto_action =
             multiline_classify_auto(c->mode, c->group, head, n, c->line, len);
+        // A blocked sink can cause the same boundary to be examined again.
+        // Reuse each classifier's own memo on the retry.
+        multiline_panic native = ML_PANIC_UNCHECKED, automatic = ML_PANIC_UNCHECKED;
+        for (unsigned attempt = 0; attempt < 2; attempt++) {
+            CHECK(multiline_classify_cached(&r, c->group, head, c->line, len, &native) ==
+                  explicit_action);
+            CHECK(multiline_classify_auto_cached(c->mode, c->group, head, n, c->line, len,
+                                                 &automatic) == auto_action);
+        }
         test_checks++;
         if (explicit_action != c->explicit_action || auto_action != c->auto_action)
             test_failf(__FILE__, __LINE__,
@@ -636,6 +645,10 @@ static void test_stack_boundaries(void)
         { ML_GO, "trace", "created bytes", ML_START, ML_START },
         { ML_GO, "http: panic serving client", "main.run(\r", ML_START, ML_START },
         { ML_GO, "http: panic serving client", "main.run()\r", ML_CONTINUE, ML_CONTINUE },
+        { ML_GO, "http: panic serving client", "_worker.run()", ML_CONTINUE, ML_CONTINUE },
+        { ML_GO, "http: panic serving client", "1234.run()", ML_START, ML_START },
+        { ML_GO, "http: panic serving client", "[test]()", ML_START, ML_START },
+        { ML_GO, "request completed", "main.run()", ML_START, ML_START },
         { ML_NODE, nullptr, "}", ML_START, ML_START },
         { ML_NODE, ERROR, "}\r", ML_END, ML_END },
         { ML_NODE, ERROR, "  }", ML_CONTINUE, ML_CONTINUE },
@@ -646,6 +659,13 @@ static void test_stack_boundaries(void)
         { ML_NODE, "console.trace", "at f (x:1:2)", ML_START, ML_START },
         { ML_NODE, "[10:00:00.002] WARN", "\tport: 80", ML_CONTINUE, ML_CONTINUE },
         { ML_NODE, "[10:00:00.02] WARN", "\tport: 80", ML_START, ML_START },
+        { ML_NODE, "[10:00:00,002] WARN", "\tport: 80", ML_START, ML_START },
+        { ML_NODE, "[10:00:00.0x2] WARN", "\tport: 80", ML_START, ML_START },
+        { ML_NODE, "[10:00:00.002] warn", "\tport: 80", ML_START, ML_START },
+        { ML_NODE, "[10:00:00.002] WARN", "  {\"id\":1}", ML_SINGLE, ML_SINGLE },
+        { ML_AUTO, "plain", "    detail", ML_START, ML_START },
+        { ML_PATTERN, "plain", "    detail", ML_START, ML_START },
+        { ML_NONE, "plain", "    detail", ML_START, ML_START },
         { ML_TIMESTAMP, nullptr, "", ML_START, ML_START },
         { ML_TIMESTAMP, "", "more", ML_CONTINUE, ML_CONTINUE },
         { ML_TIMESTAMP, ERROR, "}", ML_CONTINUE, ML_END },
@@ -656,6 +676,21 @@ static void test_stack_boundaries(void)
         { ML_TIMESTAMP, "12:01:02 [2] started", ERROR, ML_CONTINUE, ML_START },
         { ML_TIMESTAMP, "12:01:02 failed:\r", ERROR, ML_CONTINUE, ML_CONTINUE },
         { ML_TIMESTAMP, "12:01:02 ERROR failed\n  details", ERROR, ML_CONTINUE, ML_START },
+        { ML_TIMESTAMP, "12:01:02 ready", "May   ", ML_CONTINUE, ML_CONTINUE },
+        { ML_TIMESTAMP, "12:01:02 ready", "Jun xx", ML_CONTINUE, ML_CONTINUE },
+        { ML_TIMESTAMP, "12:01:02 ready", "Jun  1 ready", ML_START, ML_START },
+        { ML_TIMESTAMP, "12:01:02 failed\n  File \"app.py\", line 2", "    {}",
+          ML_SINGLE, ML_CONTINUE },
+        { ML_TIMESTAMP, "12:01:02 failed\n  File \"app.py\", line 2\r", "    {\"k\":1}\r",
+          ML_SINGLE, ML_CONTINUE },
+        { ML_TIMESTAMP, "12:01:02 failed\n  File \"app.py\", line 2\n    code()", "    {}",
+          ML_SINGLE, ML_SINGLE },
+        { ML_TIMESTAMP, "12:01:02 failed\n  File \"app.py\", line 2\n    f()\n    ^~~",
+          "TypeError: bad input", ML_CONTINUE, ML_CONTINUE },
+        { ML_TIMESTAMP, "12:01:02 failed\nTraceback (most recent call last):",
+          "TypeError: bad input", ML_CONTINUE, ML_CONTINUE },
+        { ML_TIMESTAMP, "12:01:02 ready\n  File \"app.py\", line 2\nfinished",
+          "TypeError: new failure", ML_CONTINUE, ML_START },
         { ML_GO, PANIC, ERROR, ML_CONTINUE, ML_START },
     };
     check_boundaries(CASES, _Countof(CASES));

@@ -925,6 +925,26 @@ static void test_checkpoint_selection(void)
     config_free(c);
 }
 
+// Retry a refused event with the same bytes still pending. Deliberately
+// split CRI headers, timestamps, UTF-8 characters and line endings.
+static void feed_in_pieces(fixture *f, const char *input)
+{
+    size_t n = strlen(input);
+    f->refuse = 0;
+    for (size_t i = 0; i < n;) {
+        char piece[18];
+        size_t len = LA_MIN(n - i, 1 + i % (sizeof(piece) - 1));
+        memcpy(piece, input + i, len);
+        piece[len] = '\0';
+        if (!feed(f, piece))
+            CHECK(feed(f, ""));
+        i += len;
+    }
+    if (!tailer_flush_eof(&f->t, f->src))
+        CHECK(tailer_flush_eof(&f->t, f->src));
+    CHECK(f->refuse == -1);
+}
+
 static void test_presets_match_native(void)
 {
     static const struct {
@@ -971,6 +991,32 @@ static void test_presets_match_native(void)
           OUT "main.main()\n" OUT "[INFO] recovered\n" },
         { "auto-mixed", OUT "Traceback (most recent call last):\n" OUT "  File \"a.py\", line 2\n"
                         OUT "TypeError: bad\n" OUT "ready\n" OUT TS " ERROR failed\n" OUT "detail\n" },
+        { "none", TS " stdout P requ\n" OUT "est=17\n" ERR "sample\r\n" },
+        { "indented", OUT "α\r\n" OUT "  β\r\n" OUT "{\"ready\":true}\r\n" OUT "  γ\r\n" },
+        { "java", OUT "java.lang.Error: failure\n" OUT "\tat app.Main.run(Main.java:1)\n"
+                  OUT "Caused by: java.io.IOException\n" OUT "\t... 7 more\n"
+                  OUT "{\"next\":1}\n" OUT "plain\n" },
+        { "go", OUT "http: panic serving client\n" OUT "_worker.run()\n" OUT "1234.run()\n"
+                OUT "panic: timeout\n" OUT "goroutine 42 [running]:\n" OUT "exit status 1\r\n"
+                OUT "request completed\n" OUT "main.run()\n" },
+        { "node", OUT "[10:00:00.002] WARN\r\n" OUT "\tport: 80\r\n"
+                  OUT "[10:00:00,002] WARN\n" OUT "\tport: 81\n"
+                  OUT "RangeError: invalid\n" OUT "  at f (x:1:2)\n" OUT "}\n" },
+        { "postgres", OUT "2026-12-01 03:04:05 UTC [1] ERROR:  bad key\n"
+                      OUT "2026-12-01 03:04:05 UTC [1] HINT:  abc\n"
+                      OUT "2026-12-01 03:04:05 UTC [11] DETAIL:  other backend\n"
+                      OUT "  select 1\n" OUT "{\"status\":\"done\"}\n" },
+        { "timestamp", OUT TS " start\n" OUT "May   \n" OUT "Jun xx\n"
+                       OUT "Jun  1 ready\n" OUT "2028-02-29 valid\n" OUT "2027-02-29 invalid\n" },
+        { "auto-mixed", OUT TS " ERROR failed:\n"
+                        OUT "Traceback (most recent call last):\n" OUT "  File \"app.py\", line 2\n"
+                        OUT "    {\"k\":1}\n" OUT "    ^~~~~\n" OUT "TypeError: bad input\n"
+                        OUT "method=GET path=/health response_code=200\n" },
+        { "auto-mixed", OUT TS " started\n" ERR "panic: failure\n" ERR "goroutine 2 [running]:\n"
+                        ERR "example.run()\n" ERR "exit status 2\n"
+                        OUT "method=GET path=\"/a b\" status=200\n" OUT "{\"seq\":17}\n" },
+        { "auto", TS " stdout P 2026-12-18T14:31:\n" OUT "06Z ERROR first\n"
+                  OUT "  at app.run()\n" OUT TS " second\n" ERR "exit status 1\n" },
     };
     arena a;
     arena_init(&a, 16384);
@@ -996,23 +1042,34 @@ static void test_presets_match_native(void)
             native.mode = ML_AUTO;
         else
             CHECK(multiline_mode_from_name(CASES[i].name, &native.mode));
-        fixture x, y;
+        fixture x;
         setup(&x, &native);
-        setup(&y, &custom);
         CHECK(feed(&x, CASES[i].input));
-        CHECK(feed(&y, CASES[i].input));
         CHECK(tailer_flush_eof(&x.t, x.src));
-        CHECK(tailer_flush_eof(&y.t, y.src));
-        if (x.n != y.n)
-            test_failf(__FILE__, __LINE__, "%s produced %u events, native %u", name, y.n, x.n);
-        for (unsigned j = 0; j < LA_MIN(x.n, y.n); j++) {
-            CHECK_STR(y.events[j].msg, x.events[j].msg);
-            CHECK_U64(y.events[j].lines, x.events[j].lines);
-            CHECK_U64(y.events[j].safe, x.events[j].safe);
-            CHECK(y.events[j].stream == x.events[j].stream);
+        CHECK(x.n > 0);
+        CHECK_U64(x.src->safe_offset, strlen(CASES[i].input));
+        for (unsigned split = 0; split < 2; split++) {
+            fixture y;
+            setup(&y, &custom);
+            if (split)
+                feed_in_pieces(&y, CASES[i].input);
+            else {
+                CHECK(feed(&y, CASES[i].input));
+                CHECK(tailer_flush_eof(&y.t, y.src));
+            }
+            CHECK_U64(y.src->safe_offset, strlen(CASES[i].input));
+            if (x.n != y.n)
+                test_failf(__FILE__, __LINE__, "%s produced %u events, native %u", name, y.n, x.n);
+            for (unsigned j = 0; j < LA_MIN(x.n, y.n); j++) {
+                CHECK_STR(y.events[j].msg, x.events[j].msg);
+                CHECK_U64(y.events[j].lines, x.events[j].lines);
+                CHECK_U64(y.events[j].safe, x.events[j].safe);
+                CHECK(y.events[j].stream == x.events[j].stream);
+                CHECK(y.events[j].reassembled == x.events[j].reassembled);
+            }
+            cleanup(&y);
         }
         cleanup(&x);
-        cleanup(&y);
     }
     arena_free(&a);
 }
