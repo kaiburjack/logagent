@@ -158,25 +158,26 @@ static bool tail_is(const char *tok, size_t p, size_t tok_len, const char *key)
 
 enum { OPEN_KEY, OPEN_CASELESS, OPEN_EXACT };
 
-static void open_byte(redact_plan *pl, unsigned k, uint8_t bit, unsigned char c)
+// NEON indexes 32 entries at once. Check the high nibble on the first
+// two bytes too, so digits rarely trigger full checks for short keys.
+// With 16-entry shuffles, check both nibbles at all four positions.
+// open_at always verifies the entire literal.
+static void open_byte(redact_plan *pl, size_t k, uint8_t bit, unsigned char c)
 {
-    pl->open_lo[k][c & 15u] |= bit;
-    pl->open_hi[k][c >> 4] |= bit;
+    pl->open_lo[k][c & (_Countof(pl->open_lo[k]) - 1u)] |= bit;
+    if (k < _Countof(pl->open_hi)) {
+        // Set both cases in the table instead of folding each input byte.
+        pl->open_hi[k][c >> 4] |= bit;
+        pl->open_hi[k][(c >> 4) ^ 2u] |= bit;
+    }
 }
 
-static void open_put(redact_plan *pl, unsigned group, const unsigned char *b, size_t n)
+static unsigned byte_groups(const redact_plan *pl, size_t k, unsigned char c)
 {
-    uint8_t bit = (uint8_t)(1u << group);
-    for (unsigned k = 0; k < 4; k++) {
-        if (k < n) {
-            open_byte(pl, k, bit, b[k]);
-            continue;
-        }
-        for (unsigned v = 0; v < 16; v++) {
-            pl->open_lo[k][v] |= bit;
-            pl->open_hi[k][v] |= bit;
-        }
-    }
+    unsigned groups = pl->open_lo[k][c & (_Countof(pl->open_lo[k]) - 1u)];
+    if (k < _Countof(pl->open_hi))
+        groups &= pl->open_hi[k][c >> 4];
+    return groups;
 }
 
 static unsigned commonness(unsigned char c)
@@ -202,7 +203,7 @@ static unsigned open_group(const redact_plan *pl, unsigned *turn, const unsigned
 {
     unsigned one = 0, two = 0, three = 0;
     for (unsigned i = 0; i < 4; i++) {
-        unsigned hits = pl->open_lo[i][b[i] & 15u] & pl->open_hi[i][b[i] >> 4] & 0x7fu;
+        unsigned hits = byte_groups(pl, i, b[i]) & 0x7fu;
         three |= two & hits;
         two |= one & hits;
         one |= hits;
@@ -239,21 +240,27 @@ static void open_add(redact_plan *pl, unsigned *turn, const char *lit, size_t n,
     pl->open[id].how  = (uint8_t)how;
 
     unsigned char b[4] = { 0 };
-    unsigned      seps = 0;
-    for (size_t k = 0; k < m; k++) {
-        char c = lit[at + k];
-        b[k]   = (unsigned char)c | 0x20u;
-        seps += how == OPEN_KEY && (c == '-' || c == '_');
-    }
+    for (size_t k = 0; k < m; k++)
+        b[k] = (unsigned char)lit[at + k] | 0x20u;
     unsigned group = m < 4 ? 7u : open_group(pl, turn, b);
     pl->group_open[group] |= 1u << id;
-    for (unsigned spell = 0; spell < (1u << seps); spell++) {
-        unsigned bit = 0;
-        for (size_t k = 0; k < m; k++)
-            if (how == OPEN_KEY && (lit[at + k] == '-' || lit[at + k] == '_'))
-                b[k] = (spell >> bit++ & 1u) ? (unsigned char)('_' | 0x20) : (unsigned char)'-';
-        open_put(pl, group, b, m);
+    // Positions are independent. Set both spellings of each separator
+    // directly, and let every byte match beyond the end of a short key.
+    uint8_t bit = (uint8_t)(1u << group);
+    for (size_t k = 0; k < m; k++) {
+        char c = lit[at + k];
+        if (how == OPEN_KEY && (c == '-' || c == '_')) {
+            open_byte(pl, k, bit, '-');
+            open_byte(pl, k, bit, '_');
+        } else
+            open_byte(pl, k, bit, b[k]);
     }
+    for (size_t k = m; k < _Countof(pl->open_lo); k++)
+        for (size_t j = 0; j < _Countof(pl->open_lo[k]); j++)
+            pl->open_lo[k][j] |= bit;
+    for (size_t k = m; k < _Countof(pl->open_hi); k++)
+        for (size_t j = 0; j < _Countof(pl->open_hi[k]); j++)
+            pl->open_hi[k][j] |= bit;
 }
 
 static bool open_at(const redact_plan *pl, unsigned o, const char *s, size_t len, size_t pos)
@@ -352,17 +359,6 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
     }
     if (r->shapes & REDACT_SHAPE_PEM)
         open_add(plan, &turn, "-----BEGIN ", 11, OPEN_EXACT);
-
-    // open_add folds each byte with | 0x20 before filling the tables.
-    // Copy slot j | 2 to slot j in the high nibble table so the lookup
-    // accepts both cases without folding each block of input.
-    for (unsigned k = 0; k < _Countof(plan->open_hi); k++) {
-        lanes16 hi;
-        memcpy(&hi, plan->open_hi[k], sizeof(hi));
-        hi = __builtin_shufflevector(hi, hi, 2, 3, 2, 3, 6, 7, 6, 7,
-                                     10, 11, 10, 11, 14, 15, 14, 15);
-        memcpy(plan->open_hi[k], &hi, sizeof(hi));
-    }
 }
 
 #if defined(__aarch64__) || defined(__x86_64__)
@@ -390,14 +386,14 @@ static bool verify_groups(const redact_plan *pl, const char *s, size_t len, size
 #endif
 
 #if defined(__aarch64__)
-// Look up both nibbles before aligning the four positions. Three
-// shifts then join adjacent blocks, one per nonzero offset.
-static inline uint8x16x4_t byte_masks_neon(const uint8x16_t t[8], uint8x16_t x)
+static inline uint8x16x4_t byte_masks_neon(const redact_plan *pl, uint8x16_t x)
 {
-    uint8x16_t lo = vandq_u8(x, vdupq_n_u8(0x0f)), hi = vshrq_n_u8(x, 4);
+    uint8x16_t lo = vandq_u8(x, vdupq_n_u8(31)), hi = vshrq_n_u8(x, 4);
     uint8x16x4_t v;
-    for (unsigned k = 0; k < 4; k++)
-        v.val[k] = vandq_u8(vqtbl1q_u8(t[k], lo), vqtbl1q_u8(t[k + 4], hi));
+    for (unsigned k = 0; k < _Countof(pl->open_lo); k++)
+        v.val[k] = vqtbl2q_u8(vld1q_u8_x2(pl->open_lo[k]), lo);
+    for (unsigned k = 0; k < _Countof(pl->open_hi); k++)
+        v.val[k] = vandq_u8(v.val[k], vqtbl1q_u8(vld1q_u8(pl->open_hi[k]), hi));
     return v;
 }
 
@@ -422,34 +418,25 @@ static inline bool step_found_neon(const redact_plan *pl, const char *s, size_t 
     return __builtin_expect(vmaxvq_u8(m) != 0, 0) && step_verify_neon(pl, s, len, base, m);
 }
 
-#define TABLES_NEON(pl)                                                                     \
-    {                                                                                       \
-        vld1q_u8((pl)->open_lo[0]), vld1q_u8((pl)->open_lo[1]), vld1q_u8((pl)->open_lo[2]), \
-        vld1q_u8((pl)->open_lo[3]), vld1q_u8((pl)->open_hi[0]), vld1q_u8((pl)->open_hi[1]), \
-        vld1q_u8((pl)->open_hi[2]), vld1q_u8((pl)->open_hi[3]),                             \
-    }
-
 [[gnu::always_inline]] static inline bool may_mask_neon_short(const redact_plan *pl,
                                                              const char *s, size_t len)
 {
-    const uint8x16_t t[8] = TABLES_NEON(pl);
-    uint64_t         lo, hi;
+    uint64_t lo, hi;
     short_halves(s, len, &lo, &hi);
     uint8x16_t x = vcombine_u8(vcreate_u8(lo), vcreate_u8(hi));
     x            = vqtbl1q_u8(x, vld1q_u8(SHORT_PLACE[len]));
-    uint8x16x4_t a = byte_masks_neon(t, x);
+    uint8x16x4_t a = byte_masks_neon(pl, x);
     return step_found_neon(pl, s, len, 0, open_mask_neon(a, a));
 }
 
 [[gnu::noinline]] static bool may_mask_neon(const redact_plan *pl, const char *s, size_t len)
 {
-    const uint8x16_t t[8] = TABLES_NEON(pl);
-    const uint8_t   *u    = (const uint8_t *)s;
+    const uint8_t *u = (const uint8_t *)s;
 
-    uint8x16x4_t a = byte_masks_neon(t, vld1q_u8(u));
+    uint8x16x4_t a = byte_masks_neon(pl, vld1q_u8(u));
     size_t       i = 0;
     for (; i + 32 <= len; i += 16) {
-        uint8x16x4_t b = byte_masks_neon(t, vld1q_u8(u + i + 16));
+        uint8x16x4_t b = byte_masks_neon(pl, vld1q_u8(u + i + 16));
         if (step_found_neon(pl, s, len, i, open_mask_neon(a, b)))
             return true;
         a = b;
@@ -458,13 +445,12 @@ static inline bool step_found_neon(const redact_plan *pl, const char *s, size_t 
     // The final block can supply its own lookahead. Short literals
     // ignore unused positions and open_at rejects truncated matches.
     uint8x16_t x = vqtbl1q_u8(vld1q_u8(u + (len - 16)), vld1q_u8(TAIL_PLACE[len - i - 16]));
-    uint8x16x4_t b = byte_masks_neon(t, x);
+    uint8x16x4_t b = byte_masks_neon(pl, x);
     uint8x16_t m0 = open_mask_neon(a, b), m1 = open_mask_neon(b, b);
     if (__builtin_expect(vmaxvq_u8(vorrq_u8(m0, m1)) == 0, 1))
         return false;
     return step_found_neon(pl, s, len, i, m0) || step_found_neon(pl, s, len, i + 16, m1);
 }
-#undef TABLES_NEON
 #elif defined(__x86_64__)
 __attribute__((target("ssse3"))) static inline __m128i open_mask_ssse3(const __m128i t[8],
                                                                      __m128i al, __m128i ah,
@@ -571,7 +557,7 @@ static bool may_mask_scalar(const redact_plan *pl, const char *s, size_t len)
         unsigned groups = 0xffu;
         for (unsigned k = 0; k < 4 && groups; k++) {
             unsigned char c = (unsigned char)(i + k < len ? s[i + k] : ' ');
-            groups &= (unsigned)(pl->open_lo[k][c & 15u] & pl->open_hi[k][c >> 4]);
+            groups &= byte_groups(pl, k, c);
         }
         if (groups && open_found(pl, s, len, i, groups))
             return true;

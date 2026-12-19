@@ -36,8 +36,13 @@ typedef struct {
     uint16_t by_last[32];
     uint16_t by_previous[32];
     uint8_t  key_len[REDACT_MAX_KEYS];
+#if defined(__aarch64__)
+    uint8_t open_lo[4][32];
+    uint8_t open_hi[2][16];
+#else
     uint8_t open_lo[4][16];
     uint8_t open_hi[4][16];
+#endif
     struct {
         const char *lit;
         uint8_t     len;

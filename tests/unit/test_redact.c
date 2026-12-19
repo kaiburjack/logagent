@@ -1240,6 +1240,36 @@ static void test_opening_at_end(void)
     CHECK_U64(missed, 0);
 }
 
+static void test_opening_byte_classes(void)
+{
+    // Digits and punctuation can share the low five bits of a letter.
+    // Test every window position at both short and full vector lengths.
+    char text[68];
+    redact_rule rule = { .keys = { "po", "pass", "eyJ", "p-__" }, .key_count = 4 };
+    redact_plan plan;
+    redact_plan_init(&plan, &rule);
+    for (size_t at = 0; at <= sizeof(text) - 4; at++) {
+        memset(text, '.', at);
+        for (unsigned i = 0; i < rule.key_count; i++) {
+            size_t n = strlen(rule.keys[i]);
+            memcpy(text + at, rule.keys[i], n);
+            CHECK(redact_may_mask(&plan, text, at + n));
+            for (size_t k = 0; k < n; k++) {
+                text[at + k] ^= 0x40;
+                CHECK(!redact_may_mask(&plan, text, at + n));
+                text[at + k] ^= 0x40;
+            }
+        }
+        // Every combination of separators is accepted independently.
+        for (unsigned spelling = 0; spelling < 8; spelling++) {
+            text[at] = 'P';
+            for (unsigned j = 0; j < 3; j++)
+                text[at + 1 + j] = spelling & (1u << j) ? '_' : '-';
+            CHECK(redact_may_mask(&plan, text, at + 4));
+        }
+    }
+}
+
 static void test_texts_proven_alike_at_every_length(void)
 {
     static const char *const WAYS[]  = { "neon", "ssse3" };
@@ -1438,6 +1468,7 @@ void suite_redact(void)
              test_the_proof_never_clears_what_is_masked);
     test_run("redact/the_proof_clears_clean_lines", test_the_proof_clears_clean_lines);
     test_run("redact/opening-at-end", test_opening_at_end);
+    test_run("redact/opening-byte-classes", test_opening_byte_classes);
     arena_free(&g_scratch);
     buf_free(&g_out);
 }
