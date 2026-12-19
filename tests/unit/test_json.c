@@ -344,6 +344,155 @@ static void test_scan_windows_and_pad(void)
         CHECK(scan_agrees(SHORT[i], strlen(SHORT[i])));
 }
 
+// Use an explicit length so the invalid cases include embedded NULs.
+static void check_escaped_member(const char *doc, size_t len, const char *want, size_t n)
+{
+    arena_reset(&g_arena);
+    const json_value *obj = json_parse_object(&g_arena, doc, len);
+    CHECK((obj != nullptr) == (want != nullptr));
+    if (want && obj) {
+        const json_value *v = json_object_get(obj, "a");
+        CHECK(v && v->kind == JSON_STRING && v->u.str.len == n && !memcmp(v->u.str.s, want, n));
+    }
+
+    json_key_prefix prefix;
+    CHECK(json_key_prefix_init(&prefix, "a", 1, true));
+    for (unsigned cached = 0; cached < 2; cached++) {
+        arena_reset(&g_arena);
+        json_scan sc;
+        json_scan_member members[2];
+        uint32_t count, matched;
+        CHECK(json_scan_begin(&sc, &g_arena, doc, len));
+        int rc = cached ? json_scan_prefixed(&sc, members, 2, &count, &prefix, 1, &matched)
+                        : json_scan_batch(&sc, members, 2, &count);
+        if (!want) {
+            CHECK(rc < 0);
+            continue;
+        }
+        CHECK(rc == 0 && count == 1 && (!cached || matched == 1));
+        if (rc == 0 && count == 1) {
+            const json_scalar *v = &members[0].val;
+            CHECK(v->kind == JSON_STRING && v->len == n && !memcmp(v->s, want, n));
+        }
+    }
+}
+
+static void test_escaped_runs(void)
+{
+    char doc[512], want[512];
+    memcpy(doc, "{\"a\":\"", 6);
+    // Test every possible byte after a backslash in both short and long
+    // messages. A Unicode escape consumes the four digits that follow it.
+    static const char codes[] = "\"\\/bfnrtu";
+    static const char decoded[] = "\"\\/\b\f\n\r\tA";
+    for (size_t pad = 0; pad <= 192; pad += 192) {
+        memset(doc + 6, 'z', pad);
+        memset(want, 'z', pad);
+        memcpy(doc + 6 + pad, "\\?0041\"}", 8);
+        for (unsigned c = 0; c <= 255; c++) {
+            doc[7 + pad] = (char)c;
+            const char *at = memchr(codes, (int)c, sizeof(codes) - 1);
+            if (at) {
+                want[pad] = decoded[at - codes];
+                memcpy(want + pad + 1, "0041", 4);
+            }
+            check_escaped_member(doc, 14 + pad, at ? want : nullptr, pad + (c == 'u' ? 1 : 5));
+        }
+    }
+    // Move the first escape, a surrogate pair and a control byte across
+    // every alignment in the input and the shorter, decoded destination.
+    static const char pair[] = "\\ud83d\\ude00\\u0000\\t";
+    for (size_t i = 0; i <= 192; i++) {
+        size_t run = 15 + i % 65;
+        memset(doc + 6, 'x', i);
+        memcpy(doc + 6 + i, "\\n", 2);
+        memset(doc + 8 + i, 'y', run);
+        memcpy(doc + 8 + i + run, pair, sizeof(pair) - 1);
+        size_t end = 8 + i + run + sizeof(pair) - 1;
+        memcpy(doc + end, "\"}", 2);
+        memset(want, 'x', i);
+        want[i] = '\n';
+        memset(want + i + 1, 'y', run);
+        memcpy(want + i + 1 + run, "\xf0\x9f\x98\x80\0\t", 6);
+        check_escaped_member(doc, end + 2, want, i + 7 + run);
+        check_escaped_member(doc, end - 1, nullptr, 0);
+        doc[8 + i + run / 2] = (char)(i % 32);
+        check_escaped_member(doc, end + 2, nullptr, 0);
+    }
+}
+
+static void test_unicode_escape_digits(void)
+{
+    static const char digits[] = "0123456789abcdefABCDEF";
+    char doc[] = "{\"a\":\"\\u0000\"}";
+    for (unsigned pos = 0; pos < 4; pos++) {
+        for (unsigned c = 0; c <= 255; c++) {
+            doc[8 + pos] = (char)c;
+            bool valid = memchr(digits, (int)c, sizeof(digits) - 1) != nullptr;
+            arena_reset(&g_arena);
+            CHECK((json_parse_object(&g_arena, doc, sizeof(doc) - 1) != nullptr) == valid);
+            CHECK(scan_agrees(doc, sizeof(doc) - 1));
+            if (!valid)
+                check_escaped_member(doc, sizeof(doc) - 1, nullptr, 0);
+        }
+        doc[8 + pos] = '0';
+    }
+
+    check_str(parse("\"\\uAaFf\""), "\xea\xab\xbf");
+    check_str(parse("\"\\uD800\\u0041\""), "\xef\xbf\xbd" "A");
+    check_str(parse("\"\\uD800\\uD83D\\uDE00\""), "\xef\xbf\xbd\xf0\x9f\x98\x80");
+    check_str(parse("\"\\uDFFF\\uDC00\""), "\xef\xbf\xbd\xef\xbf\xbd");
+    CHECK(parse("\"\\uD800\\uDC0X\"") == nullptr);
+    CHECK(parse("\"\\uD800\\uDC0\"") == nullptr);
+}
+
+static void test_escaped_arena_space(void)
+{
+    // Cross both thresholds, room for the decoded value and room for
+    // the whole encoded input. The first member must survive the second.
+    static const char end[] = "\\ud83d\\ude00\\u0000\\n\",\"b\":\"ok\\t\"}";
+    char doc[2048], want[512];
+    memcpy(doc, "{\"a\":\"", 6);
+    for (size_t n = 0; n <= 300; n += 5) {
+        for (size_t i = 0; i < n; i++)
+            memcpy(doc + 6 + i * 6, "\\u0061", 6);
+        size_t at = 6 + 6 * n;
+        memcpy(doc + at, end, sizeof(end));
+        size_t len = at + sizeof(end) - 1;
+        memset(want, 'a', n);
+        memcpy(want + n, "\xf0\x9f\x98\x80\0\n", 7);
+        for (size_t room = 0; room <= 512; room += 16) {
+            arena a;
+            arena_init(&a, 512);
+            CHECK(arena_alloc(&a, 1));
+            arena_reset(&a);
+            if (room != 512)
+                CHECK(arena_alloc(&a, 512 - room));
+            arena_mark before = arena_save(&a);
+            size_t bytes = arena_bytes(&a);
+
+            json_scan sc;
+            json_scan_member members[3];
+            uint32_t count;
+            doc[at + 19] = 'q'; // Bad escape after the surrogate pair and NUL.
+            CHECK(json_scan_begin(&sc, &a, doc, len));
+            CHECK(json_scan_batch(&sc, members, 3, &count) < 0);
+            CHECK(arena_bytes(&a) == bytes && arena_save(&a).used == before.used);
+            doc[at + 19] = 'n';
+            CHECK(json_scan_begin(&sc, &a, doc, len));
+            int rc = json_scan_batch(&sc, members, 3, &count);
+            CHECK(rc == 0 && count == 2);
+            if (!rc && count == 2) {
+                CHECK(members[0].val.len == n + 6 && !memcmp(members[0].val.s, want, n + 7));
+                CHECK(members[1].val.len == 3 && !memcmp(members[1].val.s, "ok\t", 4));
+            }
+            if (room >= n + 7 + 16)
+                CHECK(arena_bytes(&a) == bytes);
+            arena_free(&a);
+        }
+    }
+}
+
 static void test_scan_batch_boundaries(void)
 {
     char   text[2048];
@@ -416,6 +565,9 @@ void suite_json(void)
     test_run("json/depth-limit", test_depth_limit);
     test_run("json/writer", test_writer);
     test_run("json/scan-windows-and-pad", test_scan_windows_and_pad);
+    test_run("json/escaped-runs", test_escaped_runs);
+    test_run("json/unicode-escape-digits", test_unicode_escape_digits);
+    test_run("json/escaped-arena-space", test_escaped_arena_space);
     test_run("json/scan-batch-boundaries", test_scan_batch_boundaries);
 
     arena_free(&g_arena);

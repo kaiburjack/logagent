@@ -167,6 +167,15 @@ static arena_block *arena_new_block(size_t cap)
     return b;
 }
 
+char *arena_tail(arena *a, size_t max)
+{
+    arena_block *b = a->head;
+    // arena_alloc rounds up, including in an oddly sized block.
+    if (!b || !max || max > ((b->cap - b->used) & ~(size_t)(ARENA_ALIGN - 1)))
+        return nullptr;
+    return b->data + b->used;
+}
+
 void *arena_alloc(arena *a, size_t n)
 {
     if (n == 0)

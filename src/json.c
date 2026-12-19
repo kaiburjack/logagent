@@ -71,21 +71,19 @@ static bool literal(jparser *p, const char *word, size_t n)
 
 static int hex4(const char *s, uint32_t *out)
 {
-    uint32_t v = 0;
-    for (int k = 0; k < 4; k++) {
-        char     c = s[k];
-        uint32_t d;
-        if (c >= '0' && c <= '9')
-            d = (uint32_t)(c - '0');
-        else if (c >= 'a' && c <= 'f')
-            d = (uint32_t)(c - 'a') + 10;
-        else if (c >= 'A' && c <= 'F')
-            d = (uint32_t)(c - 'A') + 10;
-        else
-            return -1;
-        v = v * 16 + d;
-    }
-    *out = v;
+    // Bit four marks valid digits, including zero. Check all four
+    // together before combining their low nibbles.
+    static const uint8_t HEX[256] = {
+        ['0'] = 0x10, ['1'] = 0x11, ['2'] = 0x12, ['3'] = 0x13, ['4'] = 0x14,
+        ['5'] = 0x15, ['6'] = 0x16, ['7'] = 0x17, ['8'] = 0x18, ['9'] = 0x19,
+        ['A'] = 0x1a, ['B'] = 0x1b, ['C'] = 0x1c, ['D'] = 0x1d, ['E'] = 0x1e, ['F'] = 0x1f,
+        ['a'] = 0x1a, ['b'] = 0x1b, ['c'] = 0x1c, ['d'] = 0x1d, ['e'] = 0x1e, ['f'] = 0x1f,
+    };
+    uint32_t a = HEX[(uint8_t)s[0]], b = HEX[(uint8_t)s[1]];
+    uint32_t c = HEX[(uint8_t)s[2]], d = HEX[(uint8_t)s[3]];
+    if (!(a & b & c & d))
+        return -1;
+    *out = ((a & 15) << 12) | ((b & 15) << 8) | ((c & 15) << 4) | (d & 15);
     return 0;
 }
 
@@ -166,6 +164,115 @@ static inline bool parse_string(jparser *p, const char **out, size_t *out_len)
     return parse_string_rest(p, start, probe, pstop, windowed, out, out_len);
 }
 
+// Both the size pass and the copy pass must consume the same number of
+// bytes, including for a lone surrogate followed by another escape.
+[[gnu::always_inline]] static inline bool escaped_codepoint(const char *s, size_t len, size_t *at,
+                                                           uint32_t *cp)
+{
+    size_t i = *at;
+    if (len - i <= 4 || hex4(s + i + 1, cp) != 0)
+        return false;
+    i += 4;
+    if (*cp >= 0xD800 && *cp < 0xDC00 && len - i > 6 && s[i + 1] == '\\' && s[i + 2] == 'u') {
+        uint32_t lo;
+        if (hex4(s + i + 3, &lo) == 0 && lo >= 0xDC00 && lo < 0xE000) {
+            i += 6;
+            *cp = 0x10000 + ((*cp - 0xD800) << 10) + (lo - 0xDC00);
+        }
+    }
+    if (*cp >= 0xD800 && *cp < 0xE000)
+        *cp = 0xFFFD;
+    *at = i;
+    return true;
+}
+
+// With no destination, validate and count the decoded bytes. Keep the
+// short scalar loop separate from the run scanner on long inputs.
+[[gnu::always_inline]] static inline bool decode_part(const jparser *p, size_t start, size_t probe,
+                                                     bool runs, char *dst, size_t *written,
+                                                     size_t *next)
+{
+    static const char ESCAPE[256] = {
+        ['"'] = '"', ['\\'] = '\\', ['/'] = '/', ['b'] = '\b', ['f'] = '\f',
+        ['n'] = '\n', ['r'] = '\r', ['t'] = '\t',
+    };
+    size_t w = probe - start;
+    if (dst)
+        mem_copy(dst, p->s + start, w);
+    size_t k = probe;
+    for (; k < p->len && p->s[k] != '"'; k++) {
+        unsigned char c = (unsigned char)p->s[k];
+        if (c < 0x20)
+            return false;
+        if (c != '\\') {
+            if (runs && p->len - k >= 16) {
+                size_t end = span_scan(p->s, k + 1, p->len);
+                if (dst)
+                    mem_copy(dst + w, p->s + k, end - k);
+                w += end - k;
+                k = end - 1;
+            } else {
+                if (dst)
+                    dst[w] = (char)c;
+                w++;
+            }
+            continue;
+        }
+        if (++k >= p->len)
+            return false;
+        if (p->s[k] == 'u') {
+            uint32_t cp;
+            if (!escaped_codepoint(p->s, p->len, &k, &cp))
+                return false;
+            w += dst ? utf8_encode(cp, dst + w) : utf8_len(cp);
+        } else {
+            char e = ESCAPE[(unsigned char)p->s[k]];
+            if (!e)
+                return false;
+            if (dst)
+                dst[w] = e;
+            w++;
+        }
+    }
+    if (k >= p->len)
+        return false;
+    *next    = k + 1;
+    *written = w;
+    return true;
+}
+
+static bool decode_escaped(jparser *p, size_t start, size_t probe, const char **out, size_t *out_len)
+{
+    // An escape never expands, and the closing quote covers the NUL.
+    // Decode directly into free space when even the upper bound fits.
+    // Otherwise count first so a short string in a large document never
+    // causes an allocation the size of the remaining document.
+    char  *room = arena_tail(p->a, p->len - start);
+    size_t need, next;
+    if (__builtin_expect(!room, 0)) {
+        if (!decode_part(p, start, probe, true, nullptr, &need, &next))
+            return false;
+    } else if (p->len - start < 128) {
+        if (!decode_part(p, start, start, false, room, &need, &next))
+            return false;
+    } else if (!decode_part(p, start, probe, true, room, &need, &next)) {
+        return false;
+    }
+
+    char *dst = arena_alloc(p->a, need + 1);
+    if (!dst) {
+        p->failed = true;
+        return false;
+    }
+    if (__builtin_expect(!room, 0) && !decode_part(p, start, probe, true, dst, &need, &next))
+        return false;
+    dst[need] = '\0';
+    p->i      = next;
+    *out      = dst;
+    *out_len  = need;
+    return true;
+}
+
 static bool parse_string_rest(jparser *p, size_t start, size_t probe, size_t pstop, bool windowed,
                               const char **out, size_t *out_len)
 {
@@ -186,98 +293,7 @@ static bool parse_string_rest(jparser *p, size_t start, size_t probe, size_t pst
         }
     }
 
-    size_t need = 0;
-    size_t k    = start;
-    for (; k < p->len && p->s[k] != '"'; k++) {
-        unsigned char c = (unsigned char)p->s[k];
-        if (c < 0x20)
-            return false;
-        if (c != '\\') {
-            need++;
-            continue;
-        }
-        if (++k >= p->len)
-            return false;
-        switch (p->s[k]) {
-        case '"': case '\\': case '/': case 'b':
-        case 'f': case 'n': case 'r': case 't':
-            need++;
-            break;
-        case 'u': {
-            if (k + 4 >= p->len)
-                return false;
-            uint32_t cp;
-            if (hex4(p->s + k + 1, &cp) != 0)
-                return false;
-            k += 4;
-            if (cp >= 0xD800 && cp < 0xDC00 && k + 6 < p->len && p->s[k + 1] == '\\' &&
-                p->s[k + 2] == 'u') {
-                uint32_t lo;
-                if (hex4(p->s + k + 3, &lo) == 0 && lo >= 0xDC00 && lo < 0xE000) {
-                    k += 6;
-                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                }
-            }
-            need += (cp >= 0xD800 && cp < 0xE000) ? 3 : utf8_len(cp);
-            break;
-        }
-        default:
-            return false;
-        }
-    }
-    if (k >= p->len)
-        return false;
-
-    char *dst = arena_alloc(p->a, need + 1);
-    if (!dst) {
-        p->failed = true;
-        return false;
-    }
-
-    size_t w = 0;
-
-    for (size_t j = start; j < k; j++) {
-        if (p->s[j] != '\\') {
-            dst[w++] = p->s[j];
-            continue;
-        }
-        char e = p->s[++j];
-        switch (e) {
-        case '"': dst[w++] = '"'; break;
-        case '\\': dst[w++] = '\\'; break;
-        case '/': dst[w++] = '/'; break;
-        case 'b': dst[w++] = '\b'; break;
-        case 'f': dst[w++] = '\f'; break;
-        case 'n': dst[w++] = '\n'; break;
-        case 'r': dst[w++] = '\r'; break;
-        case 't': dst[w++] = '\t'; break;
-        case 'u': {
-            uint32_t cp;
-            if (hex4(p->s + j + 1, &cp) != 0)
-                return false;
-            j += 4;
-            if (cp >= 0xD800 && cp < 0xDC00 && j + 6 < p->len && p->s[j + 1] == '\\' &&
-                p->s[j + 2] == 'u') {
-                uint32_t lo;
-                if (hex4(p->s + j + 3, &lo) == 0 && lo >= 0xDC00 && lo < 0xE000) {
-                    j += 6;
-                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                }
-            }
-            if (cp >= 0xD800 && cp < 0xE000)
-                cp = 0xFFFD;
-            w += utf8_encode(cp, dst + w);
-            break;
-        }
-        default: break;
-        }
-    }
-    dst[w] = '\0';
-
-    p->i     = k + 1;
-    *out     = dst;
-    *out_len = w;
-    return true;
+    return decode_escaped(p, start, probe, out, out_len);
 }
 
 static bool int_from_span(const char *s, size_t n, int64_t *out)
@@ -716,10 +732,14 @@ static inline __attribute__((always_inline)) bool scan_value_at(json_scan *sc, s
     val->b          = false;
     val->is_int     = false;
     val->i          = 0;
-    switch (s[at]) {
-    case '"':
+    // Let the common nonnegative integer path skip the sign check.
+    if ((unsigned)(s[at] - '0') < 10)
+        return scan_number_at(sc, at, val, next);
+    if (s[at] == '"') {
         val->kind = JSON_STRING;
         return scan_string(sc, at, &val->s, &val->len, next);
+    }
+    switch (s[at]) {
     case 't':
         if (len - at < 4 || memcmp(s + at, "true", 4) != 0)
             return false;

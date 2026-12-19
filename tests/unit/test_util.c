@@ -40,6 +40,35 @@ static void test_arena_basic(void)
     CHECK_U64(arena_bytes(&a), 0);
 }
 
+static void test_arena_tail(void)
+{
+    arena a;
+    arena_init(&a, 79);
+    CHECK(arena_tail(&a, 1) == nullptr);
+    CHECK(arena_bytes(&a) == 0);
+    CHECK(arena_alloc(&a, 1));
+    arena_mark mark = arena_save(&a);
+    char *tail = arena_tail(&a, 48);
+    CHECK(tail);
+    CHECK(arena_tail(&a, 0) == nullptr);
+    CHECK(arena_tail(&a, 49) == nullptr);
+    CHECK(arena_tail(&a, SIZE_MAX) == nullptr);
+    CHECK(arena_tail(&a, 1) == tail);
+    CHECK(arena_save(&a).used == mark.used);
+    if (tail) {
+        memset(tail, 'a', 48);
+        CHECK(arena_alloc(&a, 9) == tail);
+        CHECK_MEM(tail, 9, "aaaaaaaaa");
+        CHECK(arena_tail(&a, 32) == tail + 16);
+        CHECK(arena_alloc(&a, 32) == tail + 16);
+        CHECK(arena_tail(&a, 1) == nullptr);
+        arena_rewind(&a, mark);
+        CHECK(arena_tail(&a, 48) == tail);
+        CHECK(arena_alloc(&a, 48) == tail);
+    }
+    arena_free(&a);
+}
+
 static void test_arena_rewind(void)
 {
     arena a;
@@ -1628,6 +1657,7 @@ void suite_util(void)
     test_run("base64/decode", test_base64_decode);
     test_run("base64/encode", test_base64_encode);
     test_run("arena/basic", test_arena_basic);
+    test_run("arena/tail", test_arena_tail);
     test_run("arena/rewind", test_arena_rewind);
     test_run("arena/large-alloc", test_arena_large_alloc);
     test_run("arena/reset", test_arena_reset);

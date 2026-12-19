@@ -25,6 +25,10 @@ typedef struct {
 static constexpr unsigned ARENA_DEFAULT_BLOCK = 64u * 1024u;
 
 void  arena_init(arena *a, size_t block_size);
+// Borrow up to max bytes without advancing the arena. Returns null when
+// the current block has no room. The next arena_alloc of 1..max bytes
+// commits the prefix at the same address. Any arena mutation ends the loan.
+[[nodiscard]] char *arena_tail(arena *a, size_t max);
 [[nodiscard]] void *arena_alloc(arena *a, size_t n);
 [[nodiscard]] void *arena_calloc(arena *a, size_t n);
 [[nodiscard]] char *arena_strdup(arena *a, const char *s);
