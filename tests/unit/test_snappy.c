@@ -196,6 +196,39 @@ static void test_one_byte_between_matches(void)
     }
 }
 
+static void test_match_probe_window(void)
+{
+    // The first match starts at byte 32. Give it just under, exactly and
+    // just over 264 bytes of input, with no allocator slack at the end.
+    for (size_t room = 263; room <= 265; room++) {
+        size_t n = 32 + room;
+        char *data = malloc(n);
+        CHECK(data != nullptr);
+        if (!data)
+            return;
+        for (size_t i = 0; i < n; i++)
+            data[i] = (char)(i % 32);
+        for (size_t match = 4; match <= room; match++) {
+            if (match < room)
+                data[32 + match] = '-';
+            buf in = { .p = data, .len = n, .cap = n };
+            buf packed = BUF_INIT, back = BUF_INIT;
+            snappy_stream ss;
+            MUST_OK(snappy_stream_begin(&ss, &packed, n));
+            MUST_OK(snappy_stream_end(&ss, &packed, &in));
+            CHECK_U64(in.len, 0);
+            CHECK(packed.len < 80);
+            CHECK(snappy_ref_uncompress(packed.p, packed.len, &back));
+            CHECK(back.len == n && memcmp(back.p, data, n) == 0);
+            buf_free(&packed);
+            buf_free(&back);
+            if (match < room)
+                data[32 + match] = (char)(match % 32);
+        }
+        free(data);
+    }
+}
+
 static void test_match_ends_at_table_wrap(void)
 {
     char *data = malloc(2 * 65536 + 32);
@@ -477,6 +510,7 @@ void suite_snappy(void)
     test_run("snappy/log-lines", test_log_lines);
     test_run("snappy/short-literals", test_short_literals);
     test_run("snappy/one-byte-between-matches", test_one_byte_between_matches);
+    test_run("snappy/match-probe-window", test_match_probe_window);
     test_run("snappy/match-ends-at-table-wrap", test_match_ends_at_table_wrap);
     test_run("snappy/multiple-blocks", test_multiple_blocks);
     test_run("snappy/stream-round-trips", test_stream_round_trips);

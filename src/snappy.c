@@ -89,12 +89,15 @@ static char *emit_copy(char *op, size_t offset, size_t len)
         len -= 60;
     }
 
-    if (len < 12 && offset < 2048) {
-        *op++ = (char)(0x01 | ((len - 4) << 2) | ((offset >> 8) << 5));
-        *op++ = (char)(offset & 0xff);
-        return op;
-    }
-    return emit_copy64(op, offset, len);
+    // Both tags carry the low offset byte in the same place. Write the
+    // third byte unconditionally, within the space for a four-byte match.
+    uint8_t short_tag = (uint8_t)(0x01 | ((len - 4) << 2) | ((offset >> 8) << 5));
+    uint8_t long_tag  = (uint8_t)(0x02 | ((len - 1) << 2));
+    bool    two       = len < 12 && offset < 2048;
+    op[0] = (char)(two ? short_tag : long_tag);
+    op[1] = (char)(offset & 0xff);
+    op[2] = (char)(offset >> 8);
+    return op + (two ? 2 : 3);
 }
 
 static constexpr size_t SN_MAX_OFFSET = 65535u;
@@ -124,18 +127,21 @@ static inline size_t match_length(const char *a, const char *b, size_t n, uint64
 {
     size_t i = 4;
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    while (i < SN_SPLIT_AT && n - i >= 12) {
-        uint64_t word = load_u64(a + i);
-        uint64_t diff = word ^ load_u64(b + i);
-        if (diff) {
-            // Shifting either word by at most three bytes leaves five bytes
-            // for the hashes at the mismatch and one byte beyond it.
-            unsigned off = (unsigned)__builtin_ctzll(diff) >> 3;
-            uint64_t hi  = load_u64(a + i + 4);
-            *next = (off < 4 ? word : hi) >> (8 * (off & 3u));
-            return i + off;
+    // Check the whole probe window once. The last overlapping load needs
+    // four more bytes. Short tails go through the bounded scan below.
+    static constexpr size_t probe_end = 4 + 32 * 8;
+    if (n >= probe_end + 4) {
+        for (; i < probe_end; i += 8) {
+            uint64_t word = load_u64(a + i);
+            uint64_t diff = word ^ load_u64(b + i);
+            if (diff) {
+                // Leave five bytes for the hashes at the mismatch and one byte beyond it.
+                unsigned off = (unsigned)__builtin_ctzll(diff) >> 3;
+                uint64_t hi  = load_u64(a + i + 4);
+                *next = (off < 4 ? word : hi) >> (8 * (off & 3u));
+                return i + off;
+            }
         }
-        i += 8;
     }
 #endif
     i += mem_same(a + i, b + i, n - i);
