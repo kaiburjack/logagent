@@ -5051,6 +5051,44 @@ static void scenario_es_a_forbidden_index_seen_first_does_not_hold_the_others(vo
     env_done(&e);
 }
 
+static void start_split_test(env *e)
+{
+    const char *level = g_agent_level;
+    g_agent_level     = "info";
+    env_start_config(e);
+    g_agent_level = level;
+}
+
+// Each refusal halves the request limit. A slow test may run long enough
+// for a successful send to double it again. Only allow another split if
+// the agent logged that increase before the new refusal.
+static void check_split_retry(const env *e, const char *sink, size_t limit)
+{
+    it_lines log      = it_read_lines(e->errlog);
+    size_t   refusals = 0;
+    for (size_t i = 0; i < log.count; i++) {
+        if (strstr(log.line[i], ": requests back up to "))
+            limit++;
+        if (strstr(log.line[i], "was refused as too large")) {
+            refusals++;
+            CHECK(refusals <= limit);
+        }
+    }
+    it_free_lines(&log);
+
+    char               metric[128];
+    unsigned long long value = 0;
+    snprintf(metric, sizeof(metric), "logagent_sink_requests_split_total{sink=\"%s\"}", sink);
+    CHECK(it_metric(e->port, metric, &value));
+    CHECK_U64(value, refusals);
+    snprintf(metric, sizeof(metric), "logagent_sink_dropped_total{sink=\"%s\"}", sink);
+    CHECK(it_metric(e->port, metric, &value));
+    CHECK_U64(value, 0);
+    snprintf(metric, sizeof(metric), "logagent_sink_sent_total{sink=\"%s\"}", sink);
+    CHECK(it_metric(e->port, metric, &value));
+    CHECK_U64(value, 80);
+}
+
 static void scenario_es_halves_a_request_called_too_large(void)
 {
     env e;
@@ -5065,24 +5103,22 @@ static void scenario_es_halves_a_request_called_too_large(void)
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     write_lines(log, 40, "a line that is one of forty in a request something calls too large");
     es_config(&e, port, ES_DEFAULTS);
-    env_start_config(&e);
+    start_split_test(&e);
 
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 40, 20000));
     unsigned long long dropped = 1;
     CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"es\"}", &dropped));
     CHECK_U64(dropped, 0);
-    CHECK(agent_said(&e, "refused as too large", "HTTP 413"));
+    CHECK(agent_said(&e, "was refused as too large", "HTTP 413"));
 
-    size_t refusals = lines_saying(&e, "refused as too large");
+    size_t refusals = lines_saying(&e, "was refused as too large");
     CHECK(refusals >= 1);
     unsigned long long split = 0;
     CHECK(it_metric(e.port, "logagent_sink_requests_split_total{sink=\"es\"}", &split));
     CHECK_U64(split, refusals);
     write_lines(log, 40, "a line that is one of forty in a request something calls too large");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 80, 20000));
-    CHECK_U64(lines_saying(&e, "refused as too large"), refusals);
-    CHECK(it_metric(e.port, "logagent_sink_requests_split_total{sink=\"es\"}", &split));
-    CHECK_U64(split, refusals);
+    check_split_retry(&e, "es", refusals);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -26929,20 +26965,20 @@ static void gcp_halves_a_request_called_too_large(env *e, it_stub *api, unsigned
     it_stub_max_body(api, limit, 413);
     char *log = it_make_container_dir(e->root, "prod", "api-0", UID_A, "app", "0.log");
     write_lines_at_once(log, 40, FORTY_TOO_LARGE);
-    env_start_config(e);
+    start_split_test(e);
 
     CHECK(it_wait_metric(e->port, "logagent_sink_sent_total{sink=\"gcp\"}", 40, 20000));
     unsigned long long dropped = 1, split = 0;
     CHECK(it_metric(e->port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped));
     CHECK_U64(dropped, 0);
-    size_t refusals = lines_saying(e, "refused as too large");
+    size_t refusals = lines_saying(e, "was refused as too large");
     CHECK(refusals >= 2);
     CHECK(it_metric(e->port, "logagent_sink_requests_split_total{sink=\"gcp\"}", &split));
     CHECK_U64(split, refusals);
 
     write_lines_at_once(log, 40, FORTY_TOO_LARGE);
     CHECK(it_wait_metric(e->port, "logagent_sink_sent_total{sink=\"gcp\"}", 80, 20000));
-    CHECK(lines_saying(e, "refused as too large") <= refusals + 1);
+    check_split_retry(e, "gcp", refusals + 1);
     CHECK(it_wait_metric_below(e->port, "logagent_records_live", 1, 5000));
 
     env_stop(e);
@@ -29465,13 +29501,13 @@ static void scenario_otlp_halves_a_request_called_too_large(void)
         otlp_config(&e, port,
                     grpc ? OTLP_DEFAULTS "    compression: none\n    transport: grpc\n"
                          : OTLP_DEFAULTS "    compression: none\n");
-        env_start_config(&e);
+        start_split_test(&e);
 
         CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 40, 20000));
         unsigned long long dropped = 1;
         CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", &dropped));
         CHECK_U64(dropped, 0);
-        size_t refusals = lines_saying(&e, "refused as too large");
+        size_t refusals = lines_saying(&e, "was refused as too large");
         CHECK(refusals >= 1);
         unsigned long long split = 0;
         CHECK(it_metric(e.port, "logagent_sink_requests_split_total{sink=\"otlp\"}", &split));
@@ -29479,7 +29515,7 @@ static void scenario_otlp_halves_a_request_called_too_large(void)
 
         write_lines(log, 40, "a line that is one of forty in a request something calls too large");
         CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 80, 20000));
-        CHECK_U64(lines_saying(&e, "refused as too large"), refusals);
+        check_split_retry(&e, "otlp", refusals);
         CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
 
         env_stop(&e);
