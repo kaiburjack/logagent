@@ -90,6 +90,15 @@ static void test_integers_of_every_length(void)
         { "9223372036854775808", false, 0 },
         { "-9223372036854775808", true, INT64_MIN },
         { "-9223372036854775809", false, 0 },
+        { "18446744073709551615", false, 0 },
+        { "-18446744073709551616", false, 0 },
+        { "18446744073709551617", false, 0 },
+        { "36893488147419103233", false, 0 },
+        { "9999999999999999999999999999999999999999", false, 0 },
+        { "9223372036854775807.0", false, 0 },
+        { "-9223372036854775808E+0", false, 0 },
+        { "-0.0e-000", false, 0 },
+        { "0.00123456789E+03", false, 0 },
         { "1.0", false, 0 },
         { "1e3", false, 0 },
     };
@@ -117,6 +126,26 @@ static void test_integers_of_every_length(void)
         if (EDGE[i].fits)
             CHECK(members[0].val.i == EDGE[i].want);
         CHECK_MEM(members[0].val.s, members[0].val.len, EDGE[i].text);
+    }
+
+    static const char *const BAD[] = {
+        "-", "00", "-01.2", "0.", "1.e7", "1.2.3", "1.2E", "1.2e+", "1.2E-",
+        "1e+-1", "-0e1e2", "9223372036854775807.", "-9223372036854775808E+",
+        "18446744073709551616.00e-", "18446744073709551617e3.5",
+    };
+    for (size_t i = 0; i < _Countof(BAD); i++) {
+        CHECK(parse(BAD[i]) == nullptr);
+        char input[64];
+        snprintf(input, sizeof(input), "{\"n\":%s}", BAD[i]);
+        for (unsigned cached = 0; cached < 2; cached++) {
+            json_scan sc;
+            json_scan_member members[2];
+            uint32_t count, matched;
+            CHECK(json_scan_begin(&sc, &g_arena, input, strlen(input)));
+            int rc = cached ? json_scan_prefixed(&sc, members, 2, &count, &prefix, 1, &matched)
+                            : json_scan_batch(&sc, members, 2, &count);
+            CHECK(rc < 0);
+        }
     }
 }
 

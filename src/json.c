@@ -296,98 +296,87 @@ static bool parse_string_rest(jparser *p, size_t start, size_t probe, size_t pst
     return decode_escaped(p, start, probe, out, out_len);
 }
 
-static bool int_from_span(const char *s, size_t n, int64_t *out)
+// The integer part has already been scanned. Return the next offset,
+// or zero for an incomplete fraction or exponent. Keep this path out
+// of the common short integer loop.
+[[gnu::noinline]] static size_t number_tail(const json_scan *sc, size_t at, size_t q,
+                                            uint64_t whole, json_scalar *out)
 {
-    size_t i   = 0;
-    bool   neg = false;
-
-    if (i < n && s[i] == '-') {
-        neg = true;
-        i++;
+    const char *s   = sc->s;
+    size_t      len = sc->len;
+    size_t      end = q;
+    if (q < len && s[q] == '.') {
+        size_t first = ++q;
+        while (q < len && (unsigned)(s[q] - '0') < 10)
+            q++;
+        if (q == first)
+            return 0;
     }
-    if (i >= n)
-        return false;
-
-    uint64_t v = 0;
-    for (; i < n; i++) {
-        if (s[i] < '0' || s[i] > '9')
-            return false;
-        uint64_t d = (uint64_t)(s[i] - '0');
-        if (v > (UINT64_MAX - d) / 10)
-            return false;
-        v = v * 10 + d;
-    }
-
-    if (neg) {
-        if (v > (uint64_t)INT64_MAX + 1u)
-            return false;
-        *out = v == (uint64_t)INT64_MAX + 1u ? INT64_MIN : -(int64_t)v;
-    } else {
-        if (v > (uint64_t)INT64_MAX)
-            return false;
-        *out = (int64_t)v;
-    }
-    return true;
-}
-
-static bool scan_number(jparser *p, json_scalar *out)
-{
-    size_t start = p->i;
-    bool   neg   = false;
-    if (p->i < p->len && p->s[p->i] == '-') {
-        neg = true;
-        p->i++;
-    }
-
-    if (p->i >= p->len || p->s[p->i] < '0' || p->s[p->i] > '9')
-        return false;
-    uint64_t whole  = 0;
-    size_t   digits = p->i;
-    if (p->s[p->i] == '0')
-        p->i++;
-    else
-        while (p->i < p->len && p->s[p->i] >= '0' && p->s[p->i] <= '9')
-            whole = whole * 10 + (uint64_t)(p->s[p->i++] - '0');
-    digits = p->i - digits;
-
-    bool is_int = true;
-    if (p->i < p->len && p->s[p->i] == '.') {
-        is_int = false;
-        p->i++;
-        if (p->i >= p->len || p->s[p->i] < '0' || p->s[p->i] > '9')
-            return false;
-        while (p->i < p->len && p->s[p->i] >= '0' && p->s[p->i] <= '9')
-            p->i++;
-    }
-    if (p->i < p->len && (p->s[p->i] == 'e' || p->s[p->i] == 'E')) {
-        is_int = false;
-        p->i++;
-        if (p->i < p->len && (p->s[p->i] == '+' || p->s[p->i] == '-'))
-            p->i++;
-        if (p->i >= p->len || p->s[p->i] < '0' || p->s[p->i] > '9')
-            return false;
-        while (p->i < p->len && p->s[p->i] >= '0' && p->s[p->i] <= '9')
-            p->i++;
+    if (q < len && (s[q] == 'e' || s[q] == 'E')) {
+        q++;
+        if (q < len && (s[q] == '+' || s[q] == '-'))
+            q++;
+        size_t first = q;
+        while (q < len && (unsigned)(s[q] - '0') < 10)
+            q++;
+        if (q == first)
+            return 0;
     }
 
     out->kind   = JSON_NUMBER;
-    out->s      = p->s + start;
-    out->len    = p->i - start;
-    out->nested = nullptr;
+    out->s      = s + at;
+    out->len    = q - at;
     out->i      = 0;
-    if (is_int && digits <= 18) {
-        out->i      = neg ? -(int64_t)whole : (int64_t)whole;
+    out->is_int = false;
+    // All 19-digit magnitudes fit in uint64_t. A longer integer
+    // cannot fit in int64_t, so its wrapped accumulator is never used.
+    bool neg = s[at] == '-';
+    if (q == end && q - at - neg == 19 && whole <= (uint64_t)INT64_MAX + neg) {
+        out->i      = whole > INT64_MAX ? INT64_MIN : neg ? -(int64_t)whole : (int64_t)whole;
         out->is_int = true;
-    } else {
-        out->is_int = is_int && int_from_span(out->s, out->len, &out->i);
     }
+    return q;
+}
+
+static inline __attribute__((always_inline)) bool scan_number_at(json_scan *sc, size_t at,
+                                                                 json_scalar *out, size_t *next)
+{
+    const char *s   = sc->s;
+    size_t      len = sc->len;
+    bool        neg = s[at] == '-';
+    size_t      q   = at + neg;
+    if (q >= len)
+        return false;
+    size_t   start = q;
+    uint64_t whole = (unsigned char)(s[q++] - '0');
+    if (whole > 9)
+        return false;
+    if (whole) {
+        while (q < len) {
+            unsigned digit = (unsigned char)(s[q] - '0');
+            if (digit > 9)
+                break;
+            whole = whole * 10 + digit;
+            q++;
+        }
+    }
+    if (q - start > 18 || (q < len && (s[q] == '.' || s[q] == 'e' || s[q] == 'E'))) {
+        *next = number_tail(sc, at, q, whole, out);
+        return *next != 0;
+    }
+    out->kind   = JSON_NUMBER;
+    out->s      = s + at;
+    out->len    = q - at;
+    out->is_int = true;
+    out->i      = neg ? -(int64_t)whole : (int64_t)whole;
+    *next       = q;
     return true;
 }
 
 static json_value *parse_number(jparser *p)
 {
     json_scalar n;
-    if (!scan_number(p, &n))
+    if (!scan_number_at(p, p->i, &n, &p->i))
         return nullptr;
     json_value *v = value_new(p, JSON_NUMBER);
     if (!v)
@@ -652,44 +641,6 @@ static inline __attribute__((always_inline)) bool scan_string(json_scan *sc, siz
         *next = sc->i;
         return true;
     }
-}
-
-static inline __attribute__((always_inline)) bool scan_number_at(json_scan *sc, size_t at,
-                                                                 json_scalar *out, size_t *next)
-{
-    const char *s   = sc->s;
-    size_t      len = sc->len;
-    bool        neg = s[at] == '-';
-    size_t      q   = at + neg;
-    if (q >= len)
-        return false;
-    size_t   start = q;
-    uint64_t whole = (unsigned char)(s[q++] - '0');
-    if (whole > 9)
-        return false;
-    if (whole) {
-        while (q < len) {
-            unsigned digit = (unsigned char)(s[q] - '0');
-            if (digit > 9)
-                break;
-            whole = whole * 10 + digit;
-            q++;
-        }
-    }
-    if (q - start > 18 || (q < len && (s[q] == '.' || s[q] == 'e' || s[q] == 'E'))) {
-        sc->i = at;
-        if (!scan_number(sc, out))
-            return false;
-        *next = sc->i;
-        return true;
-    }
-    out->kind   = JSON_NUMBER;
-    out->s      = s + at;
-    out->len    = q - at;
-    out->is_int = true;
-    out->i      = neg ? -(int64_t)whole : (int64_t)whole;
-    *next       = q;
-    return true;
 }
 
 static inline size_t blanks(const char *s, size_t len, size_t i)

@@ -1,5 +1,6 @@
 #include "parse.h"
 
+#include <float.h>
 #include <string.h>
 
 #include "json.h"
@@ -27,6 +28,57 @@ void parse_config_defaults(json_parse_config *cfg)
     cfg->max_line_bytes  = 64u * 1024u;
 }
 
+// Fractional Unix timestamps commonly carry up to nine decimal places.
+// Preserve the original conversion to double before applying the unit
+// multiplier. Rounding the decimal directly to nanoseconds would change
+// timestamps near a binary rounding boundary.
+static double short_decimal(const char *s, size_t n)
+{
+#if FLT_RADIX == 2 && DBL_MANT_DIG == 53
+    // At most 19 digits and a point. Both the combined magnitude and
+    // the power of ten then fit exactly in their integer types.
+    if (n < 3 || n > 20)
+        goto slow;
+    size_t   k = 0;
+    uint64_t whole = 0;
+    while (k + 1 < n && (unsigned)(s[k] - '0') < 10) {
+        whole = whole * 10 + (unsigned)(s[k] - '0');
+        k++;
+    }
+    if (!k || k + 1 >= n || s[k] != '.' || n - k - 1 > 9)
+        goto slow;
+
+    uint32_t fraction = 0, scale = 1;
+    while (++k < n) {
+        unsigned d = (unsigned)(s[k] - '0');
+        if (d > 9)
+            goto slow;
+        fraction = fraction * 10 + d;
+        scale *= 10;
+    }
+    uint64_t value = whole * scale + fraction;
+    if (value <= (UINT64_C(1) << 53))
+        return (double)value / (double)scale;
+
+    // Scale to a 53-bit significand and round the fractional part once,
+    // to nearest with ties to even. Limit the shift so the intermediate
+    // product fits even for a nine-digit fraction.
+    if (whole && whole < (UINT64_C(1) << 52)) {
+        unsigned shift = (unsigned)__builtin_clzll(whole) - 11;
+        if (shift <= 33) {
+            uint64_t num   = (uint64_t)fraction << shift;
+            uint64_t sig   = (whole << shift) + num / scale;
+            uint64_t twice = (num % scale) * 2;
+            if (twice > scale || (twice == scale && (sig & 1)))
+                sig++;
+            return (double)sig / (double)(UINT64_C(1) << shift);
+        }
+    }
+slow:
+#endif
+    return json_number_text_double(s, n);
+}
+
 static bool ts_from_number(const json_scalar *v, uint64_t *out_ns)
 {
     if (v->is_int) {
@@ -51,7 +103,7 @@ static bool ts_from_number(const json_scalar *v, uint64_t *out_ns)
         return true;
     }
 
-    double d = json_number_text_double(v->s, v->len);
+    double d = short_decimal(v->s, v->len);
     if (!(d > 0))
         return false;
 

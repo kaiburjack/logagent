@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "parse.h"
@@ -189,6 +190,55 @@ static void test_numeric_timestamps(void)
 
     CHECK(run("{\"ts\":1.9e19}", &pl));
     CHECK(!pl.has_ts);
+}
+
+static void check_decimal_timestamp(const char *text)
+{
+    // Keep the old conversion as an independent oracle. A one-bit
+    // difference can move a timestamp by hundreds of nanoseconds.
+    double d = strtod(text, nullptr);
+    double ns = d < 1e11 ? d * 1e9 : d < 1e14 ? d * 1e6 : d < 1e17 ? d * 1e3 : d;
+    // Both the scanner and the cached layout ignore a zero timestamp.
+    bool valid = ns >= 1 && ns < 18446744073709551616.0;
+    char line[128];
+    snprintf(line, sizeof(line), "{\"ts\":%s,\"msg\":\"event\"}", text);
+    parsed_line pl;
+    CHECK(run(line, &pl));
+    if (pl.has_ts != valid)
+        test_failf(__FILE__, __LINE__, "unexpected timestamp presence for %s", text);
+    if (valid)
+        CHECK_U64(pl.ts_ns, (uint64_t)ns);
+}
+
+static void test_fractional_timestamps(void)
+{
+    setup();
+    static const char *const CASES[] = {
+        "0.0", "-0.0", "-1.2345", "0.000000001", "0.0000000001", "1.25e+9",
+        "1.234567890123456789e9", "1755766800.123456789", "1755766800.999999999",
+        "9007199.254740991", "9007199.254740992", "9007199.254740993",
+        "9999999999.999999999", "18446744073.7095516", "18446744073.709552",
+        "1755766800123.123456", "1755766800123456.789", "1755766800123456789.0",
+        "4503599627370495.25", "4503599627370495.75", "4503599627370496.5",
+        "9007199254740991.5", "999999999999999999.9", "18446744073709551616",
+    };
+    for (size_t i = 0; i < _Countof(CASES); i++)
+        check_decimal_timestamp(CASES[i]);
+
+    // Vary the precision either side of powers of two, where the
+    // spacing between adjacent floating-point values changes.
+    for (unsigned bit = 23; bit <= 52; bit++) {
+        for (int delta = -1; delta <= 1; delta++) {
+            long long whole = (1LL << bit) + delta;
+            for (int digits = 1; digits <= 9; digits++) {
+                char text[64];
+                snprintf(text, sizeof(text), "%lld.%.*s", whole, digits, "123456789");
+                check_decimal_timestamp(text);
+                snprintf(text, sizeof(text), "%lld.%.*s", whole, digits, "999999999");
+                check_decimal_timestamp(text);
+            }
+        }
+    }
 }
 
 static void test_numeric_timestamp_overflow(void)
@@ -943,6 +993,7 @@ void suite_parse(void)
     test_run("parse/names-the-member-the-time-came-from", test_names_the_member_the_time_came_from);
     test_run("parse/key-priority", test_key_priority);
     test_run("parse/numeric-timestamps", test_numeric_timestamps);
+    test_run("parse/fractional-timestamps", test_fractional_timestamps);
     test_run("parse/numeric-timestamp-overflow", test_numeric_timestamp_overflow);
     test_run("parse/severity-spellings", test_severity_spellings);
     test_run("parse/field-lifting", test_field_lifting);
