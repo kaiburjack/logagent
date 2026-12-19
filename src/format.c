@@ -416,10 +416,13 @@ static bool bind_time(pat_builder *b, yaml_node *n, const pattern *p, time_spec 
         out->layout = true;
     }
     yaml_node *fallback = yaml_map_get(n, "default");
-    if (fallback && !is(fallback, "cri") &&
-        (fallback->kind != YAML_SCALAR ||
-         !parse_ts_from_text(fallback->u.scalar.s, fallback->u.scalar.len, &out->fallback) ||
-         !out->fallback))
+    // Keeping the CRI instant satisfies a required time just like a
+    // literal default. It needs no timestamp override at runtime.
+    if (is(fallback, "cri"))
+        out->from.required = false;
+    else if (fallback && (fallback->kind != YAML_SCALAR ||
+                          !parse_ts_from_text(fallback->u.scalar.s, fallback->u.scalar.len,
+                                              &out->fallback) || !out->fallback))
         return pat_error(b, fallback, "time default must be cri or a timestamp");
     return pat_done(b, n);
 }

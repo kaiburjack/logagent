@@ -112,7 +112,9 @@ preference unchanged. The default is `prefer: ordered`.
 - **Time** accepts a checked timestamp capture or a textual value with
   `layout: auto`, `rfc3339`, `unix`, `unix_ms`, `unix_us` or `unix_ns`.
   Checked custom date layouts belong in the scan. A clock without a usable
-  date and zone leaves the CRI instant in place. If a consumed timestamp
+  date and zone leaves the CRI instant in place. Use `default: cri` to accept
+  that instant even for a required time when all sources fail conversion.
+  If a consumed timestamp
   falls outside the configured plausibility window, the pipeline restores
   its field unless a named projection has already supplied that key.
 - **Severity** accepts a fixed level, a capture, or a `from` selection.

@@ -1160,6 +1160,10 @@ static void restore_time_field(parsed_line *pl, const json_parse_config *cfg)
         return;
     }
 
+    // The verified names and value lengths describe the projection before
+    // restoring the timestamp. Neither a replacement nor an append can
+    // reuse that projection for this event.
+    pl->layout_id = 0;
     for (uint32_t i = 0; i < pl->field_count; i++) {
         log_field *f = &pl->fields[i];
         if (f->key_len == pl->ts_key_len && memcmp(f->key, pl->ts_key, f->key_len) == 0) {
@@ -1177,6 +1181,7 @@ static void restore_time_field(parsed_line *pl, const json_parse_config *cfg)
                                                  .key_len = pl->ts_key_len,
                                                  .val     = pl->ts_val,
                                                  .val_len = pl->ts_val_len };
+    pl->key_bloom |= key_bloom_bit(pl->ts_key, pl->ts_key_len);
     pl->keys_plain = false;
 }
 

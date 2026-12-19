@@ -357,6 +357,45 @@ static void test_lists_and_required_values(void)
     teardown(&f);
 }
 
+static void test_required_time_defaults(void)
+{
+    fixture f;
+    compile(&f, PAIRS
+        "  custom:\n"
+        "    rules:\n"
+        "      - pattern: pairs\n"
+        "        emit:\n"
+        "          time: {from: [kv.ts, kv.at], consume: true, required: true, default: cri}\n"
+        "          message: kv.msg\n"
+        "          fields: {from: kv}\n"
+        "    fallback: raw\n"
+        "  strict:\n"
+        "    rules: [{pattern: pairs, emit: {time: {from: kv.ts, required: true}}}]\n"
+        "    fallback: raw\n"
+        "  fixed:\n"
+        "    rules: [{pattern: pairs, emit: {time: {from: kv.ts, required: true, default: 42}}}]\n"
+        "    fallback: raw\n");
+    const char *rows[] = { "msg=ok id=9", "msg=ok ts=bad" };
+    for (size_t i = 0; i < _Countof(rows); i++) {
+        CHECK(run(&f, rows[i]));
+        CHECK(!f.out.has_ts && !f.out.ts_key);
+        CHECK_MEM(f.out.msg, f.out.msg_len, "ok");
+        CHECK_U64(f.out.field_count, 2);
+        field(&f, 1, i ? "ts" : "id", i ? "bad" : "9");
+    }
+    CHECK(run(&f, "msg=ok ts=bad at=12"));
+    CHECK(f.out.has_ts && f.out.ts_ns == UINT64_C(12000000000));
+    CHECK_U64(f.out.field_count, 2);
+    field(&f, 1, "ts", "bad");
+    select_format(&f, "strict");
+    CHECK(!run(&f, rows[0]));
+    CHECK(!run(&f, rows[1]));
+    select_format(&f, "fixed");
+    CHECK(run(&f, rows[1]));
+    CHECK(f.out.has_ts && f.out.ts_ns == UINT64_C(42000000000));
+    teardown(&f);
+}
+
 static void test_duplicates_and_caps(void)
 {
     fixture f;
@@ -1329,6 +1368,7 @@ void suite_format(void)
     test_run("format/explicit-json-and-inference", test_explicit_json_and_inference);
     test_run("format/preference-and-includes", test_preference_and_includes);
     test_run("format/lists-and-required-values", test_lists_and_required_values);
+    test_run("format/required-time-defaults", test_required_time_defaults);
     test_run("format/duplicates-and-caps", test_duplicates_and_caps);
     test_run("format/raw-field-coverage", test_raw_field_coverage);
     test_run("format/detail-scratch", test_detail_scratch);

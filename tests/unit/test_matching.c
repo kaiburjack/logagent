@@ -1307,6 +1307,37 @@ static void test_logconfig_rebinds_multiline_limits(void)
     config_logconfig_free(doc);
 }
 
+static void test_restored_time_field_layout(void)
+{
+    rig r;
+    if (!rig_up(&r, "parse: {json: {enabled: true}}\n", nullptr))
+        return;
+    source src = { .pod = ID };
+    const char *line = "{\"time\":1780000000,\"msg\":\"ok\",\"x\":1}";
+    const uint64_t stamp = UINT64_C(1780000000000000000);
+    entry e = { .src = &src, .msg = line, .msg_len = strlen(line) };
+    for (unsigned i = 0; i < 6; i++) {
+        // Only the CRI instant changes. The same cached JSON columns can
+        // cause a different field list when the timestamp is restored.
+        bool restore = i == 0 || i == 3 || i == 4;
+        e.ts_ns = restore ? stamp + UINT64_C(86400000000001) : stamp + 1;
+        parsed_line pl;
+        CHECK_U64(pipeline_preview(r.pipe, &e, &pl), restore ? e.ts_ns : stamp);
+        CHECK(pl.has_ts && pl.matched && !pl.lift_incomplete);
+        CHECK_U64(pl.field_count, restore ? 2 : 1);
+        CHECK(parsed_line_has_key(&pl, "time", 4, key_bloom_bit("time", 4)) == restore);
+        if (restore) {
+            CHECK_U64(pl.layout_id, 0);
+            if (pl.field_count == 2)
+                CHECK_MEM(pl.fields[1].val, pl.fields[1].val_len, "1780000000");
+        } else {
+            CHECK(pl.layout_id != 0);
+            CHECK_U64(pl.json_value_bytes, 1);
+        }
+    }
+    rig_down(&r);
+}
+
 static void test_restored_time_field_key_limit(void)
 {
     for (unsigned len = PARSE_MAX_KEY_BYTES; len <= PARSE_MAX_KEY_BYTES + 1; len++) {
@@ -1834,6 +1865,7 @@ void suite_matching(void)
     test_run("matching/json-fields-survive-changes", test_json_fields_survive_changes);
     test_run("matching/logconfig-rebinds-multiline-limits", test_logconfig_rebinds_multiline_limits);
     test_run("matching/custom-selector-precedence", test_custom_selector_precedence);
+    test_run("matching/restored-time-field-layout", test_restored_time_field_layout);
     test_run("matching/restored-time-field-key-limit", test_restored_time_field_key_limit);
     test_run("matching/rejected-entries-keep-preference",
              test_rejected_entries_keep_parser_preference);
