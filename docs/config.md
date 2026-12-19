@@ -4454,9 +4454,18 @@ number shows whether a change was worth making:
 rate(logagent_cpu_ms_total[5m]) / rate(logagent_records_emitted_total[5m])
 ```
 
-The container runtime already reports CPU for the whole container. These
-counters cover the process, beside the record counters they are divided by,
-with no second scrape target to join.
+At each scrape, logagent reads its own Linux process clock with
+`clock_gettime(CLOCK_PROCESS_CPUTIME_ID)`. This counts user and system CPU time
+across the process's threads. It excludes other processes in the container.
+No extra exporter, Metrics Server or hardware performance counter is needed.
+
+The rate of `logagent_cpu_ms_total` is already in millicores (mCPU). Using
+10 milliseconds of CPU per second means 10 mCPU, or 1% of one core. Take
+the rate before summing so a process restart resets only its own counter.
+
+```promql
+sum by (node, role) (rate(logagent_cpu_ms_total[5m]))
+```
 
 **Instructions are the one to compare.** CPU time changes with the clock
 speed: a busy neighbour, a thermal cap, another instance type. Two
@@ -5015,8 +5024,8 @@ about their pods, because a pod cache has no room or the apiserver no longer has
 | | `logconfig`: the agents are older than the control plane | finish the rollout |
 | `LogagentMetricsIncomplete` | the metrics registry is full | turn `enrich.workload_metrics` off on nodes with very many containers |
 
-*logagent operations* is the dashboard to keep open: one screen of twelve numbers, three charts
-and a table. It shows what the agents read and each sink delivered, what was lost, and how late
+*logagent operations* fits thirteen numbers, three charts and a table on one screen.
+It shows what the agents read and each sink delivered, what was lost, and how late
 and how far behind the agents are. It also shows how many agents are unwell, have an old view of
 the cluster, have trouble with files, or run a configuration that is not applied. Both
 dashboards show deliveries per sink and never sum them: a line routed to three sinks is
@@ -5024,11 +5033,13 @@ delivered three times. A number is green when all is well, and amber or red on t
 conditions, mostly without their wait. Its description says what it counts and which alerts are
 its own. Every alert's condition is behind one of the numbers, so the screen shows problems even
 where no rules are loaded. The table at the bottom lists firing alerts, but only where the rules
-are loaded into the Prometheus the dashboard reads.
+are loaded into the Prometheus the dashboard reads. *CPU, top agent* shows the busiest
+agent on the selected nodes. It has no alert threshold.
 
 *logagent* is the dashboard to go to next: every metric the agent has, in rows by subject. Each
 panel's description says what it means and what to do. The two link to each other and keep the
-time range and the selected node.
+time range and the selected node. *CPU usage* totals millicores by role. *CPU usage
+by node* under *CPU and the event loop* shows how the work is distributed over time.
 
 ## Testing a parser locally
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import sys
+from pathlib import Path
 
 DASHBOARD = sys.argv[1] if len(sys.argv) > 1 else 'charts/logagent/files/dashboards/logagent-operations.json'
 RULES = '../../../charts/logagent/files/prometheus-rules.yaml'
@@ -296,6 +297,32 @@ def block(text, indent):
     return ''.join(' ' * indent + line + '\n' for line in text.split('\n'))
 
 
+def cpu_tests(out, operations):
+    detail = json.loads(Path(DASHBOARD).with_name('logagent.json').read_text())
+    panels = {p['title']: p for p in operations['panels'] + detail['panels']}
+    out.append('  # CPU in millicores. Agent a restarts and the control plane uses more than either agent.\n'
+               '  - interval: 40s\n    input_series:\n')
+    for pod, values in [('a', '1000 1400 400 800'), ('b', '0+800x3'), ('c', '0+1600x3')]:
+        out.append("      - series: '%s'\n        values: '%s'\n" % (s('logagent_cpu_ms_total', pod), values))
+    out.append('    promql_expr_test:\n')
+    agent, cp = 'role="agent"', 'role="control_plane"'
+    for name, node, samples in [
+            ('CPU usage', '.*', [(agent, 30), (cp, 40)]),
+            ('CPU usage', 'n2', [(agent, 20)]),
+            ('CPU usage by node', '.*', [(PODS['a'], 10), (PODS['b'], 20), (PODS['c'], 40)]),
+            ('CPU usage by node', 'n1', [(PODS['a'], 10), (PODS['c'], 40)]),
+            ('CPU, top agent', '.*', [('', 20)]),
+            ('CPU, top agent', 'n1', [('', 10)])]:
+        panel = panels[name]
+        if panel['fieldConfig']['defaults']['unit'] != 'suffix:mCPU':
+            sys.exit('%s: expected millicores' % name)
+        expr = grafana(panel['targets'][0]['expr'].replace('$node', node))
+        out.append('      # %s\n      - expr: |\n%s        eval_time: 2m\n        exp_samples:\n'
+                   % (name, block(expr, 10)))
+        for labels, value in samples:
+            out.append("          - labels: '{%s}'\n            value: %d\n" % (labels, value))
+
+
 def main():
     dashboard = json.load(open(DASHBOARD))
     tiles = numbers(dashboard)
@@ -356,6 +383,7 @@ def main():
     every = set(line.split('Logagent', 1)[1] for line in rules.split('\n') if '- alert: Logagent' in line)
     if every - covered:
         sys.exit('alerts with no case here: %s' % ', '.join(sorted(every - covered)))
+    cpu_tests(out, dashboard)
     sys.stdout.write(''.join(out))
 
 
