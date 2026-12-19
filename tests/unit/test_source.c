@@ -2345,6 +2345,114 @@ done:
     source_release(s);
 }
 
+// Fill the names buffer to either side of the points where one or two
+// more full prefixes would fit. A reload can detach the table before the
+// oldest messages are read, and a third prefix can arrive at any time.
+static void test_record_interleaved_prefixes(void)
+{
+    static const unsigned USED[] = { 399, 400, 401, 455, 456, 457, 511, 512 };
+    static const char *const WORKERS[] = { "worker-blue-0001", "worker-gold-0001" };
+    static const struct {
+        unsigned kind;
+        size_t   len;
+    } EVENTS[] = {
+        { 0, 80 }, { 1, 80 }, { 1, 80 }, { 0, 80 }, { 2, 80 }, { 1, 80 },
+        { 3, 23 }, { 0, 80 }, { 1, 80 }, { 2, 55 }, { 0, 56 }, { 3, 80 },
+    };
+    uint64_t before = record_live_bytes();
+    source *s = make_source(32);
+    s->ring_head = s->ring_tail = RECORD_WIDE_SEQ - 4;
+    record_keys *keys = nullptr;
+    char name[240], other[254], tail[16], msg[80];
+    memset(name, 'a', sizeof(name));
+    memset(other, 'b', sizeof(other));
+    log_field fields[] = {
+        { name, 0, nullptr, 16 },
+        { other, sizeof(other), tail, sizeof(tail) },
+    };
+    record_spec spec = { .src = s, .msg = msg, .allow_compact = true,
+                         .fields = fields, .field_count = _Countof(fields) };
+    uint64_t offset = 0;
+    for (unsigned k = 0; k < _Countof(USED); k++) {
+        fields[0].key_len = USED[k] - (sizeof(other) + sizeof(tail) + 2);
+        memset(tail, (int)('a' + k), sizeof(tail));
+        record *rows[_Countof(EVENTS) * _Countof(WORKERS)] = { 0 };
+        char want[_Countof(rows)][sizeof(msg)];
+        for (unsigned i = 0; i < _Countof(rows); i++) {
+            unsigned event = i / _Countof(WORKERS), worker = i % _Countof(WORKERS);
+            fields[0].val = WORKERS[worker];
+            memset(msg, (int)('0' + k), sizeof(msg));
+            msg[16] = (char)EVENTS[event].kind;
+            msg[55] = (char)(worker + 128);
+            msg[56] = (char)i;
+            spec.msg_len = EVENTS[event].len;
+            spec.end_offset = ++offset;
+            spec.line_count = 1 + i % 3;
+            memcpy(want[i], msg, sizeof(msg));
+            CHECK(source_track(s, offset, &spec.seq));
+            rows[i] = record_new_cached(&spec, &keys);
+            CHECK(rows[i] && rows[i]->shared_tail && record_indexed(rows[i]));
+            if (rows[i] && event == 2) {
+                // The first variant shares only the first 16 bytes.
+                // Its repeat uses a full second prefix if it fits.
+                bool fits = USED[k] + (worker + 1) * RECORD_PREFIX <= 512;
+                size_t saved = fits ? RECORD_PREFIX : 16;
+                CHECK_U64(record_prefix_len(rows[i]), saved);
+                CHECK_U64(rows[i]->msg_len, spec.msg_len - saved);
+            }
+        }
+        memset(msg, '?', sizeof(msg));
+        // Alternate between cache reuse and detaching a still-live cache.
+        if (k % 2) {
+            record_keys_release(keys);
+            keys = nullptr;
+        }
+        for (unsigned j = _Countof(rows); j; j--) {
+            unsigned i = j - 1;
+            record *r = rows[i];
+            if (!r)
+                continue;
+            size_t len = EVENTS[i / _Countof(WORKERS)].len;
+            CHECK_U64(record_message_len(r), len);
+            char copy[sizeof(msg) + 1];
+            memset(copy, '?', sizeof(copy));
+            record_write_message(copy, r);
+            CHECK(!memcmp(copy, want[i], len) && copy[len] == '?');
+            char id[RECORD_ID_SUFFIX_MAX + 1] = { 0 };
+            record_write_id_suffix(id, r);
+            record_ref(r);
+            CHECK(record_for_handoff(r) == nullptr);
+            record_release(r);
+            record *full = record_for_handoff(r);
+            CHECK(full != nullptr);
+            if (full)
+                r = full;
+            CHECK_U64(r->msg_len, len);
+            CHECK(r->msg_len == len && !memcmp(r->msg, want[i], len));
+            CHECK_U64(record_origin_of(r).end_offset, offset - _Countof(rows) + j);
+            CHECK_U64(record_origin_of(r).line_count, 1 + i % 3);
+            char after[RECORD_ID_SUFFIX_MAX + 1] = { 0 };
+            record_write_id_suffix(after, r);
+            CHECK_STR(after, id);
+            record_field_iter it;
+            log_field f;
+            record_fields_begin(r, &it);
+            CHECK(record_field_next(&it, &f) && f.key_len == fields[0].key_len &&
+                  !memcmp(f.key, name, f.key_len) && f.val_len == 16 &&
+                  !memcmp(f.val, WORKERS[i % _Countof(WORKERS)], 16));
+            CHECK(record_field_next(&it, &f) && f.key_len == sizeof(other) &&
+                  !memcmp(f.key, other, sizeof(other)) && f.val_len == sizeof(tail) &&
+                  !memcmp(f.val, tail, sizeof(tail)));
+            CHECK(!record_field_next(&it, &f));
+            record_release(r);
+        }
+        CHECK_U64(s->safe_offset, offset);
+        CHECK_U64(record_live_bytes(), before);
+    }
+    record_keys_release(keys);
+    source_release(s);
+}
+
 static void test_record_rows_with_short_last_values(void)
 {
     uint64_t     before = record_live_bytes();
@@ -2826,6 +2934,7 @@ void suite_source(void)
     test_run("record/shared-value-rows", test_record_shared_value_rows);
     test_run("record/short-values", test_record_short_values);
     test_run("record/variable-prefix", test_record_variable_prefix);
+    test_run("record/interleaved-prefixes", test_record_interleaved_prefixes);
     test_run("record/rows-with-short-last-values", test_record_rows_with_short_last_values);
     test_run("record/shared-table-limit", test_record_shared_table_limit);
     test_run("record/shared-keys-with-wide-value", test_record_shared_keys_with_a_wide_value);

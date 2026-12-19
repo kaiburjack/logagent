@@ -189,6 +189,7 @@ struct record_keys {
     uint8_t       row_misses;
     uint8_t       row_min;
     bool          sampled;
+    uint8_t       alternates;
     uint32_t      columns;
     char          names[512];
     record_value_row rows[RECORD_ROWS];
@@ -443,6 +444,7 @@ static bool share_tail(record_keys *keys, const log_field *last)
         keys->row_min    = 6;
         keys->sampled    = false;
         keys->columns    = 0;
+        keys->alternates = 0;
         memset(keys->prefix_len, 0, sizeof(keys->prefix_len));
         if (last->val_len < MIN_SHARED_TAIL || last->val_len > sizeof(keys->names) - used) {
             keys->tail_len = 0;
@@ -604,17 +606,59 @@ static void store_columns(char *p, const record_spec *spec, uint32_t columns, si
     return -1;
 }
 
-// A row's prefix stays immutable until the last record using this table drains.
-static size_t share_prefix(record_keys *keys, unsigned row, const char *msg, size_t len)
+// Store additional full-length prefixes from the end of the names buffer.
+// This leaves every value row available for distinct sets of fields.
+static char *extra_prefix(record_keys *keys, size_t slot)
+{
+    return keys->names + sizeof(keys->names) - slot * RECORD_PREFIX;
+}
+
+// prefix_len starts as a byte count. For a full prefix, add the one-based
+// slot of the second prefix. The high bit stops probes on further changes
+// without invalidating the slot referenced by earlier records.
+static constexpr unsigned PREFIX_NO_PROBE = 0x80;
+static_assert(RECORD_PREFIX + sizeof(((record_keys *)0)->names) / RECORD_PREFIX < PREFIX_NO_PROBE);
+static_assert(MIN_PREFIX == 16 && RECORD_PREFIX == 56);
+
+static bool alternate_prefix(record_keys *keys, unsigned row, const char *msg, size_t saved)
+{
+    if (saved > RECORD_PREFIX) {
+        const char *alt = extra_prefix(keys, saved - RECORD_PREFIX);
+        if (!memcmp(alt, msg, RECORD_PREFIX))
+            return true;
+        keys->prefix_len[row] |= PREFIX_NO_PROBE;
+    } else {
+        size_t slot = (size_t)keys->alternates + 1;
+        size_t used = (size_t)keys->bytes + keys->count + keys->tail_len;
+        if (used + slot * RECORD_PREFIX <= sizeof(keys->names)) {
+            memcpy(extra_prefix(keys, slot), msg, RECORD_PREFIX);
+            keys->prefix_len[row] = (uint8_t)(RECORD_PREFIX + slot);
+            keys->alternates = (uint8_t)slot;
+        } else
+            keys->prefix_len[row] |= PREFIX_NO_PROBE;
+    }
+    return false;
+}
+
+[[gnu::always_inline]] static inline unsigned share_prefix(record_keys *keys, unsigned row,
+                                                           const char *msg, size_t len)
 {
     record_value_row *values = &keys->rows[row];
-    char      *prefix = values->data + values->len;
-    size_t     saved  = keys->prefix_len[row];
+    char             *prefix = values->data + values->len;
+    size_t            saved  = keys->prefix_len[row];
     if (saved) {
-        if (saved == RECORD_PREFIX && len >= RECORD_PREFIX && !memcmp(prefix, msg, RECORD_PREFIX))
-            return RECORD_PREFIX;
-        size_t same = mem_same(prefix, msg, len < saved ? len : saved);
-        return same >= MIN_PREFIX ? same & ~(size_t)7 : 0;
+        if (memcmp(prefix, msg, MIN_PREFIX) != 0)
+            return 0;
+        size_t cap = len < saved ? len : saved;
+        if (cap > RECORD_PREFIX)
+            cap = RECORD_PREFIX;
+        size_t same = MIN_PREFIX;
+        while (same + 8 <= cap && load_u64(prefix + same) == load_u64(msg + same))
+            same += 8;
+        if (same < RECORD_PREFIX && cap == RECORD_PREFIX && saved < PREFIX_NO_PROBE &&
+            alternate_prefix(keys, row, msg, saved))
+            return RECORD_ALT_PREFIX;
+        return (unsigned)(same / 8);
     }
     size_t room = ROW_BYTES - values->len;
     // Keep room for the original 48-byte match when the first event is
@@ -626,7 +670,7 @@ static size_t share_prefix(record_keys *keys, unsigned row, const char *msg, siz
     len = len > RECORD_PREFIX ? RECORD_PREFIX : len & ~(size_t)7;
     memcpy(prefix, msg, len);
     keys->prefix_len[row] = (uint8_t)len;
-    return len;
+    return (unsigned)(len / 8);
 }
 
 record *record_new(const record_spec *spec)
@@ -680,11 +724,13 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
             pack = false;
         if (row >= 0) {
             width = FIELD_VALUES_INDEXED;
-            if (blob <= ROW_BYTES - MIN_PREFIX && spec->allow_compact && spec->msg_len >= MIN_PREFIX)
-                prefix = share_prefix(keys, (unsigned)row, spec->msg, spec->msg_len);
-            if (prefix) {
-                row |= (int)((prefix / 8) << RECORD_ROW_BITS);
-                width = FIELD_VALUES_PREFIXED;
+            if (blob <= ROW_BYTES - MIN_PREFIX && spec->allow_compact && spec->msg_len >= MIN_PREFIX) {
+                unsigned tag = share_prefix(keys, (unsigned)row, spec->msg, spec->msg_len);
+                if (tag != 0) {
+                    row |= (int)(tag << RECORD_ROW_BITS);
+                    prefix = record_prefix_bytes(tag);
+                    width = FIELD_VALUES_PREFIXED;
+                }
             }
             blob = 1;
         }
@@ -831,11 +877,23 @@ void record_write_message(char *out, const record *r)
     }
     if (r->field_width == FIELD_VALUES_PREFIXED) {
         const record_value_row *row = record_row(r);
-        size_t           len = record_prefix_len(r);
-        if (len == RECORD_PREFIX)
-            memcpy(out, row->data + row->len, RECORD_PREFIX);
-        else
-            record_copy_message(out, row->data + row->len, len);
+        unsigned tag = record_prefix_tag(r);
+        size_t len = record_prefix_bytes(tag);
+        const char *prefix = row->data + row->len;
+        if (tag == RECORD_PREFIX / 8)
+            memcpy(out, prefix, RECORD_PREFIX);
+        else if (tag == RECORD_ALT_PREFIX) {
+            record_keys *keys = r->src->field_keys;
+            unsigned saved = keys->prefix_len[record_value_index(r)];
+            size_t slot = (saved & ~PREFIX_NO_PROBE) - RECORD_PREFIX;
+            memcpy(out, extra_prefix(keys, slot), RECORD_PREFIX);
+        } else {
+            // A partial primary prefix is 16, 24, 32, 40 or 48 bytes.
+            memcpy(out, prefix, 16);
+            if (len > 32)
+                memcpy(out + 16, prefix + 16, 16);
+            memcpy(out + len - 16, prefix + len - 16, 16);
+        }
         out += len;
     }
     record_copy_message(out, r->msg, r->msg_len);

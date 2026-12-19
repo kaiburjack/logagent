@@ -32018,6 +32018,90 @@ static void scenario_loki_repeated_timestamps_and_prefixes(void)
     env_done(&e);
 }
 
+static void scenario_loki_interleaved_json_messages(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 204));
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "    batch_entries: 24\n");
+
+    // Two workers each alternate between two messages. Introduce a third
+    // while the first two are still queued, then revisit the older ones.
+    static const char *const workers[] = { "worker-blue-0001", "worker-gold-0001" };
+    static const char *const paths[] = { "/orders", "/products", "/other" };
+    static const unsigned kinds[] = { 0, 1, 1, 0, 1, 2, 1, 0, 2, 0, 1, 1 };
+    char messages[_Countof(workers) * _Countof(kinds)][256];
+    uint64_t stamps[_Countof(messages)], base = 0;
+    CHECK(rfc3339_parse(TS, sizeof(TS) - 1, &base));
+    buf input = BUF_INIT;
+    for (size_t i = 0; i < _Countof(messages); i++) {
+        const char *path = paths[kinds[i / _Countof(workers)]];
+        const char *worker = workers[i % _Countof(workers)];
+        char stamp[48];
+        snprintf(stamp, sizeof(stamp), "%llu.%09u", (unsigned long long)(base / 1000000000),
+                 123456789u + (unsigned)i * 1001);
+        stamps[i] = (uint64_t)(strtod(stamp, nullptr) * 1e9);
+        snprintf(messages[i], sizeof(messages[i]),
+                 "upstream http://logdemo:8080%s answered 200 in 12ms\n\tα %0*zu",
+                 path, i % 3 ? 8 : 80, i);
+        MUST_OK(buf_printf(&input, TS " stdout F {\"ts\":%s,\"msg\":\"upstream http://logdemo:8080%s"
+                           " answered 200 in 12ms\\n\\t\\u03b1 %0*zu\",\"worker\":\"%s\","
+                           "\"logger\":\"example.Listener\"}\n", stamp, path, i % 3 ? 8 : 80, i, worker));
+    }
+    MUST_OK(it_append(log, input.p, input.len));
+    buf_free(&input);
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", _Countof(messages), 5000));
+    char body[8192];
+    size_t n = it_stub_last_body(&stub, body, sizeof(body));
+    buf plain = BUF_INIT;
+    CHECK(snappy_ref_uncompress(body, n, &plain));
+    pb_field stream = { 0 }, entry;
+    CHECK(pb_first(plain.p, plain.len, 1, &stream));
+    pb_reader reader;
+    pb_read_init(&reader, stream.data, stream.len);
+    size_t seen = 0;
+    while (pb_read(&reader, &entry)) {
+        if (entry.field != 2 || entry.wire != PB_WIRE_LEN)
+            continue;
+        if (seen >= _Countof(messages)) {
+            seen++;
+            break;
+        }
+        pb_field stamp = { 0 }, sec, nano, msg;
+        CHECK(pb_first(entry.data, entry.len, 1, &stamp));
+        CHECK(pb_first(stamp.data, stamp.len, 1, &sec) && sec.varint == stamps[seen] / 1000000000);
+        CHECK(pb_first(stamp.data, stamp.len, 2, &nano) && nano.varint == stamps[seen] % 1000000000);
+        CHECK(pb_first(entry.data, entry.len, 2, &msg) && pb_str_is(&msg, messages[seen]));
+        pb_reader fields;
+        pb_read_init(&fields, entry.data, entry.len);
+        pb_field field, key, val;
+        unsigned matched = 0;
+        while (pb_read(&fields, &field)) {
+            if (field.field != 3 || field.wire != PB_WIRE_LEN)
+                continue;
+            if (pb_first(field.data, field.len, 1, &key) && pb_str_is(&key, "worker")) {
+                CHECK(pb_first(field.data, field.len, 2, &val) &&
+                      pb_str_is(&val, workers[seen % _Countof(workers)]));
+                matched++;
+            }
+        }
+        CHECK(pb_read_ok(&fields));
+        CHECK_U64(matched, 1);
+        seen++;
+    }
+    CHECK(pb_read_ok(&reader));
+    CHECK_U64(seen, _Countof(messages));
+    buf_free(&plain);
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_pod_fields_on_every_sink(void)
 {
     env e;
@@ -33066,6 +33150,7 @@ int main(int argc, char **argv)
     test_run("loki istio logfmt access lines", scenario_loki_istio_logfmt_access_lines);
     test_run("loki shared values across pushes", scenario_loki_shared_values_across_pushes);
     test_run("loki repeated timestamps and prefixes", scenario_loki_repeated_timestamps_and_prefixes);
+    test_run("loki interleaved JSON messages", scenario_loki_interleaved_json_messages);
     test_run("loki is sent no name without a letter or digit",
              scenario_loki_is_sent_no_name_without_a_letter_or_digit);
     test_run("loki a push called invalid is not sent for ever",

@@ -213,13 +213,22 @@ static inline bool record_compact_logfmt(const record *r)
     return r->shared_keys && r->field_width == FIELD_WIDTH_16;
 }
 
-// Five bits identify the shared values. A prefixed record uses the top
-// three bits of that same byte for up to seven blocks of eight bytes.
+// The low five bits identify the shared values. A primary prefix uses
+// two to seven eight-byte blocks. Tag 1 selects an alternate full prefix.
+static constexpr unsigned RECORD_ALT_PREFIX = 1;
+static inline unsigned record_prefix_tag(const record *r)
+{
+    return (uint8_t)r->msg[r->msg_len] >> RECORD_ROW_BITS;
+}
+
+static inline size_t record_prefix_bytes(unsigned tag)
+{
+    return tag == RECORD_ALT_PREFIX ? RECORD_PREFIX : tag * 8u;
+}
+
 static inline size_t record_prefix_len(const record *r)
 {
-    return r->field_width == FIELD_VALUES_PREFIXED
-               ? ((uint8_t)r->msg[r->msg_len] >> RECORD_ROW_BITS) * 8u
-               : 0;
+    return r->field_width == FIELD_VALUES_PREFIXED ? record_prefix_bytes(record_prefix_tag(r)) : 0;
 }
 
 static inline size_t record_message_len(const record *r)
