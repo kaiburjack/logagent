@@ -57,11 +57,13 @@ typedef struct {
     bool       plain, esc;
 } logfmt_pair;
 
+enum { LOGFMT_SCAN_CAP = 64 };
+
 // Borrowed slices of one line. A zero count means the normal parser must
 // rescan (e.g. more pairs than fit here).
 typedef struct logfmt_scan {
     size_t      count;
-    logfmt_pair pairs[64];
+    logfmt_pair pairs[LOGFMT_SCAN_CAP];
 } logfmt_scan;
 
 bool text_scan_logfmt(const char *line, size_t len, logfmt_scan *scan);
@@ -75,6 +77,7 @@ typedef struct {
     size_t   longest;
     uint8_t  first_shape;
     bool     plain;
+    uint64_t logfmt_layout_id; // Nonzero only after verifying all field positions.
 } logfmt_summary;
 
 // A leading message is safe to consume only when it cannot instead supply

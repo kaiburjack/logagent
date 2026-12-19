@@ -444,10 +444,15 @@ static void test_raw_field_coverage(void)
         parse_config_index(&f.json);
         for (unsigned j = 0; j < 32; j++)
             CHECK(run(&f, "id=3 path=/ a=1 b=2 c=3 d=4") && !f.out.lift_incomplete);
+        CHECK(run(&f, "id=3 path=/ a=1 b=2 c=3 d=4\r") && !f.out.lift_incomplete);
+        CHECK_U64(f.out.logfmt_layout_id, 0);
+        CHECK_MEM(f.out.msg, f.out.msg_len, "id=3 path=/ a=1 b=2 c=3 d=4\r");
         CHECK(run(&f, "WARN id=3 path=/ a=1 b=2 c=3 d=4") && f.out.lift_incomplete);
+        CHECK_U64(f.out.logfmt_layout_id, 0);
         CHECK_MEM(f.out.msg, f.out.msg_len, "WARN id=3 path=/ a=1 b=2 c=3 d=4");
         CHECK_U64(f.out.field_count, 6);
         CHECK(run(&f, "id=3 path=/ a=1 b=2 c=3 id=4") && f.out.lift_incomplete);
+        CHECK_U64(f.out.logfmt_layout_id, 0);
         CHECK_U64(f.out.field_count, 5);
         field(&f, 0, "id", "3");
     }
@@ -548,6 +553,8 @@ static void test_logfmt_cached_projection(void)
         CHECK(pat_run(p, &ctx, &match));
     }
     CHECK(match.values[0].logfmt);
+    uint64_t id = match.values[0].logfmt ? match.values[0].logfmt->logfmt_layout_id : 0;
+    CHECK(id != 0);
     // A previous group can be emitted after scanning the new single line.
     // Replace the learned names while that line's captures are still live.
     for (unsigned i = 0; i < 32; i++)
@@ -568,6 +575,7 @@ static void test_logfmt_cached_projection(void)
         parse_config_index(&f.json);
         CHECK(format_run(f.program, &ctx, &f.out, nullptr));
         CHECK(f.out.keys_plain && !f.out.lift_incomplete && f.out.layout == RECORD_KEYS_LOGFMT);
+        CHECK_U64(f.out.logfmt_layout_id, id);
         CHECK_U64(f.out.key_bloom, bloom);
         CHECK_MEM(f.out.msg, f.out.msg_len, access);
         CHECK_U64(f.out.field_count, 6);
@@ -575,12 +583,15 @@ static void test_logfmt_cached_projection(void)
         f.json.max_fields = 5;
         CHECK(format_run(f.program, &ctx, &f.out, nullptr));
         CHECK(f.out.lift_incomplete && f.out.field_count == 5);
+        CHECK_U64(f.out.logfmt_layout_id, 0);
         f.json.max_fields = 6;
         f.json.max_field_bytes = 6;
         CHECK(format_run(f.program, &ctx, &f.out, nullptr) && f.out.lift_incomplete);
+        CHECK_U64(f.out.logfmt_layout_id, 0);
         field(&f, 5, "route_name", "inb...");
         f.json.lift_fields = false;
         CHECK(format_run(f.program, &ctx, &f.out, nullptr) && !f.out.field_count);
+        CHECK_U64(f.out.logfmt_layout_id, 0);
     }
     // The executing format determines roles, including the first field.
     parse_config_defaults(&f.json);
@@ -590,6 +601,7 @@ static void test_logfmt_cached_projection(void)
     CHECK(format_run(f.program, &ctx, &f.out, nullptr) && f.out.field_count == 5);
     CHECK_MEM(f.out.msg, f.out.msg_len, "GET");
     CHECK(f.out.keys_plain && !f.out.lift_incomplete && f.out.layout == RECORD_KEYS_DYNAMIC);
+    CHECK_U64(f.out.logfmt_layout_id, 0);
     CHECK_U64(f.out.key_bloom, tail);
     field(&f, 0, "path", "/orders");
     field(&f, 4, "route_name", "inbound");

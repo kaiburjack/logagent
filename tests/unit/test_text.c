@@ -356,6 +356,153 @@ static void test_logfmt_changing_layouts(void)
     CHECK(!text_logfmt_record(tab, strlen(tab), &(logfmt_scan){ 0 }));
 }
 
+static void test_logfmt_fixed_width_values(void)
+{
+    static const char original[] = "aa=XYZ bb=\"UVW\" cc= dd=\"\" ee=t ff=ok ";
+    char line[sizeof(original)];
+    size_t len = sizeof(original) - 1;
+    log_field fields[6];
+    logfmt_summary info;
+    logfmt_scan scan;
+    for (unsigned i = 0; i < 32; i++)
+        CHECK_U64(text_scan_fields(original, len, fields, 6, &info), 6);
+    CHECK(info.unique_bloom && info.longest == 3);
+
+    // Replace one byte in a new buffer without moving any of the keys.
+    // The complete map and standalone probe have different tab/escape rules.
+    for (unsigned quoted = 0; quoted < 2; quoted++) {
+        size_t mid = (size_t)(strchr(original, quoted ? 'V' : 'Y') - original);
+        for (unsigned c = 0; c <= 255; c++) {
+            memcpy(line, original, sizeof(line));
+            line[mid] = (char)c;
+            bool map = quoted ? c != '"' && c != '\\' : c != ' ';
+            bool probe = quoted ? c != '"' : c != ' ' && c != '\t';
+            unsigned n = text_scan_fields(line, len, fields, 6, &info);
+            CHECK_U64(n, map ? 6 : 0);
+            if (n == 6) {
+                CHECK(fields[quoted].val == line + mid - 1 && fields[quoted].val_len == 3);
+                CHECK(fields[2].val_len == 0 && fields[3].val_len == 0);
+                CHECK_MEM(fields[5].val, fields[5].val_len, "ok");
+            }
+            bool ok = text_scan_logfmt(line, len, &scan);
+            CHECK(ok == probe);
+            if (ok) {
+                CHECK_U64(scan.count, 6);
+                const logfmt_pair *p = &scan.pairs[quoted];
+                CHECK(p->val.s == line + mid - 1 && p->val.len == 3);
+                CHECK(p->plain && p->esc == (quoted && c == '\\'));
+            }
+        }
+    }
+
+    // Same total width, but the quotes move and two fields trade a byte.
+    static const char shifted[] = "aa=\"X\" bb=UVWQ cc=A dd=\"\" ee=t ff=ok ";
+    static_assert(sizeof(shifted) == sizeof(original));
+    for (unsigned i = 0; i < 160; i++) {
+        const char *row = i % 2 ? original : shifted;
+        CHECK_U64(text_scan_fields(row, len, fields, 6, &info), 6);
+        CHECK_MEM(fields[0].val, fields[0].val_len, i % 2 ? "XYZ" : "X");
+        CHECK_MEM(fields[1].val, fields[1].val_len, i % 2 ? "UVW" : "UVWQ");
+        CHECK_MEM(fields[2].val, fields[2].val_len, i % 2 ? "" : "A");
+        if (info.unique_bloom)
+            CHECK_U64(info.longest, i % 2 ? 3 : 4);
+    }
+}
+
+static void test_logfmt_layout_identity(void)
+{
+    static const char first[] = "aa=one bb=\"beta\" cc=3 dd=4 ee=5 ff=6";
+    static const char other[] = "aa=two bb=\"four\" cc=4 dd=5 ee=6 ff=7\r";
+    static const char moved[] = "aa=\"x\" bb=abcdef cc=4 dd=5 ee=6 ff=7";
+    static const char renamed[] = "aa=\"x\" bb=abcdef cc=4 dd=5 ee=6 gg=7";
+    static_assert(sizeof(first) + 1 == sizeof(other) && sizeof(first) == sizeof(moved) &&
+                  sizeof(first) == sizeof(renamed));
+    size_t n = sizeof(first) - 1;
+    log_field fields[6];
+    logfmt_summary info;
+    for (unsigned i = 0; i < 160; i++)
+        CHECK_U64(text_scan_fields(first, n, fields, 6, &info), 6);
+    uint64_t id = info.logfmt_layout_id;
+    CHECK(id != 0);
+    CHECK_U64(text_scan_fields(other, n, fields, 6, &info), 6);
+    CHECK_U64(info.logfmt_layout_id, id);
+    CHECK(fields[0].key == other && fields[1].val == other + 11);
+
+    arena *a = scratch_arena();
+    arena_reset(a);
+    json_parse_config cfg = limits();
+    parse_config_index(&cfg);
+    parsed_line out;
+    parsed_line_reset(&out);
+    CHECK(text_parse_logfmt_scan(a, &cfg, other, n, &out, nullptr));
+    CHECK_U64(out.logfmt_layout_id, id);
+    CHECK(field_is(&out, "aa", "two") && field_is(&out, "bb", "four"));
+    // Stripping CR or clipping values leaves a different representation.
+    parsed_line_reset(&out);
+    CHECK(text_parse_logfmt_scan(a, &cfg, other, n + 1, &out, nullptr));
+    CHECK_MEM(out.msg, out.msg_len, other);
+    CHECK_U64(out.logfmt_layout_id, 0);
+    static const char joined[] = "aa=two bb=\"four\" cc=4 dd=5 ee=6 ff=7\n   detail";
+    parsed_line_reset(&out);
+    CHECK(text_parse(TEXT_ISTIO, a, &cfg, joined, sizeof(joined) - 1, &out));
+    CHECK(out.lift_incomplete && out.logfmt_layout_id == 0);
+    CHECK_MEM(out.msg, out.msg_len, joined);
+    CHECK(field_is(&out, "ff", "7"));
+    cfg.max_field_bytes = 3;
+    parsed_line_reset(&out);
+    CHECK(text_parse_logfmt_scan(a, &cfg, other, n, &out, nullptr));
+    CHECK(out.lift_incomplete && out.logfmt_layout_id == 0);
+
+    // Both the key set and the quote mask are part of the identity.
+    const char *rows[] = { moved, renamed, first };
+    for (unsigned j = 0; j < _Countof(rows); j++) {
+        CHECK_U64(text_scan_fields(rows[j], n, fields, 6, &info), 6);
+        CHECK_U64(info.logfmt_layout_id, 0);
+        for (unsigned i = 0; i < 160; i++)
+            CHECK_U64(text_scan_fields(rows[j], n, fields, 6, &info), 6);
+        CHECK(info.logfmt_layout_id && info.logfmt_layout_id != id);
+        CHECK_MEM(fields[1].val, fields[1].val_len, j == 2 ? "beta" : "abcdef");
+        CHECK_MEM(fields[5].key, fields[5].key_len, j == 1 ? "gg" : "ff");
+        id = info.logfmt_layout_id;
+    }
+}
+
+static void test_logfmt_fixed_width_boundaries(void)
+{
+    // Allocate exactly the input length, including every possible tail of
+    // a vector load and both sides of the maximum remembered line size.
+    static const char prefix[] = "a= b= c= d= e= f=";
+    size_t head = sizeof(prefix) - 1;
+    for (size_t extra = 0; extra <= 64; extra++) {
+        size_t len = extra < 32 ? head + extra : 1024 + extra - 48;
+        char *line = malloc(len);
+        CHECK(line != nullptr);
+        if (!line)
+            return;
+        memcpy(line, prefix, head);
+        memset(line + head, 'u', len - head);
+        log_field fields[6];
+        logfmt_summary info;
+        for (unsigned i = 0; i < 32; i++)
+            CHECK_U64(text_scan_fields(line, len, fields, 6, &info), 6);
+        CHECK(info.unique_bloom && info.longest == len - head);
+        CHECK(fields[5].val == line + head && fields[5].val_len == len - head);
+        logfmt_scan scan;
+        CHECK(text_scan_logfmt(line, len, &scan) && scan.count == 6);
+        CHECK(scan.pairs[5].val.s == line + head && scan.pairs[5].val.len == len - head);
+        // The last byte can turn into a separator even at an exact block boundary.
+        if (len > head) {
+            line[len - 1] = ' ';
+            CHECK_U64(text_scan_fields(line, len, fields, 6, &info), 6);
+            CHECK_U64(fields[5].val_len, len - head - 1);
+            CHECK(info.unique_bloom && info.longest == len - head - 1);
+        }
+        line[head - 1] = '!';
+        CHECK(!text_scan_logfmt(line, len, &scan));
+        free(line);
+    }
+}
+
 static void test_logfmt_cached_key_boundaries(void)
 {
     // Include '=' in the width. Corrupt each byte of a learned key,
@@ -490,6 +637,28 @@ static void check_message_projection(json_parse_config *cfg, const char *line)
         CHECK(x->key == y->key && x->key_len == y->key_len && x->val_len == y->val_len &&
               !memcmp(x->val, y->val, x->val_len));
     }
+}
+
+static void test_logfmt_fixed_width_message(void)
+{
+    json_parse_config cfg = limits();
+    parse_config_index(&cfg);
+    // A cached whole line can be the exact suffix of a new message.
+    // Never use those offsets to project a different set of fields.
+    static const char line[] = "msg=first b=x c=2 d=3 e=4 f=5";
+    logfmt_scan scan;
+    for (unsigned i = 0; i < 32; i++)
+        CHECK(text_scan_logfmt(line, sizeof(line) - 1, &scan) && scan.count == 6);
+    check_message_projection(&cfg, "msg=other msg=first b=x c=2 d=3 e=4 f=5");
+    for (unsigned i = 0; i < 32; i++)
+        check_message_projection(&cfg, line);
+    check_message_projection(&cfg, "msg=\"a longer message\" b=y c=1 d=0 e=7 f=6");
+    check_message_projection(&cfg, "msg=first b=x c=2 d=3 e=4 f=5\r");
+    check_message_projection(&cfg, "msg=first b= c= d= e= f=");
+    check_message_projection(&cfg, "msg=first b= c= d= e= f=1");
+    check_message_projection(&cfg, "msg=first b= c= d= e= f=12");
+    check_message_projection(&cfg, "msg=first b= c= d= e= f=123");
+    check_message_projection(&cfg, "msg=\"a long message with no remaining pairs\" ");
 }
 
 static void test_logfmt_leading_message(void)
@@ -3726,6 +3895,10 @@ void suite_text(void)
     test_run("text/logfmt-record-boundaries", test_logfmt_record_boundaries);
     test_run("text/logfmt-malformed-quotes", test_logfmt_malformed_quotes);
     test_run("text/logfmt-changing-layouts", test_logfmt_changing_layouts);
+    test_run("text/logfmt-fixed-width-values", test_logfmt_fixed_width_values);
+    test_run("text/logfmt-layout-identity", test_logfmt_layout_identity);
+    test_run("text/logfmt-fixed-width-boundaries", test_logfmt_fixed_width_boundaries);
+    test_run("text/logfmt-fixed-width-message", test_logfmt_fixed_width_message);
     test_run("text/logfmt-cached-key-boundaries", test_logfmt_cached_key_boundaries);
     test_run("text/logfmt-first-delimiter", test_logfmt_first_delimiter);
     test_run("text/logfmt-direct-projection", test_logfmt_direct_projection);

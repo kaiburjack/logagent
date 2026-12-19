@@ -102,23 +102,23 @@ static constexpr int CUT_MARKER_LEN = 3;
 typedef struct {
     bool         matched;
     bool         has_ts;
-    uint64_t     ts_ns;
     log_severity severity;
+    bool         lift_incomplete;
+    uint32_t     field_count;
+    uint64_t     ts_ns;
 
     const char *ts_key;
     const char *ts_val;
     uint32_t    ts_key_len;
     uint32_t    ts_val_len;
 
-    bool lift_incomplete;
-
     const char *msg;
     size_t      msg_len;
 
-    uint32_t      field_count;
     uint64_t      key_bloom;
     bool          keys_plain;
     record_layout layout;
+    uint64_t      logfmt_layout_id;
     log_field     fields[PARSE_MAX_FIELDS];
 } parsed_line;
 
