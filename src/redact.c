@@ -1301,7 +1301,8 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
         *v0     = j;
         *v1     = block_end;
         *quoted = false;
-        return !is_mask(s + *v0, *v1 - *v0);
+        // A block containing only blank lines has no value to replace.
+        return *v1 > *v0 && !is_mask(s + *v0, *v1 - *v0);
     }
 
     size_t vrun = 0;

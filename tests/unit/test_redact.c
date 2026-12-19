@@ -332,6 +332,12 @@ static void test_empty_value_untouched(void)
     redact_rule r = std_rule();
     CHECK_MASKED(&r, "password= next=1", "password= next=1", 0);
     CHECK_MASKED(&r, "token=\"\" done", "token=\"\" done", 0);
+    CHECK_MASKED(&r, "password: |\n  \nkind: event", "password: |\n  \nkind: event", 0);
+    CHECK_MASKED(&r, "token: >-\r\n\t\r\nkind: event", "token: >-\r\n\t\r\nkind: event", 0);
+    CHECK_MASKED(&r, "password: |\n  \n  value\nkind: event",
+                 "password: |\n  [REDACTED]\nkind: event", 1);
+    CHECK_MASKED(&r, "password: |\n  \ntoken: value",
+                 "password: |\n  \ntoken: [REDACTED]", 1);
 }
 
 static void test_bearer_and_basic(void)
