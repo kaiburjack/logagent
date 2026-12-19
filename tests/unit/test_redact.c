@@ -1086,6 +1086,37 @@ static void test_the_proof_clears_clean_lines(void)
     CHECK_U64(missed, 0);
 }
 
+// A literal ending at the last input byte must match even when its
+// four-byte window straddles a vector boundary or needs padding.
+static void test_opening_at_end(void)
+{
+    unsigned missed = 0, extra = 0;
+    for (unsigned c = 1; c < 256; c++) {
+        for (size_t n = 1; n <= 4; n++) {
+            char key[5] = { 0 };
+            memset(key, (int)c, n);
+            redact_rule r = { .keys = { key }, .key_count = 1 };
+            redact_plan plan;
+            redact_plan_init(&plan, &r);
+
+            unsigned char same = (unsigned char)c;
+            if ((c | 0x20u) >= 'a' && (c | 0x20u) <= 'z')
+                same ^= 0x20u;
+            if (c == '-' || c == '_')
+                same = c == '-' ? '_' : '-';
+            char text[65];
+            for (size_t len = n; len <= sizeof(text); len++) {
+                memset(text, (int)(c ^ 1u), len);
+                extra += redact_may_mask(&plan, text, len);
+                memset(text + len - n, same, n);
+                missed += !redact_may_mask(&plan, text, len);
+            }
+        }
+    }
+    CHECK_U64(extra, 0);
+    CHECK_U64(missed, 0);
+}
+
 static void test_texts_proven_alike_at_every_length(void)
 {
     static const char *const WAYS[]  = { "neon", "ssse3" };
@@ -1281,6 +1312,7 @@ void suite_redact(void)
     test_run("redact/the_proof_never_clears_what_is_masked",
              test_the_proof_never_clears_what_is_masked);
     test_run("redact/the_proof_clears_clean_lines", test_the_proof_clears_clean_lines);
+    test_run("redact/opening-at-end", test_opening_at_end);
     arena_free(&g_scratch);
     buf_free(&g_out);
 }

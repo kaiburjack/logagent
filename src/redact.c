@@ -348,6 +348,17 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
     }
     if (r->shapes & REDACT_SHAPE_PEM)
         open_add(plan, &turn, "-----BEGIN ", 11, OPEN_EXACT);
+
+    // open_add folds each byte with | 0x20 before filling the tables.
+    // Copy slot j | 2 to slot j in the high nibble table so the lookup
+    // accepts both cases without folding each block of input.
+    for (unsigned k = 0; k < _Countof(plan->open_hi); k++) {
+        lanes16 hi;
+        memcpy(&hi, plan->open_hi[k], sizeof(hi));
+        hi = __builtin_shufflevector(hi, hi, 2, 3, 2, 3, 6, 7, 6, 7,
+                                     10, 11, 10, 11, 14, 15, 14, 15);
+        memcpy(plan->open_hi[k], &hi, sizeof(hi));
+    }
 }
 
 #if defined(__aarch64__) || defined(__x86_64__)
@@ -375,17 +386,22 @@ static bool verify_groups(const redact_plan *pl, const char *s, size_t len, size
 #endif
 
 #if defined(__aarch64__)
-static inline uint8x16_t open_mask_neon(const uint8x16_t t[8], uint8x16_t al, uint8x16_t ah,
-                                        uint8x16_t bl, uint8x16_t bh)
+// Look up both nibbles before aligning the four positions. Three
+// shifts then join adjacent blocks, one per nonzero offset.
+static inline uint8x16x4_t byte_masks_neon(const uint8x16_t t[8], uint8x16_t x)
 {
-    uint8x16_t m = vandq_u8(vqtbl1q_u8(t[0], al), vqtbl1q_u8(t[4], ah));
-    m = vandq_u8(m, vandq_u8(vqtbl1q_u8(t[1], vextq_u8(al, bl, 1)),
-                             vqtbl1q_u8(t[5], vextq_u8(ah, bh, 1))));
-    m = vandq_u8(m, vandq_u8(vqtbl1q_u8(t[2], vextq_u8(al, bl, 2)),
-                             vqtbl1q_u8(t[6], vextq_u8(ah, bh, 2))));
-    m = vandq_u8(m, vandq_u8(vqtbl1q_u8(t[3], vextq_u8(al, bl, 3)),
-                             vqtbl1q_u8(t[7], vextq_u8(ah, bh, 3))));
-    return m;
+    uint8x16_t lo = vandq_u8(x, vdupq_n_u8(0x0f)), hi = vshrq_n_u8(x, 4);
+    uint8x16x4_t v;
+    for (unsigned k = 0; k < 4; k++)
+        v.val[k] = vandq_u8(vqtbl1q_u8(t[k], lo), vqtbl1q_u8(t[k + 4], hi));
+    return v;
+}
+
+static inline uint8x16_t open_mask_neon(uint8x16x4_t a, uint8x16x4_t b)
+{
+    uint8x16_t m = vandq_u8(a.val[0], vextq_u8(a.val[1], b.val[1], 1));
+    m = vandq_u8(m, vextq_u8(a.val[2], b.val[2], 2));
+    return vandq_u8(m, vextq_u8(a.val[3], b.val[3], 3));
 }
 
 [[gnu::noinline]] static bool step_verify_neon(const redact_plan *pl, const char *s, size_t len,
@@ -409,41 +425,37 @@ static inline bool step_found_neon(const redact_plan *pl, const char *s, size_t 
         vld1q_u8((pl)->open_hi[2]), vld1q_u8((pl)->open_hi[3]),                             \
     }
 
-static bool may_mask_neon_short(const redact_plan *pl, const char *s, size_t len)
+[[gnu::always_inline]] static inline bool may_mask_neon_short(const redact_plan *pl,
+                                                             const char *s, size_t len)
 {
     const uint8x16_t t[8] = TABLES_NEON(pl);
     uint64_t         lo, hi;
     short_halves(s, len, &lo, &hi);
     uint8x16_t x = vcombine_u8(vcreate_u8(lo), vcreate_u8(hi));
-    x            = vorrq_u8(vqtbl1q_u8(x, vld1q_u8(SHORT_PLACE[len])), vdupq_n_u8(0x20));
-    return step_found_neon(pl, s, len, 0,
-                           open_mask_neon(t, vandq_u8(x, vdupq_n_u8(0x0f)), vshrq_n_u8(x, 4),
-                                          vdupq_n_u8(0x20 & 0x0f), vdupq_n_u8(0x20 >> 4)));
+    x            = vqtbl1q_u8(x, vld1q_u8(SHORT_PLACE[len]));
+    uint8x16x4_t a = byte_masks_neon(t, x);
+    return step_found_neon(pl, s, len, 0, open_mask_neon(a, a));
 }
 
-static bool may_mask_neon(const redact_plan *pl, const char *s, size_t len)
+[[gnu::noinline]] static bool may_mask_neon(const redact_plan *pl, const char *s, size_t len)
 {
     const uint8x16_t t[8] = TABLES_NEON(pl);
-    const uint8x16_t fold = vdupq_n_u8(0x20), low = vdupq_n_u8(0x0f);
     const uint8_t   *u    = (const uint8_t *)s;
 
-    uint8x16_t x  = vorrq_u8(vld1q_u8(u), fold);
-    uint8x16_t al = vandq_u8(x, low), ah = vshrq_n_u8(x, 4);
-    size_t     i  = 0;
+    uint8x16x4_t a = byte_masks_neon(t, vld1q_u8(u));
+    size_t       i = 0;
     for (; i + 32 <= len; i += 16) {
-        x             = vorrq_u8(vld1q_u8(u + i + 16), fold);
-        uint8x16_t bl = vandq_u8(x, low), bh = vshrq_n_u8(x, 4);
-        if (step_found_neon(pl, s, len, i, open_mask_neon(t, al, ah, bl, bh)))
+        uint8x16x4_t b = byte_masks_neon(t, vld1q_u8(u + i + 16));
+        if (step_found_neon(pl, s, len, i, open_mask_neon(a, b)))
             return true;
-        al = bl;
-        ah = bh;
+        a = b;
     }
 
-    x = vqtbl1q_u8(vld1q_u8(u + (len - 16)), vld1q_u8(TAIL_PLACE[len - i - 16]));
-    x = vorrq_u8(x, fold);
-    uint8x16_t bl = vandq_u8(x, low), bh = vshrq_n_u8(x, 4);
-    uint8x16_t m0 = open_mask_neon(t, al, ah, bl, bh);
-    uint8x16_t m1 = open_mask_neon(t, bl, bh, vdupq_n_u8(0x20 & 0x0f), vdupq_n_u8(0x20 >> 4));
+    // The final block can supply its own lookahead. Short literals
+    // ignore unused positions and open_at rejects truncated matches.
+    uint8x16_t x = vqtbl1q_u8(vld1q_u8(u + (len - 16)), vld1q_u8(TAIL_PLACE[len - i - 16]));
+    uint8x16x4_t b = byte_masks_neon(t, x);
+    uint8x16_t m0 = open_mask_neon(a, b), m1 = open_mask_neon(b, b);
     if (__builtin_expect(vmaxvq_u8(vorrq_u8(m0, m1)) == 0, 1))
         return false;
     return step_found_neon(pl, s, len, i, m0) || step_found_neon(pl, s, len, i + 16, m1);
@@ -489,15 +501,15 @@ __attribute__((target("ssse3"))) static bool may_mask_ssse3(const redact_plan *p
         LOAD(pl->open_lo[0]), LOAD(pl->open_lo[1]), LOAD(pl->open_lo[2]), LOAD(pl->open_lo[3]),
         LOAD(pl->open_hi[0]), LOAD(pl->open_hi[1]), LOAD(pl->open_hi[2]), LOAD(pl->open_hi[3]),
     };
-    const __m128i fold = _mm_set1_epi8(0x20), low = _mm_set1_epi8(0x0f);
+    const __m128i low = _mm_set1_epi8(0x0f);
 #define LO(x) _mm_and_si128((x), low)
 #define HI(x) _mm_and_si128(_mm_srli_epi16((x), 4), low)
 
-    __m128i x  = _mm_or_si128(LOAD(s), fold);
+    __m128i x  = LOAD(s);
     __m128i al = LO(x), ah = HI(x);
     size_t  i  = 0;
     for (; i + 32 <= len; i += 16) {
-        x          = _mm_or_si128(LOAD(s + i + 16), fold);
+        x          = LOAD(s + i + 16);
         __m128i bl = LO(x), bh = HI(x);
         if (step_found_ssse3(pl, s, len, i, open_mask_ssse3(t, al, ah, bl, bh)))
             return true;
@@ -506,10 +518,9 @@ __attribute__((target("ssse3"))) static bool may_mask_ssse3(const redact_plan *p
     }
 
     x = _mm_shuffle_epi8(LOAD(s + (len - 16)), LOAD(TAIL_PLACE[len - i - 16]));
-    x = _mm_or_si128(x, fold);
     __m128i bl = LO(x), bh = HI(x);
     __m128i m0 = open_mask_ssse3(t, al, ah, bl, bh);
-    __m128i m1 = open_mask_ssse3(t, bl, bh, _mm_set1_epi8(0x20 & 0x0f), _mm_set1_epi8(0x20 >> 4));
+    __m128i m1 = open_mask_ssse3(t, bl, bh, _mm_setzero_si128(), _mm_setzero_si128());
     bool    found =
         _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(m0, m1), _mm_setzero_si128())) != 0xffff &&
         (step_found_ssse3(pl, s, len, i, m0) || step_found_ssse3(pl, s, len, i + 16, m1));
@@ -531,11 +542,11 @@ __attribute__((target("ssse3"))) static bool may_mask_ssse3_short(const redact_p
     uint64_t      lo, hi;
     short_halves(s, len, &lo, &hi);
     __m128i x = _mm_set_epi64x((long long)hi, (long long)lo);
-    x         = _mm_or_si128(_mm_shuffle_epi8(x, LOAD(SHORT_PLACE[len])), _mm_set1_epi8(0x20));
+    x         = _mm_shuffle_epi8(x, LOAD(SHORT_PLACE[len]));
     return step_found_ssse3(pl, s, len, 0,
                             open_mask_ssse3(t, _mm_and_si128(x, low),
                                             _mm_and_si128(_mm_srli_epi16(x, 4), low),
-                                            _mm_set1_epi8(0x20 & 0x0f), _mm_set1_epi8(0x20 >> 4)));
+                                            _mm_setzero_si128(), _mm_setzero_si128()));
 #undef LOAD
 }
 
@@ -555,7 +566,7 @@ static bool may_mask_scalar(const redact_plan *pl, const char *s, size_t len)
     for (size_t i = 0; i < len; i++) {
         unsigned groups = 0xffu;
         for (unsigned k = 0; k < 4 && groups; k++) {
-            unsigned char c = (unsigned char)((i + k < len ? s[i + k] : ' ') | 0x20);
+            unsigned char c = (unsigned char)(i + k < len ? s[i + k] : ' ');
             groups &= (unsigned)(pl->open_lo[k][c & 15u] & pl->open_hi[k][c >> 4]);
         }
         if (groups && open_found(pl, s, len, i, groups))
