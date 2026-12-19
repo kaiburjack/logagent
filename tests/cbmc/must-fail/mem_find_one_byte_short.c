@@ -1,4 +1,4 @@
-// cbmc: --unwindset mem_find.0:4,mem_find.1:9
+// cbmc: --unwind 9 --unwindset mem_find.0:1,mem_find.1:3
 // expect: failure
 #include <stdlib.h>
 

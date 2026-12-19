@@ -1,4 +1,6 @@
-// cbmc: --unwindset main.0:41,mem_find.0:4,mem_find.1:9
+// cbmc: --unwind 9 --unwindset main.0:41,mem_find.0:1,mem_find.1:3
+// Up to 40 bytes allow no 64-byte steps and at most two 16-byte steps.
+// The default covers the scalar loop and keeps new loops bounded.
 #include <stdlib.h>
 
 #include "util.c"
