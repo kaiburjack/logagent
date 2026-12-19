@@ -92,7 +92,13 @@ static constexpr uint32_t RECORD_WIDE_SEQ = (1u << 24) - 1;
 static constexpr unsigned RECORD_ROW_BITS = 5;
 static constexpr unsigned RECORD_ROWS     = 1u << RECORD_ROW_BITS;
 static constexpr size_t   RECORD_PREFIX   = 56;
+static constexpr size_t   RECORD_ROW_BYTES = 95;
 static_assert(RECORD_ROW_BITS == 5 && RECORD_PREFIX == 7 * 8);
+
+typedef struct {
+    uint8_t len;
+    char    data[RECORD_ROW_BYTES];
+} record_value_row;
 
 typedef struct {
     uint64_t     ts_ns;
@@ -167,6 +173,10 @@ static inline bool record_fields_in_message(const record *r)
 }
 
 static constexpr unsigned RECORD_SHORT_PAIR_MAX   = 123;
+// In compact logfmt only, a value length with its top bit set names
+// an immutable value in the shared table.
+static constexpr unsigned RECORD_VALUE_REF = 128;
+static_assert(RECORD_SHORT_PAIR_MAX < RECORD_VALUE_REF && RECORD_ROWS <= RECORD_VALUE_REF);
 static constexpr unsigned RECORD_SHORT_OFFSET_MAX = 1023;
 static constexpr unsigned RECORD_SHORT_LENGTH_MAX = 63;
 static constexpr unsigned RECORD_GAP_MAX          = 3;
@@ -284,6 +294,7 @@ typedef struct {
     const char  *p;
     const char  *end;
     const char  *keys; // Key table, or the message base for borrowed spans.
+    const record_value_row *columns;
     record_width width;
 } record_field_iter;
 
@@ -317,7 +328,11 @@ static inline bool record_shared_next(record_field_iter *it, log_field *out)
     out->key     = it->keys;
     it->keys += out->key_len;
     out->val_len = (uint8_t)*it->p++;
-    if (it->p == it->end && out->val_len) {
+    if (out->val_len >= RECORD_VALUE_REF && it->columns) {
+        const record_value_row *v = &it->columns[out->val_len - RECORD_VALUE_REF];
+        out->val = v->data;
+        out->val_len = v->len;
+    } else if (it->p == it->end && out->val_len) {
         out->val = it->keys;
     } else {
         out->val = it->p;
