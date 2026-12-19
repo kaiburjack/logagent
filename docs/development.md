@@ -149,8 +149,19 @@ scripts/devpod.sh run python3 scripts/istio-check.py
 The restart injects the proxy into an existing deployment. The check sends three requests from
 the builder and verifies separate 200, 404 and 500 entries in Loki, including their paths,
 severities, request IDs and a user agent with embedded quotes. In Grafana Explore, query
-`{app="logdemo",container="istio-proxy",response_code=~".+"}`. The sidecar also writes its own
-startup messages. The `istio` text parser and `auto` multiline mode handle both formats.
+`{app="logdemo",container="istio-proxy",response_code=~".+"}`.
+
+The [dev agent manifest](../deploy/dev/agent.yaml) defines the parser in the `logagent`
+ConfigMap in `logagent-dev`. Inside `data.config.yaml`, the `parse.text.rules` and
+`parse.multiline.rules` selectors choose the `istio_proxy` programs only for `istio-proxy`.
+Both programs use the `istio_access` pattern in `parse.library`. Each complete logfmt request
+is a separate event. The agent keeps the CRI timestamp and lifts all 24 provider fields,
+including `start_time`. An explicit level takes precedence over the HTTP status.
+
+The [format rules](format.md) include `builtin.istio` for other lines, including startup
+diagnostics, Go logs and bracketed Envoy access logs. The [join rules](join.md#extend-a-preset)
+include `builtin.auto` twice. Under `select` it detects the stream's format. Under `rules`
+it handles lines that missed the access rule, such as a stack trace following a diagnostic.
 
 ## Loading the agents
 

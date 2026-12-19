@@ -39,13 +39,44 @@ data:
     parse:
       json:
         enabled: true
+      library:
+        version: 1
+        patterns:
+          istio_access:
+            scan: [{ref: builtin.access}]
+            require: 'kv.start_time && kv.method && kv.path && (is_http_status(kv.response_code) || kv.response_code = "0")'
+        formats:
+          istio_proxy:
+            rules:
+              # start_time stays a field. Infer severity from response_code
+              # unless a custom access log provides an explicit level.
+              - pattern: istio_access
+                emit:
+                  message: {from: kv, keys: message_keys, consume: true}
+                  time: {from: kv, keys: time_keys, consume: true}
+                  severity: {from: kv, keys: severity_keys, consume: true}
+                  fields: {from: kv}
+              - include: builtin.istio
+            fallback: raw
+        joins:
+          istio_proxy:
+            # Keep automatic stream detection for diagnostics and Go dumps.
+            select:
+              - include: builtin.auto
+            rules:
+              # Access lines always stand alone, even after a diagnostic.
+              - {pattern: istio_access, when: '!malformed', action: single}
+              - include: builtin.auto
+            fallback: start
       text:
         default: logfmt
         rules:
-          - { match: { container: istio-proxy }, mode: istio }
+          - { match: { container: istio-proxy }, use: istio_proxy }
       multiline:
         default: auto
         flush_timeout: 1s
+        rules:
+          - { match: { container: istio-proxy }, use: istio_proxy }
 
     redact:
       keys: [password, passwd, secret, token, api_key, apikey, access_key, secret_key, private_key, authorization, credential, cookie, session]

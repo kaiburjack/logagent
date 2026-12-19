@@ -48,6 +48,7 @@ jobs:
               - *toolchain
               - src/**
               - tests/**
+              - deploy/dev/agent.yaml
               - examples/runtime-*.yaml
               - docs/parser-design.md
               - third_party/**

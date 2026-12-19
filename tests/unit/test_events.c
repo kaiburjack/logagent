@@ -33,10 +33,7 @@ static void check_field(const record *rec, const char *key, const char *value)
     test_failf(__FILE__, __LINE__, "missing field %s", key);
 }
 
-// Run each sequence both as whole CRI lines and as partial writes split
-// inside tokens. Small reads also split CRI headers across tailer pumps.
-static void replay_config(const char *parse, const char *container, const expected_event *events,
-                          size_t count, bool fragments)
+static config *replay_settings(const char *parse)
 {
     char yaml[8192];
     int len = snprintf(yaml, sizeof(yaml),
@@ -47,13 +44,22 @@ static void replay_config(const char *parse, const char *container, const expect
                        "  - { match: {}, sinks: [out] }\n", parse);
     CHECK(len > 0 && (size_t)len < sizeof(yaml));
     if (len <= 0 || (size_t)len >= sizeof(yaml))
-        return;
+        return nullptr;
     char err[CONFIG_ERROR_MAX];
     config *cfg = config_parse(yaml, (size_t)len, err, sizeof(err));
-    if (!cfg) {
+    if (!cfg)
         test_failf(__FILE__, __LINE__, "configuration failed: %s", err);
+    return cfg;
+}
+
+// Run each sequence both as whole CRI lines and as partial writes split
+// inside tokens. Small reads also split CRI headers across tailer pumps.
+static void replay_config(const char *parse, const char *container, const expected_event *events,
+                          size_t count, bool fragments)
+{
+    config *cfg = replay_settings(parse);
+    if (!cfg)
         return;
-    }
 
     static const sink_vtable keeps = { .type = "keeps" };
     pipeline *pipe = pipeline_new();
@@ -167,9 +173,23 @@ static void replay(const char *text, const char *join, const expected_event *eve
 
 static void test_proxy_switches(void)
 {
+#define START "2026-12-18T14:31:05.927Z"
+#define REQUEST "start_time=" START " method=GET path=\"/ready\" protocol=HTTP/1.1 response_code="
     static const expected_event events[] = {
         { CLOCK "\terror\tads\treset\tid=a\r\n\tat dial.go:27\r\n    id=b reason=closed",
           "reset\r\n\tat dial.go:27\r\n    id=b reason=closed", LOG_SEV_ERROR, "id", "a" },
+        { REQUEST "200 response_flags=- response_code_details=\"via_upstream\""
+          " connection_termination_details=\"-\" upstream_transport_failure_reason=\"-\""
+          " bytes_received=0 bytes_sent=3 duration=73 upstream_service_time=72 x_forwarded_for=\"-\""
+          " user_agent=\"demo \\\"client\\\"\" request_id=\"abc\" authority=\"demo:8080\""
+          " upstream_host=\"192.0.2.1:8080\" upstream_cluster=\"inbound|8080||\""
+          " upstream_local_address=\"127.0.0.6:35424\" downstream_local_address=\"192.0.2.1:8080\""
+          " downstream_remote_address=\"192.0.2.2:55350\" requested_server_name=\"-\" route_name=\"default\"",
+          nullptr, LOG_SEV_INFO, "user_agent", "demo \"client\"" },
+        { REQUEST "404", nullptr, LOG_SEV_WARN, "start_time", START },
+        { REQUEST "503\r", nullptr, LOG_SEV_ERROR, "path", "/ready" },
+        { REQUEST "0 response_flags=DC", nullptr, LOG_SEV_UNKNOWN, "response_flags", "DC" },
+        { "msg=\"GET /ready\" " REQUEST "503 level=debug", "GET /ready", LOG_SEV_DEBUG, "response_code", "503" },
         { "method=GET path=\"/ready\" response_code=503\r", nullptr, LOG_SEV_ERROR, "path", "/ready" },
         { "[" CLOCK "] \"POST /ok HTTP/1.1\" 200\r", nullptr, LOG_SEV_INFO, "response_code", "200" },
         { "level=warn msg=\"not ready\" component=probe", "not ready", LOG_SEV_WARN, "component", "probe" },
@@ -178,9 +198,46 @@ static void test_proxy_switches(void)
         { CLOCK "\terror\tfailure\nreason=missing token\n\tmore",
           "failure\nreason=missing token\n\tmore", .severity = LOG_SEV_ERROR },
         { "method=HEAD path=/health response_code=404", nullptr, LOG_SEV_WARN, "method", "HEAD" },
+        { "2026/12/18 14:31:06 error: network error state=failed",
+          "network error state=failed", LOG_SEV_ERROR, "state", "failed" },
     };
+#undef REQUEST
+#undef START
     REPLAY("istio", "auto", events);
     REPLAY("auto", "auto", events);
+
+    // Replay the actual ConfigMap's parse section with the same test sink.
+    static const unsigned char dev[] = {
+#embed "../../deploy/dev/agent.yaml" suffix(, 0)
+    };
+    const char *p = strstr((const char *)dev, "\n    parse:\n");
+    const char *end = p ? strstr(p, "\n    redact:\n") : nullptr;
+    CHECK(end);
+    if (!end)
+        return;
+    p += strlen("\n    ");
+    char parse[4096];
+    size_t n = (size_t)(end - p);
+    CHECK(n < sizeof(parse));
+    if (n >= sizeof(parse))
+        return;
+    memcpy(parse, p, n);
+    parse[n] = '\0';
+    config *cfg = replay_settings(parse);
+    if (!cfg)
+        return;
+    char proxy[] = "istio-proxy", app[] = "logdemo";
+    pod_identity id = { .container = proxy };
+    const text_override *text = config_text_match(cfg, &id, nullptr);
+    const multiline_rule *join = config_multiline_rule_for(cfg, &id);
+    CHECK(text && text->program);
+    CHECK(join && join->program);
+    id.container = app;
+    CHECK(!config_text_match(cfg, &id, nullptr));
+    CHECK(!config_multiline_rule_for(cfg, &id));
+    config_free(cfg);
+    replay_config(parse, proxy, events, _Countof(events), false);
+    replay_config(parse, proxy, events, _Countof(events), true);
 }
 
 static void test_java_and_access(void)
