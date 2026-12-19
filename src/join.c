@@ -1012,7 +1012,10 @@ void join_accept(const multiline_rule *r, const entry *e, const join_decision *d
     } else if (d->next) {
         m->state = d->next;
     }
-    e->src->join_python = d->python;
+    // A byte-limit split can turn a continuation into the first line
+    // of a new group. Only a traceback header can start Python state.
+    e->src->join_python = d->python && (e->src->join_lines > 1 ||
+                                        multiline_python_header(e->msg, e->msg_len));
 }
 
 void join_retry(const entry *e, const join_decision *d)

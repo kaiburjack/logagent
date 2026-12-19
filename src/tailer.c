@@ -220,6 +220,8 @@ static const multiline_rule *rule_for(tailer *t, source *src)
     return t->rule ? t->rule(t->rule_ud, src) : nullptr;
 }
 
+static void settle(source *src);
+
 static bool flush_group(tailer *t, source *src)
 {
     if (!src->join_active)
@@ -248,6 +250,7 @@ static bool flush_group(tailer *t, source *src)
     src->join_lines  = 0;
     buf_reset(&src->joined);
     buf_shrink(&src->joined, 2 * e.msg_len);
+    settle(src);
     return true;
 }
 
@@ -387,13 +390,51 @@ static bool deliver_program(tailer *t, source *src, entry *e, const multiline_ru
     return ok;
 }
 
+// A transient mode (for example a Go dump on a klog stream) can make
+// the next line standalone. Once the group has been sent we cannot infer
+// that boundary again. Keep only the refused line's identity for retries.
+static bool deliver_single(tailer *t, entry *e)
+{
+    source *src = e->src;
+    bool had_group = src->join_active;
+    if (!flush_group(t, src))
+        return false;
+    if (emit_entry(t, e))
+        return true;
+    if (had_group) {
+        src->join_retry_single = true;
+        src->join_stream = e->stream;
+        src->join_start_offset = e->start_offset;
+        src->join_end_offset = e->end_offset;
+    }
+    return false;
+}
+
 static bool deliver(tailer *t, source *src, entry *e)
 {
     const multiline_rule *r = rule_for(t, src);
-    // A changed rule also closes a group that couldn't flush at reload
-    // because more input was already waiting or the sink was full.
-    if (src->join_active && !same_boundaries(src, r) && !flush_group(t, src))
-        return false;
+    if (src->join_retry_single) {
+        if (src->join_stream == e->stream && src->join_start_offset == e->start_offset &&
+            src->join_end_offset == e->end_offset && same_boundaries(src, r)) {
+            if (!emit_entry(t, e))
+                return false;
+            src->join_retry_single = false;
+            return true;
+        }
+        src->join_retry_single = false;
+    }
+    // Close changed or already full groups before the classifier can use
+    // their headers. A full first line may still be waiting on a busy sink.
+    if (src->join_active) {
+        bool same = same_boundaries(src, r);
+        if (!same || !src->join_deadline_ms) {
+            bool cut = same && src->join_lines > 1;
+            if (!flush_group(t, src))
+                return false;
+            if (cut)
+                metric_inc(tm(t, src, TM_JOIN_LIMIT));
+        }
+    }
 
     if (src->join && (!r || !r->program || (r->single && !join_matches(src, r))))
         join_forget(src);
@@ -437,11 +478,9 @@ static bool deliver(tailer *t, source *src, entry *e)
             text_logfmt_record(e->msg, e->msg_len, &scan) &&
             !(e->msg[0] == 'P' && src->join_active && src->join_stream == e->stream &&
               multiline_go_registers(src->joined.p, src->joined.len, e->msg, e->msg_len))) {
-            if (!flush_group(t, src))
-                return false;
             entry single = *e;
             single.logfmt = &scan;
-            return emit_entry(t, &single);
+            return deliver_single(t, &single);
         }
     }
 
@@ -463,11 +502,10 @@ static bool deliver(tailer *t, source *src, entry *e)
         ? multiline_classify_auto_cached(mode, first, first_len, src->joined.len, e->msg,
                                          e->msg_len, &src->join_panic)
         : multiline_classify_cached(r, first, first_len, e->msg, e->msg_len, &src->join_panic);
-    if (act == ML_START || act == ML_SINGLE) {
-        if (!flush_group(t, src))
-            return false;
-        return act == ML_SINGLE ? emit_entry(t, e) : group_open_capped(t, src, e, r);
-    }
+    if (act == ML_SINGLE)
+        return deliver_single(t, e);
+    if (act == ML_START)
+        return flush_group(t, src) && group_open_capped(t, src, e, r);
 
     if (!src->join_active)
         return group_open_capped(t, src, e, r);
@@ -518,8 +556,6 @@ static bool continue_group(tailer *t, source *src, entry *e, const multiline_rul
     return false;
 }
 
-static void settle(source *src);
-
 bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms)
 {
     if (!src->join_active)
@@ -545,8 +581,6 @@ bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms)
                (src->join_deadline_ms || same_boundaries(src, rule_for(t, src)));
     if (!flush_group(t, src))
         return true;
-    // A final group refused at EOF can succeed here before the next EOF pass.
-    settle(src);
     if (cut)
         metric_inc(tm(t, src, TM_JOIN_LIMIT));
     return false;
@@ -657,6 +691,7 @@ static bool deliver_fragment(tailer *t, source *src, int pi, entry *e)
     t->closing_pi  = -1;
     if (!taken)
         return false;
+    src->partial_retry = 0;
     src->partial_active[pi]    = false;
     src->partial_truncated[pi] = false;
     buf_reset(&src->partial[pi]);
@@ -666,12 +701,16 @@ static bool deliver_fragment(tailer *t, source *src, int pi, entry *e)
 
 static void settle_discarded(source *src, uint64_t end)
 {
+    // Discarded bytes after an open group belong to its eventual ACK.
+    // Preserve the record's own end offset for its delivery identity.
+    if (src->join_active) {
+        src->settle_owed = end;
+        return;
+    }
     uint64_t safe = end;
     for (int pi = 0; pi < 2; pi++)
         if (src->partial_active[pi] && src->partial_start[pi] < safe)
             safe = src->partial_start[pi];
-    if (src->join_active && src->join_start_offset < safe)
-        safe = src->join_start_offset;
     if (src->crossed)
         safe = LA_MIN(safe, src->crossed_start);
     // Nothing to enqueue. Tie the position to the last outstanding ACK
@@ -1064,9 +1103,13 @@ static bool paused(const source *src)
 
 static bool flush_fragments(tailer *t, source *src)
 {
-    // A stream switch closes the open group. Finish its own line first.
-    int first = src->join_active ? src->join_stream == LOG_STREAM_STDERR
-                                 : src->partial_start[1] < src->partial_start[0];
+    // Prefer the group's stream only while it can still take a line.
+    // Preserve that choice if the group flushed but its fragment didn't.
+    int first = src->partial_start[1] < src->partial_start[0];
+    if (src->partial_retry)
+        first = src->partial_retry - 1;
+    else if (src->join_active && src->join_deadline_ms)
+        first = src->join_stream == LOG_STREAM_STDERR;
     for (int i = 0; i < 2; i++) {
         int pi = first ^ i;
         if (!src->partial_active[pi] || src->partial[pi].len == 0)
@@ -1082,8 +1125,10 @@ static bool flush_fragments(tailer *t, source *src)
             .truncated    = !src->finished || src->partial_truncated[pi],
             .reassembled  = true,
         };
-        if (!deliver_fragment(t, src, pi, &e))
+        if (!deliver_fragment(t, src, pi, &e)) {
+            src->partial_retry = (uint8_t)(pi + 1);
             return false;
+        }
         arm_group_timer(src);
         src->settle_owed = src->read_offset - src->pending.len;
     }
@@ -1092,7 +1137,7 @@ static bool flush_fragments(tailer *t, source *src)
 
 static void settle(source *src)
 {
-    if (src->settle_owed) {
+    if (src->settle_owed && !src->join_active) {
         settle_discarded(src, src->settle_owed);
         src->settle_owed = 0;
     }
@@ -1132,6 +1177,7 @@ bool tailer_flush(tailer *t, source *src)
         buf_reset(&src->pending);
         src->pending_open = false;
         src->skipping = false;
+        src->partial_retry = 0;
         for (int pi = 0; pi < 2; pi++) {
             src->partial_active[pi]    = false;
             src->partial_truncated[pi] = false;

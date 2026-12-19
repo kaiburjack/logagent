@@ -156,6 +156,7 @@ struct source {
     uint64_t   partial_end[2];
     bool       partial_active[2];
     bool       partial_truncated[2];
+    uint8_t    partial_retry; // Refused final fragment's stream index plus one.
     bool       crossed;
     uint64_t   crossed_start;
     uint64_t   settle_owed;
@@ -171,6 +172,7 @@ struct source {
     log_stream join_stream;
     uint32_t   join_lines;
     bool       join_active;
+    bool       join_retry_single;
     bool       join_truncated;
     bool       join_reassembled;
     bool       join_python;

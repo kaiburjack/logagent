@@ -191,6 +191,222 @@ static void test_cut_and_timeout_reset_state(void)
     config_free(c);
 }
 
+static void test_full_header_retry(void)
+{
+    config *c = parse(PROGRAM
+        "        rules:\n"
+        "          - { when: 'raw = HEADER', action: start }\n"
+        "          - { when: open, action: append }\n"
+        "        fallback: single\n" USE);
+    if (!c)
+        return;
+    multiline_rule rule = c->multiline.dflt;
+    rule.max_bytes = 6;
+    const char *input = OUT "HEADER\n" OUT "a\n" OUT "b\n";
+    for (int refuse = -1; refuse <= 0; refuse++) {
+        fixture f;
+        setup(&f, &rule);
+        f.refuse = refuse;
+        CHECK(feed(&f, input));
+        CHECK(tailer_flush_eof(&f.t, f.src));
+        CHECK_U64(f.n, 3);
+        CHECK_STR(f.events[0].msg, "HEADER");
+        CHECK_STR(f.events[1].msg, "a");
+        CHECK_STR(f.events[2].msg, "b");
+        CHECK_U64(f.src->safe_offset, strlen(input));
+        cleanup(&f);
+    }
+    config_free(c);
+}
+
+static void test_auto_single_after_dump_retry(void)
+{
+    config *c = parse("parse:\n  multiline: { use: builtin.auto }\n");
+    if (!c)
+        return;
+    static const char *const singles[] = {
+        "method=GET path=/health response_code=200",
+        "10.0.0.5 - - [10/Oct/2000:13:55:36 -0700] \"GET /index HTTP/1.1\" 200 7",
+    };
+    for (unsigned named = 0; named < 2; named++) {
+        multiline_rule rule = named ? c->multiline.dflt : multiline_rule_defaults();
+        if (!named)
+            rule.mode = ML_AUTO;
+        for (size_t i = 0; i < _Countof(singles); i++) {
+            fixture f;
+            setup(&f, &rule);
+            // A klog process temporarily uses Go dump boundaries. The
+            // receiver accepts the panic and then refuses the access line.
+            const char *before = OUT "I0101 13:15:36.123456       1 server.go:77] \"done\"\n"
+                                 OUT "panic: timeout\n";
+            CHECK(feed(&f, before));
+            char input[256];
+            snprintf(input, sizeof(input), OUT "%s\n" OUT "  next\n" OUT "  detail\n", singles[i]);
+            f.refuse = 2;
+            CHECK(!feed(&f, input));
+            CHECK_U64(f.n, 2);
+            CHECK_U64(f.src->safe_offset, strlen(before));
+            f.refuse = 2;
+            CHECK(!feed(&f, ""));
+            CHECK(feed(&f, ""));
+            CHECK(tailer_flush_eof(&f.t, f.src));
+            CHECK_U64(f.n, 4);
+            CHECK_STR(f.events[2].msg, singles[i]);
+            CHECK_STR(f.events[3].msg, "  next\n  detail");
+            CHECK_U64(f.src->safe_offset, strlen(before) + strlen(input));
+            cleanup(&f);
+        }
+    }
+    config_free(c);
+}
+
+static void test_final_fragments_retry_order(void)
+{
+    config *c = parse("parse:\n  multiline: { use: builtin.go }\n");
+    if (!c)
+        return;
+    for (unsigned named = 0; named < 2; named++) {
+        multiline_rule rule = named ? c->multiline.dflt : multiline_rule_defaults();
+        if (!named)
+            rule.mode = ML_GO;
+        for (int refuse = -1; refuse < 3; refuse++) {
+            fixture f;
+            setup(&f, &rule);
+            f.track = true;
+            // Finish the open group's stream first even though the other
+            // stream began its fragment earlier. A retry may see no group.
+            const char *input = OUT "hello\n" TS " stderr P other\n" TS " stdout P {}\n";
+            CHECK(feed(&f, input));
+            CHECK(f.src->join_active && f.n == 0);
+            f.src->finished = true;
+            if (refuse >= 0) {
+                for (int i = 0; i < 2; i++) {
+                    f.refuse = refuse;
+                    CHECK(!tailer_flush_eof(&f.t, f.src));
+                    CHECK_U64(f.n, (unsigned)refuse);
+                    CHECK_U64(f.src->safe_offset, 0);
+                }
+            }
+            CHECK(tailer_flush_eof(&f.t, f.src));
+            CHECK_U64(f.n, 3);
+            CHECK_STR(f.events[0].msg, "hello");
+            CHECK_STR(f.events[1].msg, "{}");
+            CHECK_STR(f.events[2].msg, "other");
+            CHECK(f.events[1].reassembled && f.events[2].reassembled);
+            CHECK_U64(f.events[1].safe, strlen(OUT "hello\n"));
+            CHECK(!tailer_has_buffered(f.src));
+            uint64_t first = f.src->ring_head;
+            source_ack(f.src, first);
+            source_ack(f.src, first + 1);
+            CHECK_U64(f.src->safe_offset, strlen(OUT "hello\n"));
+            source_ack(f.src, first + 2);
+            CHECK_U64(f.src->safe_offset, strlen(input));
+            cleanup(&f);
+        }
+    }
+    config_free(c);
+}
+
+static void test_final_fragments_after_capped_group(void)
+{
+    multiline_rule rule = multiline_rule_defaults();
+    rule.mode = ML_INDENTED;
+    rule.max_lines = 1;
+    const char *input = TS " stderr P earlier\n" OUT "full\n" TS " stdout P later\n";
+    for (int refuse = -1; refuse <= 0; refuse++) {
+        fixture f;
+        setup(&f, &rule);
+        f.refuse = refuse;
+        CHECK(feed(&f, input));
+        CHECK_U64(f.src->safe_offset, 0);
+        f.src->finished = true;
+        CHECK(tailer_flush_eof(&f.t, f.src));
+        CHECK_U64(f.n, 3);
+        CHECK_STR(f.events[0].msg, "full");
+        CHECK_STR(f.events[1].msg, "earlier");
+        CHECK_STR(f.events[2].msg, "later");
+        CHECK_U64(f.src->safe_offset, strlen(input));
+        cleanup(&f);
+    }
+}
+
+static void test_discarded_after_group(void)
+{
+    multiline_rule rule = multiline_rule_defaults();
+    rule.mode = ML_INDENTED;
+    const char *input = OUT "header\n" OUT "  detail\n" TS " stderr P \n" TS " stdout P \n";
+    for (unsigned expire = 0; expire < 2; expire++) {
+        fixture f;
+        setup(&f, &rule);
+        f.track = true;
+        CHECK(feed(&f, input));
+        CHECK(f.src->join_active && f.n == 0);
+        CHECK_U64(f.src->safe_offset, 0);
+        f.refuse = 0;
+        CHECK(!tailer_flush_eof(&f.t, f.src));
+        CHECK(tailer_flush(&f.t, f.src));
+        CHECK_U64(f.src->safe_offset, 0);
+        if (expire)
+            CHECK(!tailer_flush_expired(&f.t, f.src, UINT64_MAX));
+        else
+            CHECK(tailer_flush_eof(&f.t, f.src));
+        CHECK_U64(f.n, 1);
+        CHECK_STR(f.events[0].msg, "header\n  detail");
+        CHECK_U64(f.events[0].safe, strlen(OUT "header\n" OUT "  detail\n"));
+        CHECK(!tailer_has_buffered(f.src));
+        CHECK_U64(f.src->safe_offset, 0);
+        source_ack(f.src, f.src->ring_head);
+        CHECK_U64(f.src->safe_offset, strlen(input));
+        cleanup(&f);
+    }
+}
+
+static void test_traceback_byte_limit(void)
+{
+    config *c = parse("parse:\n  multiline: { use: builtin.auto }\n");
+    if (!c)
+        return;
+    const char *header = "Traceback (most recent call last):";
+    for (unsigned named = 0; named < 2; named++) {
+        multiline_rule rule = named ? c->multiline.dflt : multiline_rule_defaults();
+        if (!named)
+            rule.mode = ML_AUTO;
+        rule.max_bytes = (uint32_t)strlen(header);
+        for (int refuse = -1; refuse <= 0; refuse++) {
+            fixture f;
+            setup(&f, &rule);
+            f.refuse = refuse;
+            // The traceback filled its group. The next header must be
+            // able to select Node even if the first flush had to retry.
+            const char *input = OUT "Traceback (most recent call last):\n"
+                                OUT "TypeError: bad\n" OUT "  detail\n";
+            CHECK(feed(&f, input));
+            CHECK(tailer_flush_eof(&f.t, f.src));
+            CHECK_U64(f.n, 2);
+            CHECK_STR(f.events[0].msg, header);
+            CHECK_STR(f.events[1].msg, "TypeError: bad\n  detail");
+            CHECK_U64(f.src->safe_offset, strlen(input));
+            cleanup(&f);
+        }
+        fixture f;
+        rule.max_bytes += 2;
+        setup(&f, &rule);
+        // The continuation itself crosses the cap. Its new group starts
+        // without the Python state that belonged to the previous header.
+        const char *input = OUT "Traceback (most recent call last):\n"
+                            OUT "    print(x)\n" OUT "TypeError: bad\n";
+        CHECK(feed(&f, input));
+        CHECK(tailer_flush_eof(&f.t, f.src));
+        CHECK_U64(f.n, 3);
+        CHECK_STR(f.events[0].msg, header);
+        CHECK_STR(f.events[1].msg, "    print(x)");
+        CHECK_STR(f.events[2].msg, "TypeError: bad");
+        CHECK_U64(f.src->safe_offset, strlen(input));
+        cleanup(&f);
+    }
+    config_free(c);
+}
+
 #define DB(prefix) LIB \
     "    patterns:\n" \
     "      db:\n" \
@@ -1192,6 +1408,12 @@ void suite_join(void)
     test_run("join/json-reload", test_json_reload);
     test_run("join/reports", test_reports);
     test_run("join/cuts", test_cut_and_timeout_reset_state);
+    test_run("join/full-header-retry", test_full_header_retry);
+    test_run("join/auto-single-after-dump-retry", test_auto_single_after_dump_retry);
+    test_run("join/final-fragments-retry-order", test_final_fragments_retry_order);
+    test_run("join/final-fragments-capped", test_final_fragments_after_capped_group);
+    test_run("join/discarded-after-group", test_discarded_after_group);
+    test_run("join/traceback-byte-limit", test_traceback_byte_limit);
     test_run("join/head-captures-reload", test_head_captures_after_reload);
     test_run("join/single-retry", test_single_priority_and_retry);
     test_run("join/decoded-map-head", test_decoded_maps_survive_group_growth_and_retry);

@@ -1470,8 +1470,9 @@ static void test_a_discarded_tail_does_not_settle_past_an_open_group(void)
     r.mode             = ML_INDENTED;
     r.flush_timeout_ms = 60000;
     tailer t;
-    sink   s;
-    tailer_for(&t, &s, &r);
+    sink   s = { 0 };
+    CHECK(tailer_init(&t, 4096, 256, 512, collect_and_settle, &s));
+    tailer_set_multiline(&t, rule_ret, &r);
 
     char text[1024];
     int  n = snprintf(text, sizeof(text), TS " stdout F head\n" TS " stdout F   ");
@@ -1496,6 +1497,8 @@ static void test_a_discarded_tail_does_not_settle_past_an_open_group(void)
     CHECK(tailer_flush_eof(&t, src));
     CHECK_U64((uint64_t)s.n, 1);
     CHECK(s.truncated[0]);
+    CHECK_U64(src->safe_offset, src->read_offset);
+    CHECK(!tailer_has_buffered(src));
     unlink(path);
     source_release(src);
     tailer_free(&t);
