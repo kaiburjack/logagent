@@ -140,8 +140,19 @@ compare them only with each other.
   agent CPU seconds, peak RSS and compressed bytes. Defaults are five rounds
   and 80,000 lines per file across 16 files. Use `--files 1 --lines 1280000`
   to concentrate the same traffic in a single pod.
+  Use `--parsing auto` to run the built-in text and multiline detectors
+  for all inputs, including proxies. Use `--parsing omit` to leave the
+  entire `parse` section out. JSON remains enabled, text stays raw and
+  multiline joining is off. Both options check the corresponding parser
+  counters on delivery. They skip the duplicate `logfmt` input in the
+  proxy drill. The burst drill only checks delivery.
   With `--field-rows` the drill replays the two JSON inputs from `queued.py`
   and a five-field variant where the sequence number changes on every line.
+  With `--escaped-json` it cycles through 1,024 JSON messages per input in
+  one file. The five inputs cover a 17-frame stack trace, a first escape
+  after 500 or more bytes, escaped Unicode including a surrogate pair,
+  a three-byte decoded message, and dense newline, tab and carriage return
+  escapes. The generator runs before the timed section.
   With `--proxy` it models one busy `istio-proxy` container and labels
   Loki streams by `response_code`. The `istio` and `logfmt` rows replay the
   same 24-field logfmt access lines in each parser mode. The `istio-msg`
@@ -1122,6 +1133,38 @@ Across 17 inputs of 20,000 lines each, all 341 compressed Loki requests
 matched byte for byte. Six additional comparisons with 10,000 records
 each delivered identical ordered entries to Loki, Elasticsearch and
 OTLP. Request boundaries sometimes differed.
+
+### Built-in parsing and JSON escape decoding
+
+The shared record and sink optimizations also run without custom format
+or join programs. Comparing `f189acc` with `1f99e49` on static Linux ARM64,
+the median paired CPU reduction in 12 runs of the built-in `auto` modes
+was 3.0% for 1,200,000 Spring lines and 8.0% for 240,000 Istio logfmt
+lines. Each Spring record had four fields and each Istio record had 24.
+With both modes set to `auto` and 65,536 Istio records waiting for a
+stalled sink, median RSS fell from 29,856 to 19,832 KiB in five runs.
+Omitting `parse` kept the Istio messages raw. Only the smaller offset
+slots helped that queue, bringing RSS from 55,488 to 55,244 KiB.
+
+JSON escapes can decode into unused space in the current arena block.
+Only the decoded length plus the terminator is allocated, subject to the
+usual alignment. If the remaining input does not fit, the decoder first
+counts the bytes it needs. Long strings reuse the checked prefix and copy
+ordinary runs together.
+
+These are whole-agent CPU medians from 18 runs per static Linux ARM64
+build, with one file and an accepting Loki receiver. Use
+`drills/loki-cpu.py BEFORE AFTER --escaped-json --lines N --rounds 9`
+with the line count for the row of interest. All 400 compressed requests
+in a separate comparison of 20 JSON inputs matched byte for byte.
+
+| Input | Lines | CPU on `1f99e49` | CPU with the new decoder |
+|---|---:|---:|---:|
+| Stack trace | 310,000 | 409.6 ms | 244.0 ms |
+| Late escape | 400,000 | 381.0 ms | 210.6 ms |
+| Escaped Unicode | 1,200,000 | 289.3 ms | 238.2 ms |
+| Tiny | 2,000,000 | 312.5 ms | 307.5 ms |
+| Dense escapes | 720,000 | 355.1 ms | 277.4 ms |
 
 ## experiments/
 

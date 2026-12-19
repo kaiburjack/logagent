@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import json
 import os
 import resource
 import socket
@@ -15,6 +16,23 @@ FILES = 16
 SHAPES = ("json", "access", "rotate", "plain")
 FIELD_ROWS = ("5fields", "vary5", "12fields")
 PROXY_ROWS = ("istio", "logfmt", "istio-msg", "default")
+ESCAPED_ROWS = ("stack", "late", "unicode", "tiny", "dense")
+
+
+def escaped_message(shape, n):
+    if shape == "stack":
+        frames = "".join(f"\tat org.example.runner.Connection.reset(User.java:{k})\n"
+                         for k in range(10, 27))
+        value = f"IllegalArgumentException: bad request {n}\n{frames}"
+    elif shape == "late":
+        value = "x" * (500 + n % 71) + '\n"oops"'
+    elif shape == "unicode":
+        value = f"\u00e9\U0001f638\u03b1\u03b2\u3053\u3093\u306b\u3061\u306f{n}"
+    elif shape == "tiny":
+        value = "a\nb"
+    else:
+        value = "\n\t\r" * (5 + n % 80)
+    return json.dumps({"level": "warn", "msg": value, "status": 400}, separators=(",", ":"))
 
 
 def proxy_message(shape, n):
@@ -83,12 +101,12 @@ def spring_log(loggen, path, lines):
             proc.terminate()
 
 
-def generate(root, shape, lines, files=FILES, loggen=None):
+def generate(root, shape, lines, files=FILES, loggen=None, parsing=None):
     inflight = 8192
     enrich = ""
     batching = "batch_entries: 1000\n    batch_timeout: 100ms"
     mode = "auto"
-    if shape in PROXY_ROWS:
+    if shape in PROXY_ROWS and parsing != "auto":
         mode = "logfmt" if shape == "logfmt" else "istio"
     if shape == "spring" or shape in PROXY_ROWS:
         inflight = 16384
@@ -102,13 +120,14 @@ def generate(root, shape, lines, files=FILES, loggen=None):
     if shape == "bursts":
         batching = "queue_records: 262144\n    batch_entries: 1024\n    batch_timeout: 10ms"
         lines = 0
-    (root / "config.yaml").write_text(f"""
-input: {{ pods_dir: {root}/pods, start_position: beginning, inflight_per_file: {inflight} }}
-{enrich}parse:
+    parse = "" if parsing == "omit" else f"""parse:
   text: {{ default: {mode} }}
   json: {{ enabled: true, max_fields: 128 }}
   multiline: {{ default: auto, flush_timeout: 1s }}
-redact:
+"""
+    (root / "config.yaml").write_text(f"""
+input: {{ pods_dir: {root}/pods, start_position: beginning, inflight_per_file: {inflight} }}
+{enrich}{parse}redact:
   keys: [password, passwd, secret, token, api_key, apikey, access_key, secret_key, private_key, authorization, credential, cookie, session]
   shapes: [bearer, jwt, aws_key, gcp_key, pem]
 sinks:
@@ -130,19 +149,36 @@ routes:
         fixed = queued_shapes["5fields" if shape == "vary5" else shape]
         if shape == "vary5" and '"seq":1782' not in fixed:
             raise RuntimeError("expected the sequence field in the five-field input")
+    if shape in ESCAPED_ROWS:
+        escaped = [escaped_message(shape, i) for i in range(1024)]
     container = "istio-proxy" if shape in PROXY_ROWS else "app"
     for i in range(files):
         folder = root / f"pods/ns{i}_pod{i}_{i:08d}-0000-0000-0000-000000000000/{container}"
         folder.mkdir(parents=True)
         with (folder / "0.log").open("w") as log:
             for n in range(lines):
-                body = proxy_message(shape, n) if shape in PROXY_ROWS else fixed or message(shape, n, i)
+                if shape in ESCAPED_ROWS:
+                    body = escaped[n % len(escaped)]
+                elif shape in PROXY_ROWS:
+                    body = proxy_message(shape, n)
+                else:
+                    body = fixed or message(shape, n, i)
                 if shape == "vary5":
                     body = body.replace('"seq":1782', f'"seq":{n + 1000}')
                 log.write(f"2026-08-23T10:00:00.{n:09d}Z stdout F {body}\n")
 
 
-def wait_for_delivery(agent, expected, proxy=None, destinations=()):
+def expected_parser(shape, parsing):
+    if shape in ESCAPED_ROWS:
+        return "json"
+    if not parsing or shape == "bursts":
+        return None
+    if shape in FIELD_ROWS or shape in ("json", "access", "rotate"):
+        return "json"
+    return "raw" if parsing == "omit" or shape == "plain" else "text"
+
+
+def wait_for_delivery(agent, expected, proxy=None, destinations=(), verify=None):
     deadline = time.monotonic() + 30
     total = expected * max(1, len(destinations))
     sent = 0
@@ -162,13 +198,18 @@ def wait_for_delivery(agent, expected, proxy=None, destinations=()):
                 delivered = sum(int(s.split()[-1]) for s in counts if f'sink="{name}"' in s)
                 if delivered != expected:
                     raise RuntimeError(f"{name} sent {delivered} of {expected} records")
-            if proxy:
-                parsed = sum(int(s.split()[-1]) for s in metrics
-                             if s.startswith("logagent_text_parsed_total"))
+            if proxy or verify:
+                for kind in ("text", "json"):
+                    parsed = sum(int(s.split()[-1]) for s in metrics
+                                 if s.startswith(f"logagent_{kind}_parsed_total"))
+                    want = expected if (verify or "text") == kind else 0
+                    if parsed != want:
+                        raise RuntimeError(f"{kind} parsed {parsed} lines, expected {want}")
+            if proxy and proxy != "default":
                 lifted = sum(int(s.split()[-1]) for s in metrics
                              if s.startswith("logagent_fields_lifted_total"))
-                if parsed != expected or (proxy != "default" and lifted != 24 * expected):
-                    raise RuntimeError(f"{proxy} parsed {parsed} lines and lifted {lifted} fields")
+                if lifted != 24 * expected:
+                    raise RuntimeError(f"{proxy} lifted {lifted} fields, expected {24 * expected}")
             return sum(int(s.split()[-1]) for s in metrics
                        if s.startswith("logagent_loki_sent_bytes_total"))
     raise TimeoutError(f"sent {sent} of {total} records")
@@ -207,7 +248,8 @@ def feed_spring(path, source, lines):
             out.flush()
 
 
-def measure(binary, root, expected, bursts=False, paced=False, proxy=None, destinations=()):
+def measure(binary, root, expected, bursts=False, paced=False, proxy=None, destinations=(),
+            verify=None):
     positions = root / "positions"
     if bursts or paced:
         path = next(root.glob("pods/*/*/0.log"))
@@ -219,7 +261,7 @@ def measure(binary, root, expected, bursts=False, paced=False, proxy=None, desti
         if paced:
             feed_spring(path, root / "spring.log", expected)
         wire = (deliver_bursts(agent, path) if bursts
-                else wait_for_delivery(agent, expected, proxy, destinations))
+                else wait_for_delivery(agent, expected, proxy, destinations, verify))
         filename, key = ("smaps_rollup", "Rss:") if bursts else ("status", "VmHWM:")
         status = Path(f"/proc/{agent.pid}/{filename}").read_text().splitlines()
         rss = int(next(s.split()[1] for s in status if s.startswith(key)))
@@ -254,10 +296,14 @@ def main():
                       help="replay queued.py JSON records with fixed or changing field values")
     mode.add_argument("--proxy", action="store_true",
                       help="replay Envoy logfmt access logs through istio and logfmt modes")
+    mode.add_argument("--escaped-json", action="store_true",
+                      help="replay JSON stacks, late escapes, Unicode, short and dense escapes")
+    parser.add_argument("--parsing", choices=("auto", "omit"),
+                        help="force built-in text and multiline auto or omit the parse section")
     parser.add_argument("--paced", action="store_true", help="feed loggen lines at 30000/s")
     args = parser.parse_args()
     if args.files is None:
-        args.files = 1 if args.loggen or args.proxy else FILES
+        args.files = 1 if args.loggen or args.proxy or args.escaped_json else FILES
     if args.loggen and args.files != 1:
         parser.error("the loggen drill models one busy pod per agent")
     if args.paced and not args.loggen:
@@ -271,12 +317,17 @@ def main():
         if args.field_rows:
             shapes = FIELD_ROWS
         if args.proxy:
-            shapes = PROXY_ROWS
+            # The logfmt and istio inputs are identical with a mode override.
+            shapes = tuple(s for s in PROXY_ROWS if not args.parsing or s != "logfmt")
+        if args.escaped_json:
+            shapes = ESCAPED_ROWS
         when = "after delivery" if args.bursts else "peak"
         for shape in shapes:
             with tempfile.TemporaryDirectory() as work:
                 root = Path(work)
-                generate(root, shape, args.lines, args.files, args.loggen)
+                generate(root, shape, args.lines, args.files, args.loggen, args.parsing)
+                proxy = shape if args.proxy and args.parsing != "omit" else None
+                verify = expected_parser(shape, args.parsing)
                 if args.paced:
                     path = next(root.glob("pods/*/*/0.log"))
                     path.rename(root / "spring.log")
@@ -288,7 +339,7 @@ def main():
                             raise RuntimeError("local receiver exited")
                         binary = (args.before, args.after)[i]
                         runs[i].append(measure(binary, root, args.files * args.lines,
-                                               args.bursts, args.paced, shape if args.proxy else None))
+                                               args.bursts, args.paced, proxy, verify=verify))
                 for label, samples in zip(("before", "after"), runs):
                     cpu, rss, wire = map(median, zip(*samples))
                     print(f"{shape:7} {label:6} {cpu:.6f} CPU s  {rss:g} KiB {when}  "

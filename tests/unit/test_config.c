@@ -177,12 +177,15 @@ static void test_defaults(void)
     CHECK_STR(c->telemetry.listen, "0.0.0.0:9550");
     CHECK(c->telemetry.level == LOG_INFO);
     CHECK(c->json.enabled);
+    CHECK(c->text.dflt == TEXT_NONE && !c->text.custom);
     CHECK(c->multiline.dflt.mode == ML_NONE);
 
     CHECK_U64(c->json.max_line_bytes, c->input.max_line_bytes);
     config *unset = load("# nothing set\n");
     CHECK(unset != nullptr);
     if (unset) {
+        CHECK(unset->json.enabled && unset->text.dflt == TEXT_NONE && !unset->text.custom);
+        CHECK(unset->multiline.dflt.mode == ML_NONE && !unset->multiline.dflt.program);
         CHECK_U64(unset->json.max_line_bytes, c->json.max_line_bytes);
         CHECK_U64(unset->input.max_line_bytes, c->input.max_line_bytes);
         config_free(unset);
