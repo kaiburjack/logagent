@@ -1450,6 +1450,10 @@ static pod_end_known meta_terminated(void *ud, const pod_identity *id, uint64_t 
         if (strcmp(k, id->container) != 0 || !end_get(v, &of, &t))
             continue;
         if (of == instance) {
+            const char *done = blob_get(e->done, e->done_count, id->container);
+            // Running containers have only a previous exit. A terminated
+            // container can report both its own exit and the one before.
+            t.previous = !done || (*done && instance < strtoull(done, nullptr, 10));
             *out = t;
             return POD_END_KNOWN;
         }

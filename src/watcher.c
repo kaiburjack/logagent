@@ -961,13 +961,27 @@ static uint64_t now_file_ns(void)
     return stamp_ns(&ts);
 }
 
-static bool container_finished(const watcher *w, const pod_identity *pod, const char *path)
+// A restarted sidecar can reuse 0.log even as restartCount advances.
+// Its predecessor's exit must not close a newer file at each quiet EOF.
+// finishedAt has second precision, so the entire last second is valid.
+static bool before_log(const pod_termination *end, uint64_t stamp)
+{
+    return end->previous && end->finished_s < stamp / UINT64_C(1000000000);
+}
+
+static bool container_finished(const watcher *w, const pod_identity *pod, const char *path,
+                               uint64_t stamp)
 {
     if (!w->t.meta.finished || !pod->namespace_)
         return false;
     uint64_t instance = POD_INSTANCE_UNKNOWN;
     instance_of(path, &instance);
-    return w->t.meta.finished(w->t.meta.ud, pod, instance);
+    if (!w->t.meta.finished(w->t.meta.ud, pod, instance))
+        return false;
+    pod_termination end;
+    return !stamp || instance == POD_INSTANCE_UNKNOWN || !w->t.meta.terminated ||
+           w->t.meta.terminated(w->t.meta.ud, pod, instance, &end) != POD_END_KNOWN ||
+           !before_log(&end, stamp);
 }
 
 static bool outlived_at(const watcher *w, const char *path)
@@ -976,13 +990,13 @@ static bool outlived_at(const watcher *w, const char *path)
     return w->scan_latest_known && instance_of(path, &instance) && instance < w->scan_latest;
 }
 
-static bool file_finished(const watcher *w, const char *path)
+static bool file_finished(const watcher *w, const char *path, uint64_t birth)
 {
     if (outlived_at(w, path))
         return true;
     pod_identity id = { 0 };
     source_parse_path(path, &id);
-    bool finished = container_finished(w, &id, path);
+    bool finished = container_finished(w, &id, path, birth);
     pod_identity_free(&id);
     return finished;
 }
@@ -1156,7 +1170,10 @@ static void adopt_file(watcher *w, const char *path, const struct stat *st)
     if (w->cfg.termination_records && instance_of(path, &instance))
         owes_end = checkpoint_owes_end(w->cp, st->st_dev, st->st_ino, birth) ||
                    (!recorded && stamp_ns(&st->st_mtim) >= checkpoint_ends_since(w->cp));
-    if (offset >= (uint64_t)st->st_size && file_finished(w, path) && !owes_end) {
+    // For a nonempty log already acknowledged through its end, a newer
+    // inode (e.g. a copied file) must not resurrect its termination.
+    if (offset >= (uint64_t)st->st_size && !owes_end &&
+        file_finished(w, path, st->st_size ? 0 : birth)) {
         if (!recorded)
             hold_start(w, st, birth, offset, path);
         return;
@@ -1728,12 +1745,19 @@ static void set_ahead(source *src, source *ahead)
     src->told_left = 0;
 }
 
+static uint64_t log_stamp(const source *src)
+{
+    // At an empty EOF there is no CRI timestamp yet. Prefer the actual
+    // line time once available, including on resume from a checkpoint.
+    return !src->read_offset && src->eof ? src->birth_ns : src->last_cri_ns;
+}
+
 static void note_finished(watcher *w)
 {
     for (uint32_t i = 0; i < w->count; i++) {
         source *src      = w->sources[i];
         bool    finished = src->superseded || src->outlived ||
-                        container_finished(w, &src->pod, src->path);
+                        container_finished(w, &src->pod, src->path, log_stamp(src));
         if (finished && !src->finished && !src->retired && src->fd >= 0)
             src->maybe_more = true;
         src->finished = finished;
@@ -2453,6 +2477,9 @@ static void say_end(watcher *w, source *src, uint64_t now)
     pod_end_known   known = POD_END_NEVER;
     if (instance_of(src->path, &instance) && w->t.meta.terminated && src->pod.namespace_)
         known = w->t.meta.terminated(w->t.meta.ud, &src->pod, instance, &end);
+    // A deletion or a later numbered file can also trigger this path.
+    if (known == POD_END_KNOWN && before_log(&end, log_stamp(src)))
+        known = POD_END_NEVER;
     if (known == POD_END_KNOWN) {
         if (!tailer_emit_end(&w->t, src, instance, &end)) {
             src->end_wait_ms = 0;
@@ -2655,6 +2682,10 @@ bool watcher_work(void *ud)
         bool   blocked = false;
         bool   retry   = src->cut_pending;
         size_t n       = tailer_pump(&w->t, src, slice, &blocked);
+        // The first read can disprove a finish inferred from the name.
+        // Check before reap flushes partial lines and multiline groups.
+        if (src->finished && !src->superseded && !src->outlived && src->eof)
+            src->finished = container_finished(w, &src->pod, src->path, log_stamp(src));
         budget -= n;
         if (n > 0)
             src->idle_since_ms = now;

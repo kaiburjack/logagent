@@ -19,6 +19,7 @@ typedef struct {
     int32_t  signal;
     uint64_t finished_s;
     char     reason[64];
+    bool     previous; // The status reports a newer instance of this container.
 } pod_termination;
 
 typedef enum {

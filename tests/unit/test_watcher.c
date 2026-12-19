@@ -6255,6 +6255,117 @@ static void test_a_position_under_a_rotated_name_owes_no_end(void)
     env_done(&v);
 }
 
+static void test_previous_exit_on_a_reused_log(void)
+{
+    env v;
+    env_init(&v);
+    v.track = v.ends = true;
+    v.linger_ms = 300;
+    pods_reset();
+    uint64_t said = ends_said();
+
+    // A restarted sidecar still writes 0.log. The status for instance
+    // zero describes its previous process, which exited at 09:00:05.
+    const char *fresh = "2026-08-21T09:00:06.000000000Z stdout F live\n";
+    append_raw(v.log, fresh);
+    pods_say(true, POD_END_KNOWN, 137, 0, "OOMKilled");
+    g_pods.end.previous = true;
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 0);
+    CHECK(has_message(&v, "live"));
+    mono_advance(400);
+    pump(&v);
+    CHECK_U64(watcher_source_count(v.w), 1);
+    env_restart(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 0);
+    CHECK_U64((uint64_t)v.n, 1);
+
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-090007", v.log);
+    CHECK(rename(v.log, rotated) == 0);
+    append_raw(v.log, "2026-08-21T09:00:07.500000000Z stdout P left\n");
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 1);
+    append_raw(v.log, "2026-08-21T09:00:07.900000000Z stdout F right\n");
+    pump(&v);
+    CHECK(has_message(&v, "leftright"));
+    CHECK_U64(ends_said() - said, 0);
+
+    // The second containing the final line is a valid finish time.
+    pods_say(true, POD_END_KNOWN, 0, 0, "Completed");
+    g_pods.end.finished_s = ENDED_S + 2;
+    g_pods.end.previous = true;
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK(has_message(&v, "container terminated: Completed (exit code 0, restart 0)"));
+    CHECK_U64(v.made_ts, (ENDED_S + 3) * UINT64_C(1000000000) - 1);
+    mono_advance(400);
+    pump(&v);
+    watcher_scan(v.w);
+    pump(&v);
+    env_restart(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1);
+    CHECK_U64((uint64_t)v.n, 3);
+    env_done(&v);
+}
+
+static void test_reused_log_lifetime(void)
+{
+    env v;
+    for (unsigned emit = 0; emit < 2; emit++) {
+        env_init(&v);
+        v.meta = v.track = true;
+        v.ends = emit != 0;
+        v.linger_ms = 300;
+        pods_reset();
+        append_raw(v.log, "2026-08-21T09:00:06.000000000Z stdout P left\n");
+        env_open(&v, false);
+        pump(&v);
+        pods_say(true, POD_END_KNOWN, 1, 0, "Error");
+        g_pods.end.previous = true;
+        watcher_scan(v.w);
+        pump(&v);
+        mono_advance(400);
+        pump(&v);
+        CHECK_U64((uint64_t)v.n, 0);
+        CHECK_U64(watcher_source_count(v.w), 1);
+        append_raw(v.log, "2026-08-21T09:00:06.100000000Z stdout F right\n");
+        pump(&v);
+        CHECK(has_message(&v, "leftright"));
+        CHECK(unlink(v.log) == 0);
+        watcher_scan(v.w);
+        pump(&v);
+        CHECK_U64((uint64_t)v.made, 0);
+        CHECK_U64((uint64_t)v.n, 1);
+        env_done(&v);
+    }
+
+    env_init(&v);
+    v.track = v.ends = true;
+    pods_reset();
+    append_raw(v.log, "");
+    uint64_t birth = path_birth_ns(v.log) / UINT64_C(1000000000);
+    if (birth > 1) {
+        pods_say(true, POD_END_KNOWN, 1, 0, "Error");
+        g_pods.end.previous = true;
+        g_pods.end.finished_s = birth - 1;
+    }
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 0);
+    // A current exit still applies to an empty file, even if the
+    // runtime creates the file after the container stops.
+    pods_say(true, POD_END_KNOWN, 1, 0, "Error");
+    pump(&v);
+    CHECK_U64((uint64_t)v.made, 1);
+    env_done(&v);
+}
+
 static void test_a_rotated_log_says_no_end(void)
 {
     env v;
@@ -6767,6 +6878,8 @@ void suite_watcher(void)
              test_a_finished_file_found_short_is_put_at_its_end);
     test_run("watcher/an-ended-instance-is-said-at-its-logs-end",
              test_an_ended_instance_is_said_at_its_logs_end);
+    test_run("watcher/previous-exit-on-a-reused-log", test_previous_exit_on_a_reused_log);
+    test_run("watcher/reused-log-lifetime", test_reused_log_lifetime);
     test_run("watcher/an-end-says-what-the-status-does", test_an_end_says_what_the_status_does);
     test_run("watcher/an-end-is-owed-across-a-restart", test_an_end_is_owed_across_a_restart);
     test_run("watcher/no-end-is-said-unasked", test_no_end_is_said_unasked);

@@ -1675,11 +1675,13 @@ static void test_how_an_instance_ended(void)
                                          ERROR_AT_ELEVEN "}}]"))));
     memset(&t, 0xff, sizeof(t));
     CHECK(m.terminated(m.ud, &app, 2, &t) == POD_END_KNOWN);
+    CHECK(!t.previous);
     CHECK_U64((uint64_t)t.exit_code, 137);
     CHECK_U64((uint64_t)t.signal, 0);
     CHECK_STR(t.reason, "OOMKilled");
     CHECK_U64(t.finished_s, NOON);
     CHECK(m.terminated(m.ud, &app, 1, &t) == POD_END_KNOWN);
+    CHECK(t.previous);
     CHECK_U64((uint64_t)t.exit_code, 1);
     CHECK_U64((uint64_t)t.signal, 0);
     CHECK_STR(t.reason, "Error");
@@ -1701,10 +1703,12 @@ static void test_how_an_instance_ended(void)
         pod_meta m2;
         podcache_pod_meta(again, &m2);
         CHECK(m2.terminated(m2.ud, &app, 2, &t) == POD_END_KNOWN);
+        CHECK(!t.previous);
         CHECK_U64((uint64_t)t.exit_code, 137);
         CHECK_STR(t.reason, "OOMKilled");
         CHECK_U64(t.finished_s, NOON);
         CHECK(m2.terminated(m2.ud, &app, 1, &t) == POD_END_KNOWN);
+        CHECK(t.previous);
         CHECK_U64((uint64_t)t.exit_code, 1);
         CHECK(m2.terminated(m2.ud, &init, 0, &t) == POD_END_KNOWN);
         CHECK(m2.terminated(m2.ud, &app, 3, &t) == POD_END_NOT_YET);
@@ -1721,6 +1725,7 @@ static void test_how_an_instance_ended(void)
                                          "\"lastState\":{\"terminated\":" OOM_AT_NOON "}}]"))));
     CHECK(m.generation(m.ud) != gen);
     CHECK(m.terminated(m.ud, &app, 2, &t) == POD_END_KNOWN);
+    CHECK(t.previous);
     CHECK_U64((uint64_t)t.exit_code, 137);
     CHECK(m.terminated(m.ud, &app, 3, &t) == POD_END_NOT_YET);
     CHECK(m.terminated(m.ud, &app, 1, &t) == POD_END_NEVER);
@@ -1737,6 +1742,7 @@ static void test_how_an_instance_ended(void)
         pod_meta m2;
         podcache_pod_meta(again, &m2);
         CHECK(m2.terminated(m2.ud, &app, 2, &t) == POD_END_KNOWN);
+        CHECK(t.previous);
         CHECK_U64((uint64_t)t.exit_code, 137);
         CHECK(m2.terminated(m2.ud, &app, 3, &t) == POD_END_NOT_YET);
         CHECK(!m2.finished(m2.ud, &app, 3));
@@ -1754,6 +1760,7 @@ static void test_how_an_instance_ended(void)
                                          "\"CrashLoopBackOff\"}},\"lastState\":{\"terminated\":"
                                          TERM_AT_FIVE_PAST "}}]"))));
     CHECK(m.terminated(m.ud, &app, 3, &t) == POD_END_KNOWN);
+    CHECK(!t.previous);
     CHECK_U64((uint64_t)t.exit_code, 143);
     CHECK_U64((uint64_t)t.signal, 15);
     CHECK_U64(t.finished_s, NOON + 300);

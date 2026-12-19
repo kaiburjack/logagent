@@ -15134,7 +15134,31 @@ static size_t ends_in(const it_lines *l)
     return n;
 }
 
-static void an_end_follows_its_log(bool via_cp)
+static void reused_sidecar_log(env *e, const char *path)
+{
+    const char *stamp = "2026-08-21T09:00:06.000000000Z";
+    it_append_cri(path, stamp, "stdout", "F", "new process");
+    CHECK(expect_lines(e, 1, 8000));
+    char rotated[PATH_MAX];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-090007", path);
+    CHECK(rename(path, rotated) == 0);
+    it_append_cri(path, stamp, "stdout", "F", "after rotation");
+    it_append_cri(path, stamp, "stdout", "P", "partial ");
+    CHECK(expect_lines(e, 2, 8000));
+    it_wait_settled(e->out, 500, 3000);
+    it_append_cri(path, stamp, "stdout", "F", "line");
+    CHECK(expect_lines(e, 3, 8000));
+    it_wait_settled(e->out, 500, 3000);
+    it_lines l = it_read_lines(e->out);
+    CHECK_U64(l.count, 3);
+    CHECK_U64(ends_in(&l), 0);
+    CHECK(find_message(&l, "new process") != nullptr);
+    CHECK(find_message(&l, "after rotation") != nullptr);
+    CHECK(find_message(&l, "partial line") != nullptr);
+    it_free_lines(&l);
+}
+
+static void an_end_follows_its_log(bool via_cp, bool reused)
 {
     env e;
     env_init(&e);
@@ -15145,8 +15169,15 @@ static void an_end_follows_its_log(bool via_cp)
     snprintf(dir, sizeof(dir), "%s/apistub", e.root);
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start_mode(&api, api_port, dir, 200, IT_STUB_APISERVER));
-    it_stub_set_pods(&api, WEB_POD("1", "\"restartCount\":0,\"containerID\":\"containerd://c0\","
-                                        "\"state\":{\"running\":{}}"));
+    if (reused)
+        it_stub_set_pods(&api,
+                         WEB_POD("1", "\"restartCount\":1,\"containerID\":\"containerd://c1\","
+                                      "\"state\":{\"running\":{}},\"lastState\":{\"terminated\":"
+                                      "{\"exitCode\":137,\"reason\":\"OOMKilled\",\"finishedAt\":"
+                                      "\"2026-08-21T09:00:05Z\",\"containerID\":\"containerd://c0\"}}"));
+    else
+        it_stub_set_pods(&api, WEB_POD("1", "\"restartCount\":0,\"containerID\":\"containerd://c0\","
+                                            "\"state\":{\"running\":{}}"));
 
     it_proc cp = { 0 };
     char    source[512];
@@ -15179,7 +15210,8 @@ static void an_end_follows_its_log(bool via_cp)
 
     char *first  = it_make_container_dir(e.root, "prod", "web-0", UID_A, "web", "0.log");
     char *second = it_make_container_dir(e.root, "prod", "web-0", UID_A, "web", "1.log");
-    write_lines(first, 2, "before it was killed");
+    if (!reused)
+        write_lines(first, 2, "before it was killed");
     env_config(&e,
                "input:\n"
                "  start_position: beginning\n"
@@ -15200,6 +15232,10 @@ static void an_end_follows_its_log(bool via_cp)
     setenv("NODE_NAME", "test-node", 1);
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_k8s_pods", 1, 8000));
+    if (reused) {
+        reused_sidecar_log(&e, first);
+        goto out;
+    }
     CHECK(expect_lines(&e, 2, 8000));
 
     write_lines(second, 1, "after the restart");
@@ -15279,12 +15315,17 @@ out:
 
 static void scenario_an_end_follows_its_log(void)
 {
-    an_end_follows_its_log(false);
+    an_end_follows_its_log(false, false);
 }
 
 static void scenario_cp_an_end_follows_its_log(void)
 {
-    an_end_follows_its_log(true);
+    an_end_follows_its_log(true, false);
+}
+
+static void scenario_cp_reused_sidecar_log(void)
+{
+    an_end_follows_its_log(true, true);
 }
 
 static void an_end_outlives_the_agent(bool asked)
@@ -33334,6 +33375,7 @@ int main(int argc, char **argv)
              scenario_cp_a_terminated_status_is_its_instances);
     test_run("an end follows its log", scenario_an_end_follows_its_log);
     test_run("cp: an end follows its log", scenario_cp_an_end_follows_its_log);
+    test_run("cp: a restarted sidecar reuses its log", scenario_cp_reused_sidecar_log);
     test_run("an end outlives the agent", scenario_an_end_outlives_the_agent);
     test_run("no end is recorded unasked", scenario_no_end_is_recorded_unasked);
     test_run("an end follows a deleted log", scenario_an_end_follows_a_deleted_log);

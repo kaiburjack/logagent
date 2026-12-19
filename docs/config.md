@@ -788,6 +788,11 @@ start (`StartError`, `ContainerCannotRun`) leaves an empty log, also followed by
 next instance's lines do not wait; they are read and sent as they come. A status that arrives after
 some of them puts the record behind them, with its earlier time.
 
+After a restart the runtime can reuse a log file name. If the file contains a CRI timestamp
+from a later second than the previous exit, the agent keeps reading it and ignores that exit.
+This keeps a rotation from reporting the previous instance's exit again. A line from the same
+second as the exit can still belong to that instance.
+
 **When there is none.** A status describes at most two instances: the one its restart count
 names and the one before. While the container waits to be restarted, it describes only the
 first. So there is no record for a log:
