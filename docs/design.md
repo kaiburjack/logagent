@@ -60,9 +60,9 @@ them all as one stream. A file is read only after the container's previous file 
 end and all its records are acknowledged. Otherwise, after an outage, the next instance's first
 lines would overtake the old backlog, and Loki would refuse the backlog as too far behind.
 
-**At-least-once is enforced by an in-flight ring per file.** Records leave a file in increasing
-offset order but are acknowledged out of order, because one record can go to two sinks with
-different speeds. Each record takes a ring slot. Acknowledging the head retires it immediately
+**At-least-once is enforced by an in-flight ring per file.** Records enter the ring in
+delivery order. A record can go to two sinks with different speeds, so acknowledgements
+can arrive out of order. Each record takes a ring slot. Acknowledging the head retires it immediately
 along with any consecutive slots already marked done. Only out-of-order acknowledgements need
 to set that marker. The *safe offset* is the end of the longest fully acknowledged prefix.
 It is the only thing written to the position file. A restart replays from the last byte
@@ -78,9 +78,12 @@ independently of how many slots it has allocated so far.
 pipeline refuses the record. The tailer stops mid-file and keeps its read offset. The kubelet's
 log files become the buffer: already sized, already rotated, and not the agent's memory.
 
-**Lines held in a multiline group are safe.** They are read from the file before they are
-emitted. But a group's bytes always sit *after* the end offset of every acknowledged record, so
-the safe offset cannot pass them. After a crash, the agent re-reads the group from its first line.
+**Lines held in a multiline group are safe.** Interleaved stdout and stderr fragments
+can finish in a different order than they began. The safe offset stays behind unfinished
+records, including an open group. If an empty fragment or the discarded tail of a long
+line follows that group, its position waits for the group's acknowledgement. At EOF
+the tailer retries a refused fragment before switching streams, even if the group
+that determined their order has already been accepted.
 
 The tailer counts accepted lines in each input chunk, including a partial chunk when a sink
 blocks. Only the group still open at the end of the chunk needs a timer. Opening or extending
@@ -199,9 +202,16 @@ Reloading the configuration discards the layout.
 
 A full match with field values of at most 255 bytes gives the line a layout ID.
 The scanner records the sum and maximum of the current decoded field lengths.
-The layout also identifies the range of fields that could supply a severity or
-HTTP status. Default severity inference reads their values in the original order.
-A different name, a partial match or a wide value uses the full field list.
+Restoring an implausible timestamp as a field clears that ID for the event.
+Verified JSON and logfmt layouts identify the range of fields that could supply
+a severity or HTTP status. Default severity inference reads their values in the
+original order. A changed projection uses the full field list.
+
+Compact JSON objects of 16 to 1,024 bytes can also reuse field positions.
+The scanner checks the whole line against one byte pattern tied to the layout
+ID. The pattern checks punctuation, legal digit ranges and unescaped strings.
+The parser reads levels and timestamps from the current input and checks the
+current field limits. A mismatch falls back to the ordinary JSON scanner.
 
 **Redaction can skip short strings.** A key in a message needs room for a separator
 and at least one byte of value. The shortest token shape is `Basic ` followed by four
@@ -246,6 +256,15 @@ original sequence even if the source has since been repositioned. The remaining 
 stores the size of everything after the message. At 255 bytes or more, a four-byte
 size immediately after the message includes its own length. The queue can therefore
 account for a record without walking its fields or consulting the current routes.
+
+**Small records from busy files can share an allocation.** A source with at least
+32 references can pack records up to 240 bytes for a single Loki owner into
+2,024-byte pages. A byte after each record locates its page. Each record keeps
+its own source reference and acknowledgement. The last release returns the page,
+even if records drain out of order or a replacement sink expands a record.
+The agent limits this pool to 1,024 pages. It stops opening pages when their
+total size exceeds live record bytes by more than 64 KiB. Other records use
+the ordinary allocation path.
 
 **Queued records can share field names, values and message prefixes.** Each pipeline can hold
 two tables, one for compact logfmt and one for other records. Each holds up to 512 bytes
@@ -307,8 +326,10 @@ first verifies that the keys, separators and values reconstruct the exact messag
 Repeated columns can occupy free slots when they save at least 64 bytes together.
 An occasional different value stays inline. Two consecutive differences retire that
 column from future comparisons. With verified field positions another slot can hold
-the lengths and column references, even when every value changes. A one-byte index
-then replaces those per-record tags. Queued records keep using their original slots
+the lengths, column references and quote mask, even when every value changes.
+A one-byte index then replaces those per-record tags. A four-byte word holds both
+the line length and the total size of the keys and values for request sizing.
+Queued records keep using their original slots
 through layout changes and sink replacement.
 
 The table remains valid through configuration changes and pipeline shutdown until the last
@@ -356,10 +377,13 @@ tags guarantees the same names, quotes, field lengths and shared values. The enc
 overwrites each inline value in both copies. Switching to indexed metadata clears
 the shared scratch space's lookup table.
 
-Snappy finds a candidate by matching four bytes. On little-endian machines it compares the
-next eight bytes at a time until the match ends or reaches 68 bytes, enough for a full
-64-byte copy and at least four more bytes. Longer runs still use the wider comparison loop.
-The input margin guarantees room for the first eight-byte comparison.
+Loki uses Snappy to compress the protobuf request. After a match the encoder
+looks for the next match immediately or one literal byte later. When table slots
+overlap or positions wrap, it performs the lookups in order.
+
+The gzip encoder keeps four recent positions together in each bucket of its
+64 KiB match table. LZ4 uses a 16 KiB table of 16-bit positions. Both encoders
+verify the candidate bytes in the current window before emitting a copy.
 
 **The network never blocks, and never buffers without a bound.** A sink hands its batch to a
 non-blocking connection and gets "not now" until epoll reports it ready. A TLS handshake that must
