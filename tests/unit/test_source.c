@@ -211,6 +211,90 @@ static void test_ring_decays_after_a_burst(void)
     source_release(s);
 }
 
+static void test_ring_crosses_offset_limit(void)
+{
+    static constexpr uint64_t limit = UINT32_MAX >> 1;
+    for (unsigned shift = 0; shift < 2 * SOURCE_RING_MIN; shift++) {
+        for (unsigned pivot = 0; pivot <= SOURCE_RING_MIN; pivot++) {
+            source *s = make_source(64);
+            s->ring_head = s->ring_tail = (UINT64_C(1) << 34) + shift;
+            uint64_t seq[32];
+            uint64_t start = limit - pivot;
+            CHECK_U64(source_pending_end(s, 0), 0);
+            for (unsigned i = 0; i < _Countof(seq); i++) {
+                CHECK(source_track(s, start + i, &seq[i]));
+                CHECK(s->ring_wide == (i >= pivot));
+                CHECK_U64(source_pending_end(s, 0), start + i);
+                CHECK_U64(source_pending_end(s, 1), i ? start + i - 1 : 0);
+                if (i % 2)
+                    source_ack(s, seq[i]);
+            }
+            CHECK_U64(s->safe_offset, 0);
+            for (unsigned i = 0; i < _Countof(seq); i += 2) {
+                source_ack(s, seq[i]);
+                CHECK_U64(s->safe_offset, start + i + 1);
+            }
+            CHECK_U64(source_inflight(s), 0);
+            CHECK_U64(source_pending_end(s, 0), start + _Countof(seq) - 1);
+            source_release(s);
+        }
+    }
+}
+
+static void test_ring_dropped_tail_crosses_offset_limit(void)
+{
+    static constexpr uint64_t large = UINT64_C(1) << 44;
+    for (unsigned scenario = 0; scenario < 4; scenario++) {
+        source *s = make_source(8);
+        uint64_t a, b, c;
+        CHECK(source_track(s, 10, &a));
+        CHECK(source_track(s, 20, &b));
+        if (scenario & 1u)
+            source_ack(s, b);
+        source_settle_dropped(s, UINT32_MAX >> 1);
+        CHECK_U64(source_pending_end(s, 0), UINT32_MAX >> 1);
+        source_settle_dropped(s, large);
+        source_settle_dropped(s, 100);
+        CHECK(!s->ring_wide);
+        CHECK_U64(source_pending_end(s, 0), large);
+        CHECK_U64(source_pending_end(s, 1), 10);
+        CHECK_U64(source_pending_end(s, 2), 0);
+        if (!(scenario & 1u))
+            source_ack(s, b);
+        CHECK_U64(s->safe_offset, 0);
+        if (scenario & 2u) {
+            // A smaller offset can follow a pinned partial record.
+            CHECK(source_track(s, 30, &c));
+            CHECK(s->ring_wide);
+            CHECK_U64(source_pending_end(s, 1), large);
+            source_ack(s, a);
+            CHECK_U64(s->safe_offset, large);
+            source_settle_dropped(s, INFLIGHT_OFFSET);
+            source_ack(s, c);
+            CHECK_U64(s->safe_offset, INFLIGHT_OFFSET);
+        } else {
+            source_ack(s, a);
+            CHECK_U64(s->safe_offset, large);
+            CHECK(!s->ring_wide);
+        }
+        CHECK_U64(source_inflight(s), 0);
+        source_rest(s);
+        source_rest(s);
+        CHECK(!s->ring_wide);
+        source_seek(s, 0);
+        CHECK(source_track(s, 5, &a));
+        source_settle_dropped(s, large);
+        source_seek(s, 1);
+        CHECK(source_track(s, 7, &b));
+        CHECK(!s->ring_wide);
+        source_ack(s, a);
+        CHECK_U64(s->safe_offset, 1);
+        source_ack(s, b);
+        CHECK_U64(s->safe_offset, 7);
+        source_release(s);
+    }
+}
+
 static void test_ring_rests_when_the_file_goes_quiet(void)
 {
     source  *s = make_source(8192);
@@ -2453,6 +2537,8 @@ void suite_source(void)
     test_run("source/ring-wraps", test_ring_wraps);
     test_run("source/ring-grows-with-out-of-order-acks", test_ring_grows_with_out_of_order_acks);
     test_run("source/ring-decays-after-a-burst", test_ring_decays_after_a_burst);
+    test_run("source/ring-crosses-offset-limit", test_ring_crosses_offset_limit);
+    test_run("source/dropped-tail-crosses-offset-limit", test_ring_dropped_tail_crosses_offset_limit);
     test_run("source/series-remembered-per-file", test_series_are_remembered_per_file);
     test_run("source/series-claimed-once-per-labels", test_series_are_claimed_once_per_labels);
     test_run("source/ring-rests-when-the-file-goes-quiet",

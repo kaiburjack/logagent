@@ -27,9 +27,6 @@ static constexpr unsigned SOURCE_ML_AUTO_MAX = 5;
 
 extern const char *const SOURCE_LABEL_KEYS[SOURCE_LABEL_COUNT];
 
-typedef uint64_t inflight_slot;
-static constexpr uint64_t INFLIGHT_USED   = UINT64_C(1) << 63;
-static constexpr uint64_t INFLIGHT_DONE   = UINT64_C(1) << 62;
 static constexpr uint64_t INFLIGHT_OFFSET = (UINT64_C(1) << 62) - 1;
 
 typedef struct source source;
@@ -199,11 +196,13 @@ struct source {
     uint32_t ml_doc_gen;
     uint32_t ml_meta_gen;
 
-    inflight_slot *ring;
+    void          *ring;
     uint32_t       ring_cap;
     uint32_t       ring_max;
     uint32_t       ring_hw;
     bool           ring_rested;
+    bool           ring_wide;
+    uint64_t       ring_spill;
 
     uint64_t       line_bytes;
     uint64_t       line_count;
@@ -271,6 +270,7 @@ void source_ack(source *src, uint64_t seq);
 void source_rest(source *src);
 
 uint32_t source_inflight(const source *src);
+uint64_t source_pending_end(const source *src, uint32_t back);
 bool     source_ring_full(const source *src);
 
 static inline bool source_owes_end(const source *src)

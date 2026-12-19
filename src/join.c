@@ -652,8 +652,7 @@ static void remember(join_memory *m, const join_program *p, const entry *e, uint
     // past an earlier CRI partial that still pins both changes.
     uint64_t group = src->join_active ? src->join_start_offset : e->start_offset;
     uint32_t inflight = source_inflight(src);
-    uint64_t last = inflight ? src->ring[(src->ring_tail - 1) & (src->ring_cap - 1)] &
-                               INFLIGHT_OFFSET : src->safe_offset;
+    uint64_t last = source_pending_end(src, 0);
     if (h->count && h->group_start == group)
         h->count--;
     while (h->count && h->pending[index_of(h, h->count - 1)].end > last)
@@ -662,8 +661,7 @@ static void remember(join_memory *m, const join_program *p, const entry *e, uint
     // selection can be recovered. An open group may have just displaced
     // a dropped group, leaving its own selection beyond that ACK.
     if (inflight && h->count) {
-        uint64_t before = inflight == 1 ? src->safe_offset :
-            src->ring[(src->ring_tail - 2) & (src->ring_cap - 1)] & INFLIGHT_OFFSET;
+        uint64_t before = source_pending_end(src, 1);
         join_selection tail = h->pending[index_of(h, h->count - 1)];
         if (tail.end > before) {
             do {

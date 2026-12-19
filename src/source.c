@@ -269,23 +269,65 @@ void source_set_ring_max(source *src, uint32_t ring_cap)
     src->ring_max = round_up_pow2(ring_cap);
 }
 
-static bool grow_ring(source *src)
-{
-    if (src->ring_cap >= src->ring_max)
-        return false;
+// Every sequence in [ring_head, ring_tail) has a slot. Its low bit marks
+// an out-of-order ACK. Keep 31 offset bits until a file needs more.
+static constexpr uint32_t RING_SPILL = UINT32_MAX >> 1;
 
-    uint32_t       old  = src->ring_cap;
-    uint32_t       cap  = old ? 2 * old : LA_MIN(src->ring_max, SOURCE_RING_MIN);
-    inflight_slot *ring = realloc(src->ring, cap * sizeof(*ring));
+static uint64_t ring_slot(const source *src, uint64_t seq)
+{
+    uint32_t i = (uint32_t)seq & (src->ring_cap - 1);
+    if (src->ring_wide)
+        return ((const uint64_t *)src->ring)[i];
+    uint32_t slot = ((const uint32_t *)src->ring)[i];
+    if ((slot >> 1) == RING_SPILL)
+        return (src->ring_spill << 1) | (slot & 1u);
+    return slot;
+}
+
+uint64_t source_pending_end(const source *src, uint32_t back)
+{
+    return back < source_inflight(src) ? ring_slot(src, src->ring_tail - 1 - back) >> 1
+                                       : src->safe_offset;
+}
+
+static void put_slot(source *src, uint64_t seq, uint64_t slot)
+{
+    uint32_t i = (uint32_t)seq & (src->ring_cap - 1);
+    if (src->ring_wide)
+        ((uint64_t *)src->ring)[i] = slot;
+    else
+        ((uint32_t *)src->ring)[i] = (uint32_t)slot;
+}
+
+static bool grow_ring(source *src, bool widen)
+{
+    uint32_t old = src->ring_cap, cap = old;
+    if (source_inflight(src) == old)
+        cap = old ? 2 * old : LA_MIN(src->ring_max, SOURCE_RING_MIN);
+    if (widen) {
+        uint64_t *wide = malloc(cap * sizeof(*wide));
+        if (!wide)
+            return false;
+        for (uint64_t seq = src->ring_head; seq < src->ring_tail; seq++)
+            wide[seq & (cap - 1)] = ring_slot(src, seq);
+        free(src->ring);
+        src->ring       = wide;
+        src->ring_cap   = cap;
+        src->ring_wide  = true;
+        src->ring_spill = 0;
+        return true;
+    }
+    size_t stride = src->ring_wide ? sizeof(uint64_t) : sizeof(uint32_t);
+    char *ring = realloc(src->ring, cap * stride);
     if (!ring)
         return false;
 
     if (old) {
         uint32_t head = (uint32_t)src->ring_head & (old - 1);
         if (src->ring_head & old)
-            memcpy(ring + old + head, ring + head, (old - head) * sizeof(*ring));
+            memcpy(ring + (old + head) * stride, ring + head * stride, (old - head) * stride);
         else
-            memcpy(ring + old, ring, head * sizeof(*ring));
+            memcpy(ring + old * stride, ring, head * stride);
     }
     src->ring     = ring;
     src->ring_cap = cap;
@@ -298,13 +340,14 @@ bool source_track(source *src, uint64_t end_offset, uint64_t *out_seq)
         return false;
 
     uint32_t inflight = source_inflight(src);
-    if (inflight >= src->ring_cap && !grow_ring(src))
+    bool widen = !src->ring_wide && (end_offset >= RING_SPILL || src->ring_spill);
+    if ((inflight >= src->ring_cap || widen) && !grow_ring(src, widen))
         return false;
 
-    uint64_t seq                         = src->ring_tail++;
-    src->ring[seq & (src->ring_cap - 1)] = (end_offset & INFLIGHT_OFFSET) | INFLIGHT_USED;
-    src->ring_rested                     = false;
-    *out_seq                             = seq;
+    uint64_t seq = src->ring_tail++;
+    put_slot(src, seq, (end_offset & INFLIGHT_OFFSET) << 1);
+    src->ring_rested = false;
+    *out_seq = seq;
 
     if (inflight + 1 > src->ring_hw)
         src->ring_hw = inflight + 1;
@@ -518,6 +561,7 @@ void source_resolve_fields(source *src, const struct pod_meta *meta, const pod_f
 
 static void ring_decay(source *src)
 {
+    src->ring_spill = 0;
     uint32_t want = round_up_pow2(2 * src->ring_hw);
     if (want < SOURCE_RING_MIN)
         want = SOURCE_RING_MIN;
@@ -527,7 +571,7 @@ static void ring_decay(source *src)
     if (want >= src->ring_cap)
         return;
 
-    inflight_slot *ring = calloc(want, sizeof(*ring));
+    void *ring = malloc(want * (src->ring_wide ? sizeof(uint64_t) : sizeof(uint32_t)));
     if (!ring)
         return;
     free(src->ring);
@@ -543,9 +587,18 @@ void source_settle_dropped(source *src, uint64_t safe_end)
         return;
     }
 
-    inflight_slot *last = &src->ring[(src->ring_tail - 1) & (src->ring_cap - 1)];
-    if (safe_end > (*last & INFLIGHT_OFFSET))
-        *last = (*last & ~INFLIGHT_OFFSET) | (safe_end & INFLIGHT_OFFSET);
+    uint64_t seq = src->ring_tail - 1;
+    uint64_t last = ring_slot(src, seq);
+    if (safe_end <= (last >> 1))
+        return;
+    safe_end &= INFLIGHT_OFFSET;
+    // Dropping a line must never need an allocation. Only the newest
+    // slot can be extended, and the next append widens before reusing it.
+    if (!src->ring_wide && safe_end >= RING_SPILL) {
+        src->ring_spill = safe_end;
+        safe_end = RING_SPILL;
+    }
+    put_slot(src, seq, (safe_end << 1) | (last & 1u));
 }
 
 void source_ack(source *src, uint64_t seq)
@@ -553,25 +606,26 @@ void source_ack(source *src, uint64_t seq)
     if (seq < src->ring_head || seq >= src->ring_tail)
         return;
 
-    inflight_slot *slot = &src->ring[seq & (src->ring_cap - 1)];
-    if (!(*slot & INFLIGHT_USED))
-        return;
     if (seq != src->ring_head) {
-        *slot |= INFLIGHT_DONE;
+        uint32_t i = (uint32_t)seq & (src->ring_cap - 1);
+        if (src->ring_wide)
+            ((uint64_t *)src->ring)[i] |= 1u;
+        else
+            ((uint32_t *)src->ring)[i] |= 1u;
         return;
     }
 
+    uint64_t slot = ring_slot(src, seq);
     do {
-        uint64_t end = *slot & INFLIGHT_OFFSET;
+        uint64_t end = slot >> 1;
         if (end > src->safe_offset)
             src->safe_offset = end;
-        *slot = 0;
         if (++src->ring_head == src->ring_tail) {
             ring_decay(src);
             return;
         }
-        slot = &src->ring[src->ring_head & (src->ring_cap - 1)];
-    } while (*slot & INFLIGHT_DONE);
+        slot = ring_slot(src, src->ring_head);
+    } while (slot & 1u);
 }
 
 void source_rest(source *src)
@@ -586,6 +640,7 @@ void source_rest(source *src)
     src->ring     = nullptr;
     src->ring_cap = 0;
     src->ring_hw  = 0;
+    src->ring_wide = false;
     free(src->series);
     src->series = nullptr;
     if (src->pending.len == 0)
@@ -630,4 +685,5 @@ void source_seek(source *src, uint64_t offset)
     src->join_lines  = 0;
 
     src->ring_head = src->ring_tail;
+    src->ring_spill = 0;
 }
