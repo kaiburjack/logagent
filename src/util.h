@@ -348,7 +348,8 @@ static inline size_t swar_skip_byte(const char *s, size_t i, size_t len, unsigne
     while (len - i >= sizeof(uint64_t)) {
         uint64_t v;
         memcpy(&v, s + i, sizeof(v));
-        uint64_t other = ~swar_is_byte(v, c) & SWAR_HIGHS;
+        // swar_first only needs a nonzero bit in the first differing byte.
+        uint64_t other = v ^ (SWAR_ONES * c);
         if (other)
             return i + swar_first(other);
         i += sizeof(uint64_t);
@@ -480,6 +481,16 @@ static inline size_t mem_same(const void *a, const void *b, size_t max)
     const unsigned char *x = a, *y = b;
     size_t               l = 0;
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    // Most matches end in the first few words. Bound the common
+    // case once and stop loading as soon as a word differs.
+    static constexpr size_t probe = 32 * 8;
+    if (__builtin_expect(max >= probe, 1)) {
+        for (; l < probe; l += 8) {
+            uint64_t diff = load_u64(x + l) ^ load_u64(y + l);
+            if (diff)
+                return l + ((size_t)__builtin_ctzll(diff) >> 3);
+        }
+    }
     while (l + 32 <= max) {
         uint64_t d0 = load_u64(x + l) ^ load_u64(y + l);
         uint64_t d1 = load_u64(x + l + 8) ^ load_u64(y + l + 8);

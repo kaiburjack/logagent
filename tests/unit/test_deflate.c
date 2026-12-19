@@ -338,6 +338,36 @@ static bool stream_in_pieces(const char *in, size_t n, size_t hint, buf *out)
     return gzip_stream_end(g_ctx, out) == 0;
 }
 
+static void test_stream_competing_matches(void)
+{
+    enum { WINDOW = 32768, ROW = 271, LEN = 12 * WINDOW + 259 };
+    char *data = malloc(LEN);
+    CHECK(data != nullptr);
+    if (!data)
+        return;
+    fill_noise(data, LEN, 112);
+    // Reuse a four-byte prefix with different matches in each bucket.
+    // Some candidates agree at both ends but differ inside the run.
+    static const size_t stops[] = { 4, 5, 257, 8, 258, 256, 9, 126 };
+    for (size_t i = ROW; i + ROW <= LEN; i += ROW) {
+        size_t stop = stops[(i / ROW) % _Countof(stops)];
+        memcpy(data + i, data, 258);
+        data[i + stop] ^= 1;
+    }
+    buf packed = BUF_INIT, back = BUF_INIT;
+    static const size_t hints[] = { 0, LEN, 1024, 4097, 1 };
+    for (size_t h = 0; h < _Countof(hints); h++) {
+        // Reuse the same context with a different hash table size.
+        CHECK(stream_in_pieces(data, LEN, hints[h], &packed));
+        buf_reset(&back);
+        CHECK(gzip_ref_uncompress(packed.p, packed.len, &back));
+        CHECK(back.len == LEN && !memcmp(data, back.p, LEN));
+    }
+    buf_free(&packed);
+    buf_free(&back);
+    free(data);
+}
+
 static void test_a_stream_is_the_member_whole(void)
 {
     buf body = BUF_INIT, whole = BUF_INIT, pieces = BUF_INIT, back = BUF_INIT;
@@ -535,6 +565,7 @@ void suite_deflate(void)
     test_run("deflate/all-match-lengths", test_all_match_lengths);
     test_run("deflate/odd-sizes", test_odd_sizes);
     test_run("deflate/a-stream-is-the-member-whole", test_a_stream_is_the_member_whole);
+    test_run("deflate/stream-competing-matches", test_stream_competing_matches);
     test_run("deflate/a-stream-written-in-place", test_a_stream_written_in_place);
     test_run("deflate/stream-slack-is-enough", test_stream_slack_is_enough);
     gzip_free(g_ctx);

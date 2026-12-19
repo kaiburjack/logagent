@@ -112,7 +112,7 @@ static inline const char *find_match(const char *base, const char *ip, uint16_t 
 
     // Until the first wrap, the stored offset points strictly before ip.
     const char *candidate;
-    if (at <= SN_MAX_OFFSET) {
+    if (__builtin_expect(at <= SN_MAX_OFFSET, 1)) {
         candidate = base + pos;
     } else {
         size_t distance = (at - pos) & SN_MAX_OFFSET;
@@ -123,7 +123,7 @@ static inline const char *find_match(const char *base, const char *ip, uint16_t 
     return bytes == load_u32(candidate) ? candidate : nullptr;
 }
 
-static inline size_t match_length(const char *a, const char *b, size_t n, uint64_t *next)
+[[gnu::always_inline]] static inline size_t match_length(const char *a, const char *b, size_t n, uint64_t *next)
 {
     size_t i = 4;
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -145,11 +145,7 @@ static inline size_t match_length(const char *a, const char *b, size_t n, uint64
     }
 #endif
     i += mem_same(a + i, b + i, n - i);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     *next = n - i > SN_INPUT_MARGIN ? load_u64(a + i) : 0;
-#else
-    *next = n - i > SN_INPUT_MARGIN ? load_u32(a + i) : 0;
-#endif
     return i;
 }
 
@@ -165,12 +161,11 @@ static inline size_t match_length(const char *a, const char *b, size_t n, uint64
 
     {
         const char *ip_limit = ip_end - SN_INPUT_MARGIN;
-        uint32_t    next_hash;
+        uint32_t    next_hash = hash4(load_u32(++ip), shift);
+        uint32_t    skip = 32;
         const char *candidate;
 
-        next_hash = hash4(load_u32(++ip), shift);
         for (;;) {
-            uint32_t    skip    = 32;
             const char *next_ip = ip;
             do {
                 ip                    = next_ip;
@@ -186,28 +181,59 @@ static inline size_t match_length(const char *a, const char *b, size_t n, uint64
 
             op = emit_literal(op, next_emit, (size_t)(ip - next_emit), true);
 
-            uint64_t bytes;
-            do {
+            for (;;) {
+                uint64_t bytes;
                 const char *match_start = ip;
                 size_t matched = match_length(ip, candidate, (size_t)(ip_end - ip), &bytes);
                 ip += matched;
+
+                // Usually the next match follows immediately or after one
+                // literal. Read both positions before emitting this copy.
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                uint32_t here = (uint32_t)bytes, after = (uint32_t)(bytes >> 8);
+#else
+                uint32_t here = (uint32_t)(bytes >> 32), after = (uint32_t)(bytes >> 24);
+#endif
+                uint32_t cur = hash4(here, shift), one = hash4(after, shift);
+                uint16_t pos = table[cur], following = table[one];
 
                 op        = emit_copy(op, (size_t)(match_start - candidate), matched);
                 next_emit = ip;
                 if (ip >= ip_limit)
                     goto remainder;
 
-                table[hash4(load_u32(ip - 1), shift)] = (uint16_t)(ip - 1 - base);
-                uint32_t cur = hash4((uint32_t)bytes, shift);
-                candidate    = find_match(base, ip, &table[cur], (uint32_t)bytes);
-            } while (candidate);
-
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-            ++ip;
-            next_hash = hash4((uint32_t)(bytes >> 8), shift);
-#else
-            next_hash = hash4(load_u32(++ip), shift);
-#endif
+                size_t   at   = (size_t)(ip - base);
+                uint32_t prev = hash4(load_u32(ip - 1), shift);
+                table[prev]   = (uint16_t)(at - 1);
+                // After a wrap, or if an earlier insert changed either
+                // slot, use the normal ordered lookups.
+                if (__builtin_expect(at < SN_MAX_OFFSET && prev != cur && one != prev &&
+                                     one != cur && ip + 1 < ip_limit, 1)) {
+                    table[cur] = (uint16_t)at;
+                    candidate  = base + pos;
+                    if (load_u32(candidate) == here)
+                        continue;
+                    table[one] = (uint16_t)(at + 1);
+                    ip++;
+                    candidate = base + following;
+                    if (load_u32(candidate) == after) {
+                        *op++ = 0;
+                        *op++ = *next_emit;
+                        continue;
+                    }
+                    // The one-byte probe already took the first search step.
+                    skip = 33;
+                    next_hash = hash4(load_u32(++ip), shift);
+                } else {
+                    candidate = find_match(base, ip, &table[cur], here);
+                    if (candidate)
+                        continue;
+                    ++ip;
+                    skip = 32;
+                    next_hash = one;
+                }
+                break;
+            }
         }
     }
 

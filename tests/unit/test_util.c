@@ -313,6 +313,20 @@ static void test_json_escape_across_words(void)
 static void test_swar_helpers(void)
 {
     char s[40];
+    // The first differing bit can be anywhere, including in the low
+    // half of a byte and across a word boundary.
+    for (unsigned c = 0; c <= UINT8_MAX; c++) {
+        memset(s, (int)c, sizeof(s));
+        for (size_t j = 0; j < 17; j++) {
+            for (unsigned bit = 0; bit < 8; bit++) {
+                s[1 + j] = (char)(c ^ (1u << bit));
+                CHECK_U64(swar_skip_byte(s, 1, 25, (unsigned char)c), j + 1);
+            }
+            s[1 + j] = (char)c;
+        }
+        CHECK_U64(swar_skip_byte(s, 1, 25, (unsigned char)c), 25);
+    }
+
     for (size_t run = 0; run < 24; run++) {
         for (size_t at = 0; at + run < 32; at++) {
             memset(s, 'x', sizeof s);
@@ -1425,6 +1439,38 @@ static void test_mem_eq(void)
     }
 }
 
+static void test_mem_same(void)
+{
+    static const size_t lengths[] = {
+        0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 257, 258, 287, 288, 512
+    };
+    for (size_t j = 0; j < _Countof(lengths); j++) {
+        size_t n = lengths[j];
+        for (size_t pad = 0; pad < 8; pad++) {
+            // End both allocations exactly at the comparison bound.
+            size_t other = (pad * 3 + 1) % 8;
+            char *x = malloc(n + pad + 8), *y = malloc(n + other + 8);
+            CHECK(x && y);
+            if (!x || !y) {
+                free(x);
+                free(y);
+                return;
+            }
+            char *a = x + pad + 8, *b = y + other + 8;
+            for (size_t i = 0; i < n; i++)
+                a[i] = b[i] = (char)(i * 197);
+            CHECK_U64(mem_same(a, b, n), n);
+            // Keep later mismatches in place to test the first one.
+            for (size_t i = n; i-- > 0;) {
+                b[i] ^= (char)(1u << (i % 8));
+                CHECK_U64(mem_same(a, b, n), i);
+            }
+            free(x);
+            free(y);
+        }
+    }
+}
+
 static void test_mem_find(void)
 {
     for (size_t pad = 0; pad < 16; pad++) {
@@ -1702,6 +1748,7 @@ void suite_util(void)
     test_run("buf_append_utf8_fixed", test_buf_append_utf8_fixed);
     test_run("mem_find/agrees-with-a-byte-loop", test_mem_find);
     test_run("mem_eq/agrees-with-memcmp", test_mem_eq);
+    test_run("mem_same/first-difference", test_mem_same);
     test_run("url/roundtrip", test_url_roundtrip);
     test_run("url/unescape-rejects", test_url_unescape_rejects);
     test_run("util/parse-port", test_parse_port);

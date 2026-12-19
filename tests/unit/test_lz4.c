@@ -219,6 +219,27 @@ static void stream_round_trip(const char *in, size_t n, int line)
     buf_free(&back);
 }
 
+static void test_stream_window_wraps(void)
+{
+    enum { BLOCK = 65536, LEN = 10 * BLOCK + 37 };
+    char *data = malloc(LEN);
+    CHECK(data != nullptr);
+    if (!data)
+        return;
+    for (size_t gap = BLOCK - 1; gap <= BLOCK + 1; gap++) {
+        for (size_t i = 0; i < gap; i++)
+            data[i] = (char)(i * 17 + (i >> 7));
+        // The middle distance wraps to zero and cannot be encoded.
+        // Small edits leave both short and long matches across slides.
+        for (size_t i = gap; i < LEN; i++)
+            data[i] = (char)(data[i - gap] ^ (i % 277 == 0));
+        stream_round_trip(data, LEN, __LINE__);
+        for (size_t tail = 11; tail <= 14; tail++)
+            stream_round_trip(data, 4 * BLOCK + tail, __LINE__);
+    }
+    free(data);
+}
+
 static void test_stream_header(void)
 {
     buf z = BUF_INIT;
@@ -411,6 +432,7 @@ void suite_lz4(void)
     test_run("lz4/mixtures", test_mixtures);
     test_run("lz4/stream-header", test_stream_header);
     test_run("lz4/stream-round-trips", test_stream_round_trips);
+    test_run("lz4/stream-window-wraps", test_stream_window_wraps);
     test_run("lz4/stream-records", test_stream_records);
     test_run("lz4/stream-written-in-place", test_stream_written_in_place);
     test_run("lz4/stream-slack-is-enough", test_stream_slack_is_enough);

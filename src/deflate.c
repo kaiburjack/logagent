@@ -18,14 +18,14 @@
 #ifndef DF_WINDOW
 #define DF_WINDOW 32768u
 #endif
-static_assert((DF_WINDOW & (DF_WINDOW - 1u)) == 0u && DF_WINDOW <= 32768u,
+static_assert(DF_WINDOW > 0u && (DF_WINDOW & (DF_WINDOW - 1u)) == 0u && DF_WINDOW <= 32768u,
               "DF_WINDOW must be a power of two and at most 32 KB");
 
 static constexpr unsigned DF_MIN_MATCH = 4u;
 static constexpr unsigned DF_MAX_MATCH = 258u;
 
 #ifndef DF_HASH_BITS
-#define DF_HASH_BITS 15u
+#define DF_HASH_BITS 13u
 #endif
 static constexpr unsigned DF_HASH_BITS_MIN = 10u;
 static constexpr unsigned DF_HASH_SIZE     = 1u << DF_HASH_BITS;
@@ -33,20 +33,14 @@ static_assert(DF_HASH_BITS >= DF_HASH_BITS_MIN && DF_HASH_BITS <= 16u,
               "the hash is between a thousand heads and a head for every value of a slot");
 
 #ifndef DF_MAX_CHAIN
-#define DF_MAX_CHAIN 8u
+#define DF_MAX_CHAIN 4u
 #endif
 
-#ifndef DF_INSERT_LONG
-#define DF_INSERT_LONG 32u
-#endif
-#ifndef DF_INSERT_EDGE
-#define DF_INSERT_EDGE 4u
-#endif
 #ifndef DF_INSERT_STRIDE
-#define DF_INSERT_STRIDE 32u
+#define DF_INSERT_STRIDE 24u
 #endif
 static_assert(DF_INSERT_STRIDE >= 1u, "a stride of nothing does not advance");
-static_assert(DF_INSERT_LONG > 2u * DF_INSERT_EDGE, "a long match has an inside");
+static_assert(DF_MAX_CHAIN >= 1u);
 
 static uint32_t g_crc_table[8][256];
 static bool     g_crc_ready;
@@ -437,10 +431,13 @@ static inline void emit_match(bitw *w, unsigned len, unsigned dist)
     bw_put(w, (l & 0xffffffu) | d << lbits, lbits + 5u + DEFLATE_DIST_EXTRA[slot]);
 }
 
-struct gzip_ctx {
-    uint16_t *head;
-    uint16_t *prev;
+// Keep recent candidates together. At the default depth one 64-bit load
+// fetches the four window positions for a hash.
+typedef struct {
+    uint16_t pos[DF_MAX_CHAIN];
+} df_bucket;
 
+struct gzip_ctx {
     buf           *win;
     buf            own;
     size_t         taken;
@@ -452,54 +449,18 @@ struct gzip_ctx {
     unsigned       nbits;
     uint32_t       crc;
     uint64_t       total;
+    df_bucket      head[DF_HASH_SIZE];
 };
-
-static constexpr uint16_t DF_NIL = 0xffff;
-static_assert(DF_NIL >= DF_WINDOW, "DF_NIL has to be a value no position in the window takes");
 
 static inline unsigned hash4(uint32_t v, unsigned shift)
 {
     return (v * 2654435761u) >> shift;
 }
 
-static inline unsigned same_bytes(const unsigned char *a, const unsigned char *b, unsigned max)
+static inline void insert(df_bucket *b, size_t pos)
 {
-    unsigned l = 0;
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    while (l + 32 <= max) {
-        uint64_t x0 = load_u64(a + l) ^ load_u64(b + l);
-        uint64_t x1 = load_u64(a + l + 8) ^ load_u64(b + l + 8);
-        uint64_t x2 = load_u64(a + l + 16) ^ load_u64(b + l + 16);
-        uint64_t x3 = load_u64(a + l + 24) ^ load_u64(b + l + 24);
-        if (x0 | x1 | x2 | x3) {
-            if (x0)
-                return l + ((unsigned)__builtin_ctzll(x0) >> 3);
-            if (x1)
-                return l + 8 + ((unsigned)__builtin_ctzll(x1) >> 3);
-            if (x2)
-                return l + 16 + ((unsigned)__builtin_ctzll(x2) >> 3);
-            return l + 24 + ((unsigned)__builtin_ctzll(x3) >> 3);
-        }
-        l += 32;
-    }
-    while (l + 8 <= max) {
-        uint64_t x = load_u64(a + l) ^ load_u64(b + l);
-        if (x)
-            return l + ((unsigned)__builtin_ctzll(x) >> 3);
-        l += 8;
-    }
-#endif
-    while (l < max && a[l] == b[l])
-        l++;
-    return l;
-}
-
-static inline void insert(uint16_t *head, uint16_t *prev, const unsigned char *at, size_t pos,
-                          unsigned shift)
-{
-    unsigned h                  = hash4(load_u32(at), shift);
-    prev[pos & (DF_WINDOW - 1)] = head[h];
-    head[h]                     = (uint16_t)(pos & (DF_WINDOW - 1));
+    memmove(b->pos + 1, b->pos, sizeof(b->pos) - sizeof(b->pos[0]));
+    b->pos[0] = (uint16_t)(pos & (DF_WINDOW - 1));
 }
 
 [[gnu::always_inline]] static inline void df_find(gzip_ctx *ctx, bitw *wp,
@@ -507,49 +468,43 @@ static inline void insert(uint16_t *head, uint16_t *prev, const unsigned char *a
                                                   size_t limit, unsigned shift)
 {
 #define AT(x) (win + (x))
-    size_t    pos    = ctx->pos;
-    size_t    anchor = ctx->anchor;
-    unsigned  rep    = ctx->rep;
-    uint16_t *head   = ctx->head;
-    uint16_t *prev   = ctx->prev;
-    bitw      lw     = *wp;
-    bitw     *w      = &lw;
+    size_t     pos    = ctx->pos;
+    size_t     anchor = ctx->anchor;
+    unsigned   rep    = ctx->rep;
+    df_bucket *head   = ctx->head;
+    bitw       lw     = *wp;
+    bitw      *w      = &lw;
 
     while (pos + DF_MIN_MATCH <= end && pos < limit) {
         unsigned maxlen = end - pos > DF_MAX_MATCH ? DF_MAX_MATCH : (unsigned)(end - pos);
         uint32_t here   = load_u32(AT(pos));
+        unsigned h      = hash4(here, shift);
+        df_bucket slots = head[h];
+        insert(&head[h], pos);
         unsigned best = 0, best_dist = 0;
 
         if (rep && load_u32(AT(pos - rep)) == here) {
-            best      = same_bytes(AT(pos), AT(pos - rep), maxlen);
+            best      = (unsigned)mem_same(AT(pos), AT(pos - rep), maxlen);
             best_dist = rep;
         }
-
-        unsigned h    = hash4(here, shift);
-        uint16_t slot = head[h];
-        if (best < maxlen) {
-            unsigned last = 0;
-            for (unsigned chain = 0; chain < DF_MAX_CHAIN && slot < DF_WINDOW; chain++) {
-                unsigned dist = (((unsigned)pos - slot - 1u) & (DF_WINDOW - 1)) + 1u;
-                if (dist <= last || dist > pos)
-                    break;
-                last                     = dist;
-                const unsigned char *cand = AT(pos - dist);
-                if (load_u32(cand) == here && cand[best] == AT(pos)[best]) {
-                    unsigned l = same_bytes(AT(pos), cand, maxlen);
-                    if (l > best) {
-                        best      = l;
-                        best_dist = dist;
-                        if (best >= maxlen)
-                            break;
-                    }
-                }
-                slot = prev[slot];
+        for (unsigned j = 0; j < DF_MAX_CHAIN && best < maxlen; j++) {
+            // Before the first wrap, entries point to earlier positions
+            // (including the initial zero). After it, even stale entries
+            // identify valid candidates in the last window. Verify each.
+            unsigned dist = (((unsigned)pos - slots.pos[j] - 1u) & (DF_WINDOW - 1)) + 1u;
+            const unsigned char *cand = AT(pos - dist);
+            // A longer match must agree on the four bytes ending at best.
+            // Nonzero best is at least four and the loop bounds its end.
+            if (best && load_u32(cand + best - 3) != load_u32(AT(pos) + best - 3))
+                continue;
+            if (load_u32(cand) != here)
+                continue;
+            unsigned n = (unsigned)mem_same(AT(pos), cand, maxlen);
+            if (n > best) {
+                best      = n;
+                best_dist = dist;
             }
         }
-
-        prev[pos & (DF_WINDOW - 1)] = head[h];
-        head[h]                     = (uint16_t)(pos & (DF_WINDOW - 1));
 
         if (best < DF_MIN_MATCH) {
             pos++;
@@ -570,22 +525,8 @@ static inline void insert(uint16_t *head, uint16_t *prev, const unsigned char *a
 
         size_t mend = pos + best;
         size_t stop = mend + DF_MIN_MATCH <= end ? mend : end - DF_MIN_MATCH + 1;
-        size_t k    = pos + 1;
-        if (best >= DF_INSERT_LONG) {
-            size_t lead = pos + 1 + DF_INSERT_EDGE;
-            size_t tail = mend - DF_INSERT_EDGE;
-            if (lead > stop)
-                lead = stop;
-            if (tail > stop)
-                tail = stop;
-            for (; k < lead; k++)
-                insert(head, prev, AT(k), k, shift);
-            for (; k < tail; k += DF_INSERT_STRIDE)
-                insert(head, prev, AT(k), k, shift);
-            k = tail;
-        }
-        for (; k < stop; k++)
-            insert(head, prev, AT(k), k, shift);
+        for (size_t k = pos + 1; k < stop; k += DF_INSERT_STRIDE)
+            insert(&head[hash4(load_u32(AT(k)), shift)], k);
         pos    = mend;
         anchor = mend;
     }
@@ -599,15 +540,8 @@ static inline void insert(uint16_t *head, uint16_t *prev, const unsigned char *a
 gzip_ctx *gzip_new(void)
 {
     gzip_ctx *ctx = calloc(1, sizeof(*ctx));
-    if (!ctx)
-        return nullptr;
-    ctx->win  = &ctx->own;
-    ctx->head = malloc(DF_HASH_SIZE * sizeof(*ctx->head));
-    ctx->prev = malloc(DF_WINDOW * sizeof(*ctx->prev));
-    if (!ctx->head || !ctx->prev) {
-        gzip_free(ctx);
-        return nullptr;
-    }
+    if (ctx)
+        ctx->win = &ctx->own;
     return ctx;
 }
 
@@ -633,8 +567,6 @@ void gzip_free(gzip_ctx *ctx)
 {
     if (!ctx)
         return;
-    free(ctx->head);
-    free(ctx->prev);
     buf_free(&ctx->own);
     free(ctx);
 }
@@ -672,13 +604,15 @@ int gzip_stream_begin(gzip_ctx *ctx, buf *out, size_t hint)
     while (bits < DF_HASH_BITS && ((size_t)1 << bits) < hint)
         bits++;
     ctx->shift = 32u - bits;
-    memset(ctx->head, 0xff, ((size_t)1 << bits) * sizeof(*ctx->head));
+    memset(ctx->head, 0, ((size_t)1 << bits) * sizeof(*ctx->head));
 
     ctx->taken = ctx->ran = 0;
-    ctx->pos = ctx->anchor = 0;
-    ctx->rep                = 0;
-    ctx->crc                = 0xFFFFFFFFu;
-    ctx->total              = 0;
+    // Position zero is the first literal and seeds every bucket.
+    ctx->pos    = 1;
+    ctx->anchor = 0;
+    ctx->rep    = 0;
+    ctx->crc    = 0xFFFFFFFFu;
+    ctx->total  = 0;
     return 0;
 }
 

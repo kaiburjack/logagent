@@ -9,9 +9,9 @@
 static constexpr unsigned LZ_MIN_MATCH     = 4u;
 static constexpr unsigned LZ_LAST_LITERALS = 5u;
 static constexpr unsigned LZ_MF_LIMIT      = 12u;
-static constexpr size_t   LZ_MAX_DISTANCE  = 65535u;
+static_assert(LZ_MF_LIMIT >= sizeof(uint64_t) && LZ_MF_LIMIT >= LZ_MIN_MATCH + LZ_LAST_LITERALS);
 
-static constexpr uint32_t LZ_STORED  = UINT32_C(1) << 31;
+static constexpr uint32_t LZ_STORED = UINT32_C(1) << 31;
 
 static constexpr unsigned LZ_MAX_HASH_BITS = 13u;
 static constexpr unsigned LZ_MIN_HASH_BITS = 8u;
@@ -43,9 +43,24 @@ static uint32_t xxh32_under4(const unsigned char *p, size_t n)
     return h;
 }
 
-static uint32_t hash4(uint32_t bytes, uint32_t shift)
+// A seven-byte hash distinguishes common prefixes in structured log
+// fields. A hit still requires an exact match of the first four bytes.
+static inline const char *find_match(const char *ip, const char *lo, uint16_t *table,
+                                     unsigned shift)
 {
-    return (bytes * 2654435761u) >> shift;
+    uint64_t word = load_u64(ip);
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    word = __builtin_bswap64(word);
+#endif
+    uint32_t h        = (uint32_t)(((word << 8) * UINT64_C(0x9e3779b185ebca87)) >> shift);
+    size_t   at       = (size_t)(ip - lo);
+    uint16_t distance = (uint16_t)(at - table[h]);
+    table[h]          = (uint16_t)at;
+    // The low 16 bits always refer to the most recent 64 KiB. Zero
+    // distance is out of range, and old entries can only suggest a match.
+    if (!distance || distance > at || load_u32(ip - distance) != load_u32(ip))
+        return nullptr;
+    return ip - distance;
 }
 
 static char *put_more(char *op, size_t v)
@@ -97,88 +112,54 @@ static char *emit_last(char *op, const char *lit, size_t lit_len)
     return op + lit_len;
 }
 
-[[gnu::always_inline]] static inline char *compress_block(char *op, const char *win,
-                                                          uint64_t win_base, const char *base,
-                                                          size_t n, const char *lo,
-                                                          uint32_t *table, uint32_t shift)
+[[gnu::always_inline]] static inline char *compress_block(char *op, const char *lo,
+                                                          const char *base, size_t n,
+                                                          uint16_t *table, unsigned shift)
 {
     const char *anchor = base;
     const char *iend   = base + n;
-
     if (n < LZ_MF_LIMIT + 1)
         return emit_last(op, anchor, n);
 
-    const char *mflimit    = iend - LZ_MF_LIMIT;
     const char *matchlimit = iend - LZ_LAST_LITERALS;
-    const char *ip         = base + 1;
-#define POS(x) ((uint32_t)((uint64_t)((x) - win) + win_base))
-#define PTR(t) (win + (size_t)((uint64_t)(t) - win_base))
-    const uint32_t lo_pos = POS(lo);
-
-    for (;;) {
-        const char *cand;
-        unsigned    tries = 1u << 6;
-        for (;;) {
-            if (ip > mflimit)
-                return emit_last(op, anchor, (size_t)(iend - anchor));
-            uint32_t h  = hash4(load_u32(ip), shift);
-            uint32_t t  = table[h];
-            uint32_t at = POS(ip);
-            table[h]    = at;
-            if (t >= lo_pos && t < at && at - t <= LZ_MAX_DISTANCE) {
-                cand = PTR(t);
-                if (load_u32(cand) == load_u32(ip))
-                    break;
-            }
-            ip += tries++ >> 6;
+    size_t      pos        = 1;
+    unsigned    tries      = 1u << 6;
+    while (pos <= n - LZ_MF_LIMIT) {
+        const char *ip   = base + pos;
+        const char *cand = find_match(ip, lo, table, shift);
+        if (!cand) {
+            pos += tries++ >> 6;
+            continue;
         }
-
         while (ip > anchor && cand > lo && ip[-1] == cand[-1]) {
             ip--;
             cand--;
         }
-
-        for (;;) {
-            size_t match = LZ_MIN_MATCH + mem_same(ip + LZ_MIN_MATCH, cand + LZ_MIN_MATCH,
-                                                   (size_t)(matchlimit - ip - LZ_MIN_MATCH));
-            op           = emit_sequence(op, anchor, (size_t)(ip - anchor), (size_t)(ip - cand),
-                                         match);
-            ip += match;
-            anchor = ip;
-            if (ip > mflimit)
-                return emit_last(op, anchor, (size_t)(iend - anchor));
-
-            table[hash4(load_u32(ip - 2), shift)] = POS(ip - 2);
-            uint32_t h                          = hash4(load_u32(ip), shift);
-            uint32_t t                          = table[h];
-            uint32_t at                         = POS(ip);
-            table[h]                            = at;
-            if (!(t >= lo_pos && t < at && at - t <= LZ_MAX_DISTANCE))
-                break;
-            cand = PTR(t);
-            if (load_u32(cand) != load_u32(ip))
-                break;
-        }
-        ip++;
+        size_t match = LZ_MIN_MATCH + mem_same(ip + LZ_MIN_MATCH, cand + LZ_MIN_MATCH,
+                                               (size_t)(matchlimit - ip - LZ_MIN_MATCH));
+        op = emit_sequence(op, anchor, (size_t)(ip - anchor), (size_t)(ip - cand), match);
+        ip += match;
+        anchor = ip;
+        pos    = (size_t)(ip - base);
+        tries  = 1u << 6;
     }
-#undef POS
-#undef PTR
+    return emit_last(op, anchor, (size_t)(iend - anchor));
 }
 
 static constexpr size_t  LZ_SBLOCK   = (size_t)64 << 10;
 static constexpr size_t  LZ_HISTORY  = (size_t)64 << 10;
 static constexpr size_t  LZ_SLIDE_AT = LZ_HISTORY + 2 * LZ_SBLOCK;
 static constexpr size_t  LZ_SWIN     = LZ_SLIDE_AT + LZ_SBLOCK;
+static_assert(LZ_SBLOCK == LZ_HISTORY && LZ_HISTORY == UINT16_MAX + 1u);
 static_assert(LZ_SWIN <= STREAM_WINDOW_KEEP, "a window kept smaller than its working size is made again every stream");
 static constexpr uint8_t LZ_SFLG     = 0x40;
 static constexpr uint8_t LZ_SBD      = 0x40;
 
 struct lz4_ctx {
-    uint32_t table[1u << LZ_MAX_HASH_BITS];
+    uint16_t table[1u << LZ_MAX_HASH_BITS];
     unsigned shift;
     buf     *win;
     buf      own;
-    uint64_t win_base;
     size_t   done;
 };
 
@@ -245,10 +226,9 @@ int lz4_stream_begin(lz4_ctx *ctx, buf *out, size_t hint)
     uint32_t bits = LZ_MIN_HASH_BITS;
     while (bits < LZ_MAX_HASH_BITS && ((size_t)1 << bits) < hint)
         bits++;
-    ctx->shift = 32 - bits;
+    ctx->shift = 64 - bits;
     memset(ctx->table, 0, ((size_t)1 << bits) * sizeof(ctx->table[0]));
-    ctx->win_base = 0;
-    ctx->done     = 0;
+    ctx->done = 0;
     return 0;
 }
 
@@ -267,8 +247,7 @@ static int stream_block(lz4_ctx *ctx, buf *out, size_t upto)
     const char *win    = ctx->win->p;
     const char *base   = win + ctx->done;
     char       *data   = out->p + out->len + 4;
-    char       *end    = compress_block(data, win, ctx->win_base, base, len, win, ctx->table,
-                                        ctx->shift);
+    char       *end    = compress_block(data, win, base, len, ctx->table, ctx->shift);
     size_t      packed = (size_t)(end - data);
     if (packed >= len) {
         memcpy(data, base, len);
@@ -288,11 +267,11 @@ int lz4_stream_take(lz4_ctx *ctx, buf *out)
         if (stream_block(ctx, out, ctx->done + LZ_SBLOCK) != 0)
             return -1;
     if (ctx->win->len >= LZ_SLIDE_AT && ctx->done > LZ_HISTORY) {
+        // Only whole 64 KiB blocks slide out, preserving every table entry's low bits.
         size_t drop = ctx->done - LZ_HISTORY;
         memmove(ctx->win->p, ctx->win->p + drop, ctx->win->len - drop);
         ctx->win->len -= drop;
         ctx->done -= drop;
-        ctx->win_base += drop;
     }
     return 0;
 }

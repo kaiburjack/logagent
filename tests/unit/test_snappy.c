@@ -196,6 +196,34 @@ static void test_one_byte_between_matches(void)
     }
 }
 
+static void test_search_after_a_copy(void)
+{
+    // The copy of C..J ends at offset 32. Put the final match at each
+    // distance where the search changes stride or reaches its input limit.
+    // Resetting the skip counter after a missed one-byte probe changes
+    // which of these matches are found, even though decoding still works.
+    char data[32 + 39 + 17];
+    memcpy(data, "ABCDEFGHIJKLMNOPQRSTUVWX", 24);
+    memcpy(data + 24, data + 2, 8);
+    for (size_t gap = 0; gap <= 39; gap++) {
+        for (size_t i = 0; i < gap; i++)
+            data[32 + i] = (char)(128 + i);
+        for (size_t tail = 15; tail <= 17; tail++) {
+            memcpy(data + 32 + gap, data + 3, tail);
+            size_t n = 32 + gap + tail;
+            round_trip("search after a copy", data, n);
+            buf packed = BUF_INIT;
+            MUST_OK(sn_whole(&packed, data, n));
+            bool found = tail > 15 && (gap <= 32 || (tail == 17 && gap % 2));
+            size_t literal = gap + (found ? 0 : tail);
+            // One byte for the block size, 25 for the initial literal
+            // and two for the first copy. A second copy uses three.
+            CHECK_U64(packed.len, 28 + (literal ? 1 + literal : 0) + (found ? 3 : 0));
+            buf_free(&packed);
+        }
+    }
+}
+
 static void test_match_probe_window(void)
 {
     // The first match starts at byte 32. Give it just under, exactly and
@@ -565,6 +593,7 @@ void suite_snappy(void)
     test_run("snappy/log-lines", test_log_lines);
     test_run("snappy/short-literals", test_short_literals);
     test_run("snappy/one-byte-between-matches", test_one_byte_between_matches);
+    test_run("snappy/search-after-a-copy", test_search_after_a_copy);
     test_run("snappy/match-probe-window", test_match_probe_window);
     test_run("snappy/copy-tag-boundaries", test_copy_tag_boundaries);
     test_run("snappy/match-ends-at-table-wrap", test_match_ends_at_table_wrap);
