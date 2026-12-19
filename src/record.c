@@ -150,6 +150,7 @@ static_assert(sizeof(record_page) == SLOT_ALIGN && alignof(record) <= SLOT_ALIGN
 static_assert(PAGE_BYTES <= SLOT_ALIGN * (UINT8_MAX + 1u));
 static_assert(sizeof(record_page) + PAGE_RECORD_MAX < PAGE_BYTES);
 static size_t page_count;
+static size_t page_slack;
 
 // A paged record has one extra byte after its payload for the offset
 // back to the page, measured in units of SLOT_ALIGN.
@@ -160,8 +161,14 @@ static size_t slot_bytes(size_t n)
 
 static record_page *new_page(source *src)
 {
-    // Stop opening pages if a few outstanding records pin older ones.
-    if (page_count == PAGE_LIMIT || page_count * PAGE_BYTES > g_live_bytes + 64u * 1024u)
+    // A large acknowledgement ring survives a drained burst and
+    // shrinks after a quiet one. Use it to start pooling earlier,
+    // while still allocating isolated records individually.
+    if (src->refs < 32 && (src->refs < 4 || src->ring_cap < 128))
+        return nullptr;
+    // Count only space outside live slots, including released slots
+    // on pinned pages. Standalone records cannot offset this cost.
+    if (page_count == PAGE_LIMIT || page_slack > 64u * 1024u)
         return nullptr;
     record_page *p = block_take(PAGE_BYTES);
     if (!p)
@@ -172,6 +179,7 @@ static record_page *new_page(source *src)
     ASAN_POISON_MEMORY_REGION((char *)p + sizeof(*p), PAGE_BYTES - sizeof(*p));
 #endif
     page_count++;
+    page_slack += PAGE_BYTES;
     src->record_page = p;
     return p;
 }
@@ -179,11 +187,12 @@ static record_page *new_page(source *src)
 static record *record_take(size_t n, source *src, bool *paged)
 {
     *paged = false;
-    if (src && n <= PAGE_RECORD_MAX && src->refs >= 32) {
+    if (src && n <= PAGE_RECORD_MAX) {
         record_page *p = src->record_page;
         if (!p || p->next + n >= PAGE_BYTES)
             p = new_page(src);
         if (p) {
+            size_t   slot = slot_bytes(n);
             uint8_t *data = (uint8_t *)p + p->next;
 #if defined(RECORD_ASAN)
             ASAN_UNPOISON_MEMORY_REGION(data, n + 1);
@@ -191,10 +200,11 @@ static record *record_take(size_t n, source *src, bool *paged)
             *paged = true;
             data[n] = (uint8_t)(p->next / SLOT_ALIGN);
 #if defined(RECORD_ASAN)
-            ASAN_POISON_MEMORY_REGION(data + n, slot_bytes(n) - n);
+            ASAN_POISON_MEMORY_REGION(data + n, slot - n);
 #endif
-            p->next += (uint32_t)slot_bytes(n);
+            p->next += (uint32_t)slot;
             p->live++;
+            page_slack -= slot;
             return (record *)(void *)data;
         }
     }
@@ -217,10 +227,12 @@ static void record_give(record *r, size_t n)
 #if defined(RECORD_ASAN)
     ASAN_POISON_MEMORY_REGION(data, slot_bytes(n));
 #endif
+    page_slack += slot_bytes(n);
     if (--p->live == 0) {
         if (p == src->record_page)
             src->record_page = nullptr;
         page_count--;
+        page_slack -= PAGE_BYTES;
         block_give(p, PAGE_BYTES);
     }
 }

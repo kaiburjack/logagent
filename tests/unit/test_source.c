@@ -728,6 +728,94 @@ static void test_record_page_handoff(void)
     source_release(s);
 }
 
+static void test_record_page_bursts(void)
+{
+    enum { BURST = 256, NEXT = 10 };
+    uint64_t before = record_live_bytes();
+    source *s = make_source(BURST);
+    record *rows[BURST];
+    record_spec spec = { .src = s, .msg = "busy", .msg_len = 4, .allow_compact = true };
+    for (size_t i = 0; i < BURST; i++) {
+        CHECK(source_track(s, i + 1, &spec.seq));
+        rows[i] = record_new(&spec);
+        CHECK(rows[i] != nullptr);
+    }
+    for (size_t i = 0; i < BURST; i++)
+        record_release(rows[i]);
+    CHECK(s->record_page == nullptr);
+    CHECK_U64(s->refs, 1);
+    CHECK_U64(s->safe_offset, BURST);
+
+    // The last burst grew the acknowledgement ring. The next batch
+    // starts pooling on its fourth record even after a complete drain.
+    for (size_t i = 0; i < NEXT - 1; i++) {
+        CHECK(source_track(s, BURST + i + 1, &spec.seq));
+        rows[i] = record_new(&spec);
+        CHECK(rows[i] && rows[i]->paged == (i >= 3));
+    }
+    struct record_page *page = s->record_page;
+    for (size_t i = 0; i < NEXT - 1; i++)
+        if (i != 3)
+            record_release(rows[i]);
+    CHECK_U64(s->safe_offset, BURST + 3);
+
+    // With just one queued record, use the space already allocated.
+    CHECK(source_track(s, BURST + NEXT, &spec.seq));
+    record *last = record_new(&spec);
+    CHECK(last && last->paged && s->record_page == page);
+    record_release(last);
+    CHECK_U64(s->safe_offset, BURST + 3);
+    record_release(rows[3]);
+    CHECK(s->record_page == nullptr);
+    CHECK_U64(s->safe_offset, BURST + NEXT);
+
+    // Draining this small batch shrinks the ring. Even the fourth
+    // record in the following batch goes back to a separate allocation.
+    for (size_t i = 0; i < 4; i++) {
+        CHECK(source_track(s, BURST + NEXT + i + 1, &spec.seq));
+        rows[i] = record_new(&spec);
+        CHECK(rows[i] && !rows[i]->paged);
+    }
+    for (size_t i = 0; i < 4; i++)
+        record_release(rows[i]);
+    CHECK_U64(s->safe_offset, BURST + NEXT + 4);
+    CHECK_U64(record_live_bytes(), before);
+    source_release(s);
+}
+
+static void test_record_page_sparse_sources(void)
+{
+    enum { FILES = 64, N = 32 };
+    uint64_t before = record_live_bytes();
+    source *src[FILES];
+    record *rows[FILES][N];
+    char msg[128] = { 0 };
+    record_spec spec = { .msg = msg, .msg_len = sizeof(msg), .allow_compact = true };
+    // Each file can open its first page on the last record. The other
+    // 31 standalone allocations must not increase the unused space budget.
+    size_t pages = 0;
+    for (size_t i = 0; i < FILES; i++) {
+        spec.src = src[i] = make_source(N);
+        for (size_t j = 0; j < N; j++) {
+            CHECK(source_track(src[i], j + 1, &spec.seq));
+            rows[i][j] = record_new(&spec);
+            CHECK(rows[i][j] != nullptr);
+        }
+        pages += src[i]->record_page != nullptr;
+    }
+    // Each open page has over 1,800 unused bytes. One last page can
+    // take us over the limit.
+    CHECK(pages > 0 && pages <= 1 + 64 * 1024 / 1800);
+    for (size_t i = 0; i < FILES; i++) {
+        for (size_t j = N; j > 0; j--)
+            record_release(rows[i][j - 1]);
+        CHECK_U64(src[i]->safe_offset, N);
+        CHECK(src[i]->record_page == nullptr);
+        source_release(src[i]);
+    }
+    CHECK_U64(record_live_bytes(), before);
+}
+
 static void test_record_page_plain(void)
 {
     enum { N = 512 };
@@ -3396,6 +3484,8 @@ void suite_source(void)
     test_run("record/cache", test_record_cache_keeps_blocks_for_the_next);
     test_run("record/page-handoff", test_record_page_handoff);
     test_run("record/page-plain", test_record_page_plain);
+    test_run("record/page-bursts", test_record_page_bursts);
+    test_run("record/page-sparse-sources", test_record_page_sparse_sources);
     test_run("record/page-source-lifetime", test_record_pages_outlive_sources);
     test_run("record/page-pressure", test_record_page_pressure);
     test_run("source/a-program-is-made-again-for-its-own-pod",

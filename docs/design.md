@@ -257,14 +257,18 @@ stores the size of everything after the message. At 255 bytes or more, a four-by
 size immediately after the message includes its own length. The queue can therefore
 account for a record without walking its fields or consulting the current routes.
 
-**Small records from busy files can share an allocation.** A source with at least
-32 references can pack records up to 240 bytes for a single Loki owner into
-2,024-byte pages. A byte after each record locates its page. Each record keeps
-its own source reference and acknowledgement. The last release returns the page,
-even if records drain out of order or a replacement sink expands a record.
-The agent limits this pool to 1,024 pages. It stops opening pages when their
-total size exceeds live record bytes by more than 64 KiB. Other records use
-the ordinary allocation path.
+**Small records from busy files can share an allocation.** A single Loki owner
+can pack records up to 240 bytes into 2,024-byte pages. A source may open a
+page at 32 references. If the last burst grew the acknowledgement ring to at
+least 128 slots, four references suffice until the ring shrinks again. A page
+with space left can accept more records even as the queue drains.
+
+A byte after each record locates its page. Each record keeps its own source
+reference and acknowledgement. The last release returns the page, even if
+records drain out of order or a replacement sink expands a record. The pool
+holds up to 1,024 pages. It stops opening pages once more than 64 KiB lies
+outside live, aligned slots, including gaps left by released records. Separate
+allocations do not increase that budget.
 
 **Queued records can share field names, values and message prefixes.** Each pipeline can hold
 two tables, one for compact logfmt and one for other records. Each holds up to 512 bytes
