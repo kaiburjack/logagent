@@ -125,6 +125,12 @@ log. The record writer verifies field offsets before storing them relative
 to the retained message. Decoding, clipping or editing a value can require
 an owned copy instead.
 
+When a join rule recognises a complete logfmt map but its guard declines the line,
+the next rule can reuse that map. The scratch arena keeps it through synchronous
+emission of a single line. Each rule still checks its own field limits and leading
+space policy. A different input span, a different grammar or a failed scan requires
+a fresh scan. Truncation and retries discard the borrowed map.
+
 The native and configurable logfmt scanners share one fixed table of up to
 64 plain field names. The names and their equals signs must fit in 512 bytes.
 The scanner learns layouts with at least six fields, verifies the exact bytes
@@ -132,6 +138,14 @@ of each name and delimiter on the next line, and reads all values afresh.
 The table holds no values or configuration references. Any difference in
 the layout sends the whole line through the usual scanner. After two misses
 in a row, the scanner pauses learning for 16 eligible scans.
+
+For inputs of 16 to 1,024 bytes the scanner can also remember one set of field
+positions. A byte pattern distinguishes literal names and punctuation from bare
+and quoted value bytes. Each use checks the whole input, including delimiters,
+before taking fresh slices. A width change or an escape can fall back to scanning
+the values with the same names. Only a verified layout gets a nonzero ID. The
+writer can reuse the checked lengths for that ID while the complete message and
+its fields remain unchanged.
 
 For distinct names the table also remembers a Bloom filter of all keys
 and one for the keys after the first. The native parser can write fields
@@ -145,7 +159,7 @@ field, duplicate, escape or exceeded limit uses normal role assignment.
 Reindexing the configuration rebuilds the role mask.
 
 For logfmt records that keep the original message, the writer compares the
-cost of copying values with storing offsets. A short pair has at most 123
+cost of copying values with storing offsets. For short offsets a pair has at most 123
 bytes in total and at most 63 bytes in either key or value. When all pairs
 are short and each span follows the previous one by at most three bytes,
 each field takes two bytes. Each byte stores a two-bit gap and a six-bit
@@ -220,8 +234,9 @@ stores the size of everything after the message. At 255 bytes or more, a four-by
 size immediately after the message includes its own length. The queue can therefore
 account for a record without walking its fields or consulting the current routes.
 
-**Queued records can share field names, values and message prefixes.** Each pipeline can hold one
-table with up to 512 bytes of length-prefixed names. Records with at least two plain keys and
+**Queued records can share field names, values and message prefixes.** Each pipeline can hold
+two tables, one for compact logfmt and one for other records. Each holds up to 512 bytes
+of length-prefixed names. Records with at least two plain keys and
 one-byte field lengths can use the table through their source. The source holds one pointer
 and counts its queued records using the table. The table counts those sources. The first
 such record from a file connects the two and the last one released disconnects them, even
@@ -241,16 +256,17 @@ If there is space after the names, the table can hold the last field's value too
 with an exact match stores just its length. When the iterator reaches the end of the values
 immediately after a nonzero length, it finds the value just past the last name in the table.
 
-When the values and their lengths take 16 to 95 bytes, the record can hold a one-byte
-index instead. If the last value already lives with the names, only its length counts
+When the values and their lengths take 6 to 95 bytes, the record can hold a one-byte
+index instead. Once four slots are in use the minimum rises to 16 bytes.
+If the last value already lives with the names, only its length counts
 toward that limit. The table has 32 slots of 96 bytes each, including one byte for the
 size of the packed values. A hash selects the first slot to try. An empty slot takes a
 copy. A populated slot requires an exact match including the lengths. On a mismatch the
-agent tries the next slot, wrapping at the end of the table. If both slots hold different
-values, the record keeps its own copy. Occupied slots, names and the last value stay fixed
+agent tries the next slot and then the slot halfway around the table from the first.
+If all three probes miss, the record keeps its own copy. Occupied slots, names and the last value stay fixed
 until all records using the table are released.
 
-After eight consecutive collisions where neither slot fits, the agent stores the next
+After eight consecutive collisions where no slot fits, the agent stores the next
 120 eligible combinations directly in their records. This limits the cost for logs with
 unique request IDs. Four-field combinations up to 32 bytes with a shared last value
 use a separate fast path and keep checking the table during this pause.
@@ -262,12 +278,24 @@ for a message at least that long before setting the prefix. This keeps a short
 first message from limiting the saving for every subsequent record.
 
 Each later record can reuse as many complete blocks as match, with a minimum
-of two. The low five bits of the index select the slot and the high three bits
-count the blocks this record shares. The table stores the available prefix length
+of two. The low five bits of the index select the slot. The high three bits count
+the blocks this record shares. A count of one selects an alternate 56-byte prefix,
+kept in spare space after the names and last value. The table stores the available prefix length
 once per slot. The prefix can end inside a UTF-8 character since the encoder copies
 both parts into the same protobuf string. It uses the complete length when sizing
 the push. If a replacement sink takes over queued or in-flight records on reload,
 it gets contiguous messages again.
+
+For a single Loki destination, a logfmt line of at least 128 bytes with 2 to 32
+pairs can store just the values, their lengths, the line length and a quote mask.
+Each key and value together must fit in 123 bytes. The writer
+first verifies that the keys, separators and values reconstruct the exact message.
+Repeated columns can occupy free slots when they save at least 64 bytes together.
+An occasional different value stays inline. Two consecutive differences retire that
+column from future comparisons. With verified field positions another slot can hold
+the lengths and column references, even when every value changes. A one-byte index
+then replaces those per-record tags. Queued records keep using their original slots
+through layout changes and sink replacement.
 
 The table remains valid through configuration changes and pipeline shutdown until the last
 record releases it. Live record bytes count the table once while in use. Queues charge each
@@ -293,8 +321,8 @@ array. Repeated short bursts reuse the same pages even if the configured queue i
 While any record remains queued the positions still wrap around the array in order.
 
 **Loki can size a short entry before writing it.** A metadata pair with at most 123 bytes of
-key and value needs six bytes of protobuf framing. The two- and four-byte offset forms guarantee
-that bound for every pair. Other records qualify when all fields together fit that bound.
+key and value needs six bytes of protobuf framing. Compact logfmt and the two- and four-byte
+offset forms guarantee that bound for every pair. Other records qualify when all fields together fit that bound.
 If names need no changes and no fields can be omitted, the record already gives their total size.
 With identity and severity available in the sink cache and no extra record markers, the encoder
 can reserve the entire entry once and write the final length up front. It can do the same when
@@ -307,6 +335,12 @@ index so different tables can use the same index. Identity, severity and record 
 come from the individual record. Loki uses the running size estimate for a whole batch and
 counts cut fields once when a push settles. Splitting a push starts a fresh count for the
 smaller request.
+
+Compact logfmt can reuse the short encoder's scratch space for one message and
+its structured metadata, up to 2,048 bytes together. An identical immutable row of
+tags guarantees the same names, quotes, field lengths and shared values. The encoder
+overwrites each inline value in both copies. Switching to indexed metadata clears
+the shared scratch space's lookup table.
 
 Snappy finds a candidate by matching four bytes. On little-endian machines it compares the
 next eight bytes at a time until the match ends or reaches 68 bytes, enough for a full
