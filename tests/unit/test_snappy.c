@@ -229,6 +229,61 @@ static void test_match_probe_window(void)
     }
 }
 
+static void test_copy_tag_boundaries(void)
+{
+    // The run of 'z' ends at the second "abcd". The following match
+    // points at byte zero. Twelve bytes of literal data keep a four-byte
+    // match within reach and leave no room for another match afterwards.
+    static const size_t OFFSETS[] = { 255, 256, 511, 512, 1024, 1792, 2047, 2048, 2049, 65535 };
+    static const struct {
+        size_t length, last;
+    } MATCHES[] = {
+        { 4, 4 }, { 5, 5 }, { 10, 10 }, { 11, 11 }, { 12, 12 }, { 13, 13 },
+        { 63, 63 }, { 64, 64 }, { 65, 5 }, { 66, 6 }, { 67, 7 }, { 68, 4 },
+        { 75, 11 }, { 76, 12 }, { 128, 64 }, { 129, 5 }, { 132, 4 },
+    };
+    static const char END[] = "ABCDEFGHIJKL";
+    char *data = malloc(65535 + 132 + sizeof(END));
+    CHECK(data != nullptr);
+    if (!data)
+        return;
+    for (size_t i = 0; i < _Countof(OFFSETS); i++) {
+        size_t off = OFFSETS[i];
+        memcpy(data, "abcd", 4);
+        memset(data + 4, 'z', off - 4);
+        for (size_t j = 0; j < _Countof(MATCHES); j++) {
+            size_t len = MATCHES[j].length, last = MATCHES[j].last;
+            memcpy(data + off, data, len);
+            memcpy(data + off + len, END, sizeof(END) - 1);
+            size_t n = off + len + sizeof(END) - 1;
+            buf packed = BUF_INIT, back = BUF_INIT;
+            MUST_OK(sn_whole(&packed, data, n));
+            CHECK(snappy_ref_uncompress(packed.p, packed.len, &back));
+            CHECK(back.len == n && !memcmp(back.p, data, n));
+            // A legal but unnecessarily wide tag still round trips.
+            size_t width = off < 2048 && last < 12 ? 2 : 3;
+            CHECK(packed.len >= sizeof(END) + width);
+            if (packed.len >= sizeof(END) + width) {
+                const unsigned char *p = (const unsigned char *)packed.p +
+                                         packed.len - sizeof(END) - width;
+                CHECK_U64(p[width], (sizeof(END) - 2) << 2);
+                if (width == 2) {
+                    CHECK_U64(p[0] & 3, 1);
+                    CHECK_U64(((p[0] >> 2) & 7) + 4, last);
+                    CHECK_U64(((p[0] >> 5) << 8) | p[1], off);
+                } else {
+                    CHECK_U64(p[0] & 3, 2);
+                    CHECK_U64((p[0] >> 2) + 1, last);
+                    CHECK_U64((p[2] << 8) | p[1], off);
+                }
+            }
+            buf_free(&packed);
+            buf_free(&back);
+        }
+    }
+    free(data);
+}
+
 static void test_match_ends_at_table_wrap(void)
 {
     char *data = malloc(2 * 65536 + 32);
@@ -511,6 +566,7 @@ void suite_snappy(void)
     test_run("snappy/short-literals", test_short_literals);
     test_run("snappy/one-byte-between-matches", test_one_byte_between_matches);
     test_run("snappy/match-probe-window", test_match_probe_window);
+    test_run("snappy/copy-tag-boundaries", test_copy_tag_boundaries);
     test_run("snappy/match-ends-at-table-wrap", test_match_ends_at_table_wrap);
     test_run("snappy/multiple-blocks", test_multiple_blocks);
     test_run("snappy/stream-round-trips", test_stream_round_trips);
