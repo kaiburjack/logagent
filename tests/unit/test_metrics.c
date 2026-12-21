@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "memstat.h"
 #include "metrics.h"
 #include "suites.h"
 #include "test.h"
@@ -799,8 +800,25 @@ static void test_the_family_table_has_room(void)
     metrics_reset();
 }
 
+static void test_cgroup_file_pages(void)
+{
+    memstat_cgroup m = memstat_cgroup_parse(32768,
+        "file 16384\ninactive_file 12288\nactive_file 4096\nactive_anon 8192\n");
+    CHECK_U64(m.working_set, 20480);
+    CHECK_U64(m.active_file, 4096);
+
+    m = memstat_cgroup_parse(0, "active_file 8589934592\ninactive_file 4096");
+    CHECK_U64(m.working_set, 0);
+    CHECK_U64(m.active_file, UINT64_C(8589934592));
+
+    m = memstat_cgroup_parse(16384, "inactive_file 8192\ntotal_active_file 2048\n");
+    CHECK_U64(m.working_set, 8192);
+    CHECK_U64(m.active_file, 0);
+}
+
 void suite_metrics(void)
 {
+    test_run("metrics/cgroup-file-pages", test_cgroup_file_pages);
     test_run("metrics/counter-unlabelled", test_counter_unlabelled);
     test_run("metrics/series-index", test_series_index);
     test_run("metrics/global-label", test_global_label);

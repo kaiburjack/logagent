@@ -247,6 +247,26 @@ uint64_t memstat_failed(void)
 }
 #endif
 
+memstat_cgroup memstat_cgroup_parse(uint64_t current, const char *stat)
+{
+    static const char ACTIVE[] = "active_file ";
+    static const char INACTIVE[] = "inactive_file ";
+    uint64_t active = 0, inactive = 0;
+    for (const char *p = stat; p && *p;) {
+        if (strncmp(p, ACTIVE, sizeof(ACTIVE) - 1) == 0)
+            active = strtoull(p + sizeof(ACTIVE) - 1, nullptr, 10);
+        else if (strncmp(p, INACTIVE, sizeof(INACTIVE) - 1) == 0)
+            inactive = strtoull(p + sizeof(INACTIVE) - 1, nullptr, 10);
+        p = strchr(p, '\n');
+        if (p)
+            p++;
+    }
+    return (memstat_cgroup){
+        .working_set = current > inactive ? current - inactive : 0,
+        .active_file = active,
+    };
+}
+
 bool memstat_heap_known(void)
 {
     memstat_heap h;

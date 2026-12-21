@@ -183,6 +183,7 @@ struct agent {
         metric *instructions;
         metric *phase[PHASE_COUNT];
         metric *working_set;
+        metric *active_file;
         metric *log_suppressed;
         metric *log_said[LOG_DEBUG + 1];
         metric *loop_turns;
@@ -2189,29 +2190,15 @@ static uint64_t read_rss_bytes(void)
     return (uint64_t)pages * (uint64_t)page;
 }
 
-static uint64_t read_working_set_bytes(void)
+static memstat_cgroup read_cgroup_memory(void)
 {
     char tmp[8192];
-
-    if (read_small(g_gauge_fd.memory_current, tmp, sizeof(tmp)) < 0)
-        return 0;
-    uint64_t current = strtoull(tmp, nullptr, 10);
-
+    uint64_t current = 0;
+    if (read_small(g_gauge_fd.memory_current, tmp, sizeof(tmp)) > 0)
+        current = strtoull(tmp, nullptr, 10);
     if (read_small(g_gauge_fd.memory_stat, tmp, sizeof(tmp)) < 0)
-        return 0;
-    uint64_t          inactive_file = 0;
-    static const char KEY[]         = "inactive_file ";
-    const char       *p             = tmp;
-    while (p) {
-        if (strncmp(p, KEY, sizeof(KEY) - 1) == 0) {
-            inactive_file = strtoull(p + sizeof(KEY) - 1, nullptr, 10);
-            break;
-        }
-        p = strchr(p, '\n');
-        if (p)
-            p++;
-    }
-    return current > inactive_file ? current - inactive_file : 0;
+        return (memstat_cgroup){ 0 };
+    return memstat_cgroup_parse(current, tmp);
 }
 
 static void sample_gauges(void *ud)
@@ -2232,7 +2219,9 @@ static void sample_gauges(void *ud)
         if (cpustat_instructions(&insns))
             metric_set(a->m.instructions, insns);
     }
-    metric_set(a->m.working_set, read_working_set_bytes());
+    memstat_cgroup memory = read_cgroup_memory();
+    metric_set(a->m.working_set, memory.working_set);
+    metric_set(a->m.active_file, memory.active_file);
     metric_set(a->m.log_suppressed, log_suppressed_count());
     for (size_t i = 0; i < _Countof(a->m.log_said); i++)
         metric_set(a->m.log_said[i], log_said_count((log_level)i));
@@ -2544,9 +2533,14 @@ static void register_metrics(agent *a)
 
     a->m.working_set = metrics_series(
         metrics_define("logagent_cgroup_working_set_bytes", METRIC_GAUGE,
-                       "What the kubelet charges this container: cgroup memory usage minus "
-                       "reclaimable file pages, the number kubectl top and the OOM killer "
-                       "see. Zero where cgroup v2 accounting is not visible.",
+                       "Cgroup memory usage minus inactive file pages. Includes active file "
+                       "pages. Zero where cgroup v2 accounting is not visible.",
+                       nullptr),
+        nullptr);
+    a->m.active_file = metrics_series(
+        metrics_define("logagent_cgroup_active_file_bytes", METRIC_GAUGE,
+                       "Bytes on the active file list in this cgroup (active_file in memory.stat). "
+                       "Included in the working set. Zero where cgroup v2 accounting is not visible.",
                        nullptr),
         nullptr);
     a->m.log_suppressed = metrics_series(

@@ -33,6 +33,13 @@ void memstat_heap_read(memstat_heap *out);
 
 bool memstat_heap_known(void);
 
+typedef struct {
+    uint64_t working_set;
+    uint64_t active_file;
+} memstat_cgroup;
+
+memstat_cgroup memstat_cgroup_parse(uint64_t current, const char *stat);
+
 bool memstat_can_fail(void);
 void memstat_fail_nth(uint64_t n);
 void memstat_fail_size(size_t bytes);

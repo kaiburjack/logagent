@@ -4337,6 +4337,18 @@ for the same pod to see the effect on RSS.
 The static image uses musl, which returns memory on its own. It has neither
 these explicit trims nor glibc's heap gauges.
 
+**File cache and the Kubernetes working set.** On cgroup v2, the agent and
+control plane read `active_file` and `inactive_file` from the same
+`memory.stat` sample. The working set subtracts only inactive file pages
+from `memory.current`. Compare `logagent_cgroup_active_file_bytes` with
+`logagent_cgroup_working_set_bytes` for the same pod. The former already
+contributes to the latter. Both appear in *Memory, as Kubernetes sees it*.
+
+After an agent reads a backlog, Linux can keep file pages active even
+after the agent closes the files. Heap trimming cannot evict them. Linux
+manages these pages according to access patterns and memory pressure.
+The gauges read zero where the corresponding cgroup counters are unavailable.
+
 ### Per-workload metrics do not scale to a busy node
 
 `enrich.workload_metrics` costs **17 metric series per container**, measured,

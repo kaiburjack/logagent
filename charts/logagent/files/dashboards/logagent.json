@@ -10287,7 +10287,7 @@
     {
       "type": "timeseries",
       "title": "Memory, as Kubernetes sees it",
-      "description": "For each pod, compare the agent's cgroup working set with cAdvisor's sample of the same container. The samples can differ in time.\n\nBoth subtract inactive file pages from total cgroup usage. The remainder includes anonymous memory, active file cache and kernel memory charged to the container. Reading logs can grow the file cache even when heap use stays flat. Linux can reclaim file pages under pressure.\n\nProcess RSS counts resident pages mapped into the process, including shared libraries. Cached data from ordinary file reads can count toward the working set without appearing in RSS.",
+      "description": "For each pod, compare the agent's cgroup working set with cAdvisor's sample of the same container. The samples can differ in time. The dashed line shows active file cache, already included in the working set.\n\nBoth subtract inactive file pages from total cgroup usage. The remainder includes anonymous memory, active file cache and kernel memory charged to the container. Reading logs can grow the file cache even when heap use stays flat. Linux can reclaim file pages under pressure.\n\nProcess RSS counts resident pages mapped into the process, including shared libraries. Cached data from ordinary file reads can count toward the working set without appearing in RSS.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -10308,6 +10308,11 @@
           "refId": "B",
           "expr": "max by (pod) (container_memory_working_set_bytes{container=\"logagent\"} and on (pod) logagent_cgroup_working_set_bytes{node=~\"$node\"})",
           "legendFormat": "{{pod}} (cAdvisor)"
+        },
+        {
+          "refId": "C",
+          "expr": "logagent_cgroup_active_file_bytes{node=~\"$node\"}",
+          "legendFormat": "{{pod}} (active file)"
         }
       ],
       "fieldConfig": {
@@ -10365,6 +10370,28 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/\\(active file\\)$/"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    6,
+                    6
+                  ]
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              }
+            ]
           }
         ]
       },
@@ -10384,7 +10411,7 @@
     {
       "type": "timeseries",
       "title": "Heap, by state",
-      "description": "For each role, this panel shows the pod with the largest combined total of in-use, free and memory-mapped allocations. The selected pod can change between samples.\n\n*In use* is allocated space in the heap. *Free in heap* is space glibc can reuse. Some of those pages may already have been returned to Linux, so this number can stay high while RSS falls. *Mmapped* is space glibc obtained in separate mappings. The releasable estimate at the top of the heap is already part of free space.\n\nCompare with resident memory for the same pod to see physical memory use. The agent and control plane have separate stacks.",
+      "description": "For each role, this panel shows the pod with the largest combined total of in-use, free and memory-mapped allocations. The selected pod can change between samples.\n\n*In use* is allocated space in the heap. *Free in heap* is space glibc can reuse. Some of those pages may already have been returned to Linux, so this number can stay high while RSS falls. *Mmapped* is space glibc obtained in separate mappings. The releasable estimate at the top of the heap is already part of free space.\n\nCompare with resident memory for the same pod to see physical memory use. The agent and control plane have separate stacks. See *Memory, as Kubernetes sees it* for the active file cache charged to each pod.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

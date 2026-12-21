@@ -4,7 +4,7 @@
      text where the family is registered and run the script. -->
 
 Every metric the agent and the control plane export on `/metrics`, with the text a
-scrape shows for it: 189 families. [config.md](config.md) says how to read them,
+scrape shows for it: 190 families. [config.md](config.md) says how to read them,
 beside the settings they belong to, and the dashboards under
 `charts/logagent/files/dashboards` have a panel for every one.
 
@@ -194,10 +194,11 @@ counter restarts at zero with the process.
 | `logagent_alloc_blocks_live` | gauge |  | Allocations made and not yet freed, as a count of blocks. |
 | `logagent_alloc_calls_total` | counter | `kind` | Allocator calls made by the agent, by kind: allocate, free, resize. |
 | `logagent_build_info` | gauge | `version` | Build information, always 1. |
+| `logagent_cgroup_active_file_bytes` | gauge |  | Bytes on the active file list in this cgroup (active_file in memory.stat). Included in the working set. Zero where cgroup v2 accounting is not visible. |
 | `logagent_cgroup_cpu_periods_total` | counter |  | Enforcement periods of the container's CPU limit that have passed, from cgroup v2's cpu.stat. Zero where no limit is set or the accounting is not visible. |
 | `logagent_cgroup_cpu_throttled_ms_total` | counter |  | Milliseconds the container was stopped by its CPU limit. Nothing is read, sent or answered in that time, and no one stop is long enough to show in logagent_loop_stalled_ms_total. |
 | `logagent_cgroup_cpu_throttled_periods_total` | counter |  | Of those periods, the ones in which the container had used its quota and was stopped until the next. |
-| `logagent_cgroup_working_set_bytes` | gauge |  | What the kubelet charges this container: cgroup memory usage minus reclaimable file pages, the number kubectl top and the OOM killer see. Zero where cgroup v2 accounting is not visible. |
+| `logagent_cgroup_working_set_bytes` | gauge |  | Cgroup memory usage minus inactive file pages. Includes active file pages. Zero where cgroup v2 accounting is not visible. |
 | `logagent_config_hash` | gauge | `document` | A hash of the bytes of each active document: `file`, the configuration file, and on an agent `overrides` and `logconfig`, the documents the control plane sends. Processes with the same text show the same value, so several values across the agents mean agents on different texts: a change rolling out, or an agent that kept its previous one. Zero when there is no document: the built-in defaults, or none received yet. |
 | `logagent_config_last_reload_successful` | gauge |  | Whether the latest configuration reload was applied: 0 from a refused reload until one is applied, while the process runs an older configuration than its file; 1 otherwise, and from startup. |
 | `logagent_config_reload_refused` | gauge | `cause` | Why the latest configuration reload was refused: 1 under its cause from the refusal until a reload is applied, 0 otherwise. invalid: the file does not load (it does not parse, or sets something not allowed). restart_needed: it changes a setting only a restart applies. conflict: it does not fit the running state, such as sinks still delivering for an earlier reload, or pushed rules that would not apply under it. unreadable: the sandbox does not let the process read the file at its current path. |

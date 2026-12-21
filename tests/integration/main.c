@@ -6267,6 +6267,7 @@ static void scenario_the_agent_says_how_it_runs(void)
     CHECK(it_metric(e.port, "logagent_context_switches_total{kind=\"involuntary\"}", &v));
     CHECK(metric_now(e.port, "logagent_page_faults_total{kind=\"minor\"}") > 0);
     CHECK(it_metric(e.port, "logagent_page_faults_total{kind=\"major\"}", &v));
+    CHECK(it_metric(e.port, "logagent_cgroup_active_file_bytes{role=\"agent\"}", &v));
 
     unsigned long long periods = 0, throttled = 0;
     CHECK(it_metric(e.port, "logagent_cgroup_cpu_periods_total", &periods));
@@ -20352,6 +20353,8 @@ static void scenario_control_plane_end_to_end(void)
     unsigned long long subs = 0;
     CHECK(it_metric(tel, "logagent_cp_subscribers", &subs));
     CHECK_U64(subs, 1);
+    unsigned long long active_file = 0;
+    CHECK(it_metric(tel, "logagent_cgroup_active_file_bytes{role=\"control_plane\"}", &active_file));
 
     unsigned long long ghost = 0;
     CHECK(!it_metric(tel, "logagent_records_live", &ghost));
