@@ -97,8 +97,7 @@ struct k8s {
     char token[8192];
     char auth[8256];
 
-    buf   stream;
-    arena events;
+    json_lines stream;
 
     podcache       *cache;
     k8s_object_sink sink;
@@ -513,14 +512,8 @@ static void watch_expired(k8s *k, uint64_t now_ms)
     k->next_ms = now_ms + delay;
 }
 
-static void handle_event(k8s *k, const char *line, size_t len)
+static void handle_event(k8s *k, const json_value *ev)
 {
-    arena_reset(&k->events);
-
-    json_value *ev = json_parse_object(&k->events, line, len);
-    if (!ev)
-        return;
-
     jstr              type = jstr_of(json_object_get(ev, "type"));
     const json_value *obj  = json_object_get(ev, "object");
     if (!type.s || !obj)
@@ -560,35 +553,17 @@ static void handle_event(k8s *k, const char *line, size_t len)
     k->sink.put(k->sink.ud, obj);
 }
 
-static constexpr size_t K8S_STREAM_KEEP = 64u * 1024u;
+static bool accept_event(void *ud, const json_value *event)
+{
+    k8s *k = ud;
+    handle_event(k, event);
+    return k->state == K8S_WATCHING;
+}
 
 static bool watch_chunk(void *ud, const char *data, size_t len)
 {
     k8s *k = ud;
-
-    if (buf_append(&k->stream, data, len) != 0)
-        return false;
-
-    size_t start = 0;
-    for (size_t i = 0; i < k->stream.len; i++) {
-        if (k->stream.p[i] != '\n')
-            continue;
-        if (i > start)
-            handle_event(k, k->stream.p + start, i - start);
-        start = i + 1;
-        if (k->state != K8S_WATCHING) {
-            buf_reset(&k->stream);
-            buf_shrink(&k->stream, K8S_STREAM_KEEP);
-            return true;
-        }
-    }
-
-    if (start > 0) {
-        memmove(k->stream.p, k->stream.p + start, k->stream.len - start);
-        k->stream.len -= start;
-    }
-    buf_compact(&k->stream, K8S_STREAM_KEEP);
-    return k->stream.len <= k->max_bytes;
+    return json_lines_feed(&k->stream, data, len, k->max_bytes, accept_event, k);
 }
 
 static void watch_done(void *ud, const http_response *r)
@@ -596,8 +571,7 @@ static void watch_done(void *ud, const http_response *r)
     k8s     *k   = ud;
     uint64_t now = now_mono_ms();
 
-    buf_reset(&k->stream);
-    buf_shrink(&k->stream, K8S_STREAM_KEEP);
+    json_lines_reset(&k->stream);
 
     if (r->ok && r->status == 200) {
         log_debug("kubernetes: the watch ended; resuming");
@@ -657,8 +631,7 @@ static void start_watch(k8s *k, uint64_t now_ms)
     http_header hdrs[2];
     size_t      nh = auth_headers(k, hdrs, _Countof(hdrs));
 
-    buf_reset(&k->stream);
-    buf_shrink(&k->stream, K8S_STREAM_KEEP);
+    json_lines_reset(&k->stream);
     k->state            = K8S_WATCHING;
     k->watch_started_ms = now_ms;
     k->watch_delivered  = false;
@@ -739,6 +712,7 @@ uint64_t k8s_tick(k8s *k, uint64_t now_ms)
         if ((k->resync_ms && now_ms >= k->resync_at_ms) || k->relist_now) {
             k->relist_now = false;
             http_disconnect(k->http);
+            json_lines_reset(&k->stream);
             k->resyncing = true;
             memcpy(k->resync_from, k->resource_version, sizeof(k->resync_from));
             start_list(k, now_ms);
@@ -797,7 +771,7 @@ k8s *k8s_new(evloop *l, const k8s_config *cfg)
     str_copy(k->what, sizeof(k->what), cfg->what ? cfg->what : "pods");
     if (cfg->node)
         str_copy(k->node, sizeof(k->node), cfg->node);
-    arena_init(&k->events, 16 * 1024);
+    json_lines_init(&k->stream);
 
     const char *host = K8S_DEFAULT_HOST;
     uint16_t    port = K8S_DEFAULT_PORT;
@@ -932,7 +906,7 @@ fail:
     http_free(k->http);
     free(k->ca_file);
     free(k->token_file);
-    arena_free(&k->events);
+    json_lines_free(&k->stream);
     free(k);
     return nullptr;
 }
@@ -945,7 +919,6 @@ void k8s_free(k8s *k)
     http_free(k->http);
     free(k->ca_file);
     free(k->token_file);
-    buf_free(&k->stream);
-    arena_free(&k->events);
+    json_lines_free(&k->stream);
     free(k);
 }

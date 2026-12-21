@@ -22,6 +22,87 @@ static void check_str(const json_value *v, const char *want)
         CHECK_MEM(v->u.str.s, v->u.str.len, want);
 }
 
+typedef struct {
+    unsigned seen;
+    unsigned stop;
+} event_count;
+
+static bool receive_object(void *ud, const json_value *event)
+{
+    event_count *count = ud;
+    check_str(json_object_get(event, "s"), count->seen ? "two" : "one\n\xc3\xa9");
+    return ++count->seen != count->stop;
+}
+
+static void test_json_lines(void)
+{
+    static const char input[] =
+        "\n{\"s\":\"one\\n\xc3\xa9\"}\r\n{}\x01\n[]\n\n{\"s\":\"two\"}\npart";
+    for (size_t step = 1; step <= sizeof(input); step++) {
+        event_count count = { 0 };
+        json_lines lines;
+        json_lines_init(&lines);
+        for (size_t i = 0; i < sizeof(input) - 1; i += step) {
+            size_t n = LA_MIN(step, sizeof(input) - 1 - i);
+            CHECK(json_lines_feed(&lines, input + i, n, 64, receive_object, &count));
+        }
+        CHECK_U64(count.seen, 2);
+        CHECK_MEM(lines.partial.p, lines.partial.len, "part");
+        CHECK(json_lines_feed(&lines, "ial", 3, 8, receive_object, &count));
+        CHECK(!json_lines_feed(&lines, "x", 1, 8, receive_object, &count));
+        json_lines_reset(&lines);
+        count = (event_count){ .stop = 1 };
+        CHECK(json_lines_feed(&lines, input, sizeof(input) - 1, 64, receive_object, &count));
+        CHECK_U64(count.seen, 1);
+        CHECK_U64(lines.partial.len, 0);
+        json_lines_free(&lines);
+    }
+
+    json_lines lines;
+    json_lines_init(&lines);
+    event_count count = { 0 };
+    CHECK(json_lines_feed(&lines, input, sizeof(input) - 5, 64, receive_object, &count));
+    CHECK_U64(count.seen, 2);
+    CHECK(lines.partial.p == nullptr);
+    size_t kept = arena_bytes(&lines.events);
+    char blob[4096];
+    memset(blob, 'a', sizeof(blob));
+    static const char start[] = "{\"s\":\"two\",\"data\":\"\\n";
+    CHECK(json_lines_feed(&lines, start, sizeof(start) - 1, 65536, receive_object, &count));
+    for (int i = 0; i < 10; i++)
+        CHECK(json_lines_feed(&lines, blob, sizeof(blob), 65536, receive_object, &count));
+    CHECK(json_lines_feed(&lines, "\"}\n", 3, 65536, receive_object, &count));
+    CHECK_U64(count.seen, 3);
+    CHECK(lines.partial.cap <= sizeof(blob));
+    CHECK_U64(arena_bytes(&lines.events), kept);
+    CHECK(json_lines_feed(&lines, blob, sizeof(blob), 65536, receive_object, &count));
+    CHECK(json_lines_feed(&lines, blob, sizeof(blob), 65536, receive_object, &count));
+    json_lines_reset(&lines);
+    CHECK(lines.partial.p == nullptr);
+    json_lines_free(&lines);
+}
+
+static void test_json_frame_limit_includes_the_newline(void)
+{
+    static const char frame[] = "{\"s\":\"two\"}\n";
+    const size_t      len     = sizeof(frame) - 1;
+    json_lines lines;
+    json_lines_init(&lines);
+    for (size_t split = 0; split < len; split++) {
+        event_count count = { .seen = 1 };
+        CHECK(json_lines_feed(&lines, frame, split, len, receive_object, &count));
+        CHECK(json_lines_feed(&lines, frame + split, len - split, len, receive_object, &count));
+        CHECK_U64(count.seen, 2);
+        bool ok = json_lines_feed(&lines, frame, split, len - 1, receive_object, &count);
+        if (ok)
+            ok = json_lines_feed(&lines, frame + split, len - split, len - 1, receive_object, &count);
+        CHECK(!ok);
+        CHECK_U64(count.seen, 2);
+        json_lines_reset(&lines);
+    }
+    json_lines_free(&lines);
+}
+
 static void test_scalars(void)
 {
     CHECK(parse("null")->kind == JSON_NULL);
@@ -660,6 +741,8 @@ void suite_json(void)
     arena_init(&g_arena, 16 * 1024);
 
     test_run("json/scalars", test_scalars);
+    test_run("json/lines", test_json_lines);
+    test_run("json/frame-limit-includes-the-newline", test_json_frame_limit_includes_the_newline);
     test_run("json/large-integers", test_large_integers);
     test_run("json/integers-of-every-length", test_integers_of_every_length);
     test_run("json/objects-and-arrays", test_objects_and_arrays);

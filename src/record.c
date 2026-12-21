@@ -159,7 +159,7 @@ static size_t slot_bytes(size_t n)
     return (n + SLOT_ALIGN) & ~(SLOT_ALIGN - 1);
 }
 
-static record_page *new_page(source *src)
+[[gnu::noinline]] static record_page *new_page(source *src)
 {
     // A large acknowledgement ring survives a drained burst and
     // shrinks after a quiet one. Use it to start pooling earlier,
@@ -184,7 +184,7 @@ static record_page *new_page(source *src)
     return p;
 }
 
-static record *record_take(size_t n, source *src, bool *paged)
+[[gnu::always_inline]] static inline record *record_take(size_t n, source *src, bool *paged)
 {
     *paged = false;
     if (src && n <= PAGE_RECORD_MAX) {
@@ -211,7 +211,7 @@ static record *record_take(size_t n, source *src, bool *paged)
     return block_take(n);
 }
 
-static void record_give(record *r, size_t n)
+[[gnu::always_inline]] static inline void record_give(record *r, size_t n)
 {
     if (!r->paged) {
         block_give(r, n);

@@ -587,6 +587,62 @@ json_value *json_parse_object(arena *a, const char *text, size_t len)
     return (v && v->kind == JSON_OBJECT) ? v : nullptr;
 }
 
+static constexpr size_t JSON_LINES_KEEP = 4096;
+
+void json_lines_init(json_lines *lines)
+{
+    lines->partial = BUF_INIT;
+    arena_init(&lines->events, 16u * 1024);
+}
+
+void json_lines_reset(json_lines *lines)
+{
+    buf_reset(&lines->partial);
+    buf_shrink(&lines->partial, JSON_LINES_KEEP);
+}
+
+void json_lines_free(json_lines *lines)
+{
+    buf_free(&lines->partial);
+    arena_free(&lines->events);
+}
+
+bool json_lines_feed(json_lines *lines, const char *data, size_t len, size_t max_frame,
+                     json_event_fn *accept, void *ud)
+{
+    buf *pending = &lines->partial;
+    while (len) {
+        const char *lf = memchr(data, '\n', len);
+        size_t      n  = lf ? (size_t)(lf - data) : len;
+        if (n >= max_frame || pending->len >= max_frame - n)
+            return false;
+        if (!lf) {
+            if (buf_append(pending, data, len) != 0)
+                return false;
+            break;
+        }
+        const char *line = data;
+        data = lf + 1;
+        len -= n + 1;
+        if (pending->len) {
+            if (buf_append(pending, line, n) != 0)
+                return false;
+            line = pending->p;
+            n = pending->len;
+        }
+        if (!n)
+            continue;
+        json_value *event = json_parse_object(&lines->events, line, n);
+        bool more = !event || accept(ud, event);
+        arena_reset(&lines->events);
+        buf_reset(pending);
+        if (!more)
+            break;
+    }
+    buf_compact(pending, JSON_LINES_KEEP);
+    return true;
+}
+
 #if defined(__aarch64__)
 static inline unsigned special16(const char *p)
 {

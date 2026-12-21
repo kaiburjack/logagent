@@ -108,6 +108,11 @@ tailer detaches it during the read so an emitter can allocate its own window.
 It copies any pending input before returning the buffer. If an emitter has
 installed a replacement, the tailer frees the borrowed buffer instead.
 
+Growable byte buffers double up to 256 KiB. Above that size, they can also grow
+to the midpoint between successive powers of two. For example, a compressed
+batch just over 256 KiB can fit in 384 KiB. A buffer that grows in small steps
+may need one extra resize per doubling.
+
 **Backpressure is a refusal, not a buffer.** When a sink queue or the in-flight ring is full, the
 pipeline refuses the record. The tailer stops mid-file and keeps its read offset. The kubelet's
 log files become the buffer: already sized, already rotated, and not the agent's memory.
@@ -267,6 +272,11 @@ and at least one byte of value. The shortest token shape is `Basic ` followed by
 encoded bytes. The redactor computes a minimum length from the configured rules. Even
 when the message is too short to scan, the redactor checks structured field names
 so a secret field with a one-byte value is still masked.
+
+On arm64, when every key and token prefix is at least three bytes long,
+the vector scan can skip checking the high bits of the second byte. This
+can admit extra candidates. The redactor still checks each candidate
+against the full key or prefix before accepting a match.
 
 The redactor remembers whether any field name matches a rule for one verified
 JSON layout and for the four fixed Spring fields. Changing the rules clears both
@@ -509,6 +519,13 @@ serve the same four queries. When either is unavailable, records still ship with
 path says, and nothing waits or is buffered for it. Only a *filter* on a label waits: "do not
 collect this pod" and "cannot tell yet" differ, and only one is safe to guess.
 
+Both watch clients look for newlines only in newly received bytes. They parse
+complete events directly from the HTTP input and buffer only events that span
+chunks. The frame limit includes the newline and applies across chunk boundaries.
+Starting a fresh list discards any partial event. The event handler must copy
+anything it needs to keep. When it returns, the reader resets the JSON arena,
+releasing oversized allocations even if the watch then stays quiet.
+
 **A change can be made without a rollout, and cannot be made quietly.** The control plane sends
 routing *overrides*: rules every agent evaluates before its own table. Stopping a flood or
 diverting one workload's logs is then a ConfigMap edit, not a pull request and a rollout to every
@@ -522,6 +539,11 @@ node. Three properties keep this safe:
 The overrides are stored in a ConfigMap, edited with kubectl. So they survive a rolling restart,
 both control-plane replicas agree without talking to each other, and changing them takes the
 Kubernetes permissions to edit that ConfigMap.
+
+An agent keeps the source text, sink names and bound rules for each override
+and LogConfig document. This lets rules survive replacement of the base
+configuration. The YAML tree and the lists used to exclude resources are
+temporary and are freed as soon as binding finishes.
 
 **Credentials are asked for, never assumed.** The Cloud Logging sink gets its access token from
 the GCE metadata server. Its own timer refreshes the token at 80% of its lifetime, so an idle node

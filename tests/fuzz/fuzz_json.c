@@ -32,8 +32,42 @@ static void walk(const json_value *v, unsigned depth)
     }
 }
 
+static bool capture(void *ud, const json_value *event)
+{
+    json_write(ud, event);
+    return true;
+}
+
+static void check_lines(const uint8_t *data, size_t size)
+{
+    if (!size || !memchr(data, '\n', size))
+        return;
+    const char *s = (const char *)data;
+    size_t limit = data[0] ? data[0] : size + 1;
+    size_t step = 1u + data[size / 2];
+    buf whole = BUF_INIT, split = BUF_INIT;
+    json_lines lines;
+    json_lines_init(&lines);
+    bool ok = json_lines_feed(&lines, s, size, limit, capture, &whole);
+    if (ok)
+        ok = json_lines_feed(&lines, "\n", 1, limit, capture, &whole);
+    json_lines_reset(&lines);
+    bool parts_ok = true;
+    for (size_t i = 0; parts_ok && i < size; i += step)
+        parts_ok = json_lines_feed(&lines, s + i, LA_MIN(size - i, step), limit, capture, &split);
+    if (parts_ok)
+        parts_ok = json_lines_feed(&lines, "\n", 1, limit, capture, &split);
+    FUZZ_ASSERT(ok == parts_ok, "the frame limit depends on the chunk boundaries");
+    FUZZ_ASSERT(whole.len == split.len && (!whole.len || !memcmp(whole.p, split.p, whole.len)),
+                "the events depend on the chunk boundaries");
+    json_lines_free(&lines);
+    buf_free(&whole);
+    buf_free(&split);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
+    check_lines(data, size);
     arena *a = fuzz_scratch();
 
     walk(json_parse(a, (const char *)data, size), 0);

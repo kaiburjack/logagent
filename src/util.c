@@ -308,12 +308,19 @@ int buf_grow(buf *b, size_t extra)
     size_t need = b->len + extra;
     if (need < b->len)
         return -1;
+    if (need <= b->cap)
+        return 0;
+    static constexpr size_t LARGE = 256u << 10;
     size_t cap = b->cap ? b->cap : 64;
+    if (need > LARGE)
+        cap = LARGE;
     while (cap < need) {
         if (cap > SIZE_MAX / 2)
             return -1;
         cap *= 2;
     }
+    if (cap > LARGE && need <= cap - cap / 4)
+        cap -= cap / 4;
     char *p = realloc(b->p, cap);
     if (!p)
         return -1;

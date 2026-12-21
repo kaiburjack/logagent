@@ -392,8 +392,9 @@ static inline uint8x16x4_t byte_masks_neon(const redact_plan *pl, uint8x16_t x)
     uint8x16x4_t v;
     for (unsigned k = 0; k < _Countof(pl->open_lo); k++)
         v.val[k] = vqtbl2q_u8(vld1q_u8_x2(pl->open_lo[k]), lo);
-    for (unsigned k = 0; k < _Countof(pl->open_hi); k++)
-        v.val[k] = vandq_u8(v.val[k], vqtbl1q_u8(vld1q_u8(pl->open_hi[k]), hi));
+    v.val[0] = vandq_u8(v.val[0], vqtbl1q_u8(vld1q_u8(pl->open_hi[0]), hi));
+    if (pl->open_min <= 2)
+        v.val[1] = vandq_u8(v.val[1], vqtbl1q_u8(vld1q_u8(pl->open_hi[1]), hi));
     return v;
 }
 

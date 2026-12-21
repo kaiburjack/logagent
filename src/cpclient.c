@@ -45,8 +45,7 @@ struct cpclient {
     bool     replica_lc_unread;
     uint64_t synced_ms;
 
-    buf   stream;
-    arena events;
+    json_lines stream;
 
     char err[192];
     bool have_err;
@@ -169,14 +168,8 @@ static void document_due(docguard *g, bool *owed, const char *what, uint64_t now
     free(text);
 }
 
-static void handle_event(cpclient *cc, const char *line, size_t len)
+static void handle_event(cpclient *cc, const json_value *ev)
 {
-    arena_reset(&cc->events);
-
-    json_value *ev = json_parse_object(&cc->events, line, len);
-    if (!ev)
-        return;
-
     jstr type = jstr_of(json_object_get(ev, "type"));
     if (!type.s)
         return;
@@ -276,29 +269,17 @@ static void handle_event(cpclient *cc, const char *line, size_t len)
     podcache_put(cc->cache, obj);
 }
 
-static constexpr size_t CPCLIENT_STREAM_KEEP = 64u * 1024u;
+static bool accept_event(void *ud, const json_value *event)
+{
+    cpclient *cc = ud;
+    handle_event(cc, event);
+    return cc->state == CP_STREAMING;
+}
 
 static bool on_chunk(void *ud, const char *data, size_t len)
 {
     cpclient *cc = ud;
-
-    if (buf_append(&cc->stream, data, len) != 0)
-        return false;
-
-    size_t start = 0;
-    for (size_t i = 0; i < cc->stream.len; i++) {
-        if (cc->stream.p[i] != '\n')
-            continue;
-        if (i > start)
-            handle_event(cc, cc->stream.p + start, i - start);
-        start = i + 1;
-    }
-    if (start > 0) {
-        memmove(cc->stream.p, cc->stream.p + start, cc->stream.len - start);
-        cc->stream.len -= start;
-    }
-    buf_compact(&cc->stream, CPCLIENT_STREAM_KEEP);
-    return cc->stream.len <= CPCLIENT_MAX_FRAME;
+    return json_lines_feed(&cc->stream, data, len, CPCLIENT_MAX_FRAME, accept_event, cc);
 }
 
 static void on_done(void *ud, const http_response *r)
@@ -308,8 +289,7 @@ static void on_done(void *ud, const http_response *r)
 
     docguard_forget(&cc->override);
     docguard_forget(&cc->logconfig);
-    buf_reset(&cc->stream);
-    buf_shrink(&cc->stream, CPCLIENT_STREAM_KEEP);
+    json_lines_reset(&cc->stream);
     metric_set(cc->m_connected, 0);
 
     if (!r->ok) {
@@ -399,8 +379,7 @@ static void start_subscribe(cpclient *cc, uint64_t now_ms)
         hdrs[nh++] = (http_header){ "Authorization", cc->auth };
 
     podcache_mark_unseen(cc->cache);
-    buf_reset(&cc->stream);
-    buf_shrink(&cc->stream, CPCLIENT_STREAM_KEEP);
+    json_lines_reset(&cc->stream);
     cc->synced_this_conn  = false;
     cc->replica_unread    = false;
     cc->replica_lc_unread = false;
@@ -452,8 +431,7 @@ static void subscribe_again(cpclient *cc)
         return;
     }
     http_disconnect(cc->http);
-    buf_reset(&cc->stream);
-    buf_shrink(&cc->stream, CPCLIENT_STREAM_KEEP);
+    json_lines_reset(&cc->stream);
     metric_set(cc->m_connected, 0);
     cc->synced_this_conn = false;
     cc->state            = CP_START;
@@ -510,7 +488,7 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
     docguard_init(&cc->logconfig, cfg->logconfig_rv);
     cc->logconfig.unstamped_waits = true;
     str_copy(cc->node, sizeof(cc->node), cfg->node);
-    arena_init(&cc->events, 16 * 1024);
+    json_lines_init(&cc->stream);
 
     if (cfg->token && *cfg->token) {
         snprintf(cc->auth, sizeof(cc->auth), "Bearer %s", cfg->token);
@@ -599,7 +577,7 @@ cpclient *cpclient_new(evloop *l, const cpclient_config *cfg)
 
 fail:
     podcache_free(cc->cache);
-    arena_free(&cc->events);
+    json_lines_free(&cc->stream);
     free(cc->token_file);
     free(cc);
     return nullptr;
@@ -611,8 +589,7 @@ void cpclient_free(cpclient *cc)
         return;
     http_free(cc->http);
     podcache_free(cc->cache);
-    buf_free(&cc->stream);
-    arena_free(&cc->events);
+    json_lines_free(&cc->stream);
     docguard_free(&cc->override);
     docguard_free(&cc->logconfig);
     free(cc->token_file);

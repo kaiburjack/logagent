@@ -3,6 +3,7 @@
 
 #include "config.h"
 #include "edit.h"
+#include "memstat.h"
 #include "suites.h"
 #include "test.h"
 
@@ -383,6 +384,12 @@ static void test_multiline_may_name_labels_but_not_records(void)
            "    start: \"x*\"\n",
            "pattern");
 
+    reject(base,
+           "version: 1\n"
+           "multiline:\n"
+           "  - {mode: pattern, use: local}\n",
+           "local parser configuration");
+
     config_free(base);
 }
 
@@ -706,13 +713,24 @@ static void test_the_document_outlives_the_configuration(void)
     if (!base)
         return;
 
-    config_logconfig *d = parse(base,
-                                "version: 1\n"
-                                "routes:\n"
-                                "  - origin: a/b\n"
-                                "    priority: 60\n"
-                                "    match: {namespace: payments}\n"
-                                "    sinks: [loki]\n");
+    char text[] = "version: 1\n"
+                  "routes:\n"
+                  "  - origin: a/b\n"
+                  "    priority: 60\n"
+                  "    match: {namespace: payments}\n"
+                  "    sinks: [loki]\n"
+                  "  - origin: c/d\n"
+                  "    priority: 70\n"
+                  "    match: {namespace: unavailable}\n"
+                  "    sinks: [missing]\n"
+                  "multiline:\n"
+                  "  - match: {namespace: payments}\n"
+                  "    mode: pattern\n"
+                  "    start: 'begin*'\n";
+    memstat_fail_size(sizeof(config));
+    config_logconfig *d = parse(base, text);
+    memstat_fail_size(0);
+    memset(text, 0, sizeof(text));
     CHECK(d != nullptr);
     if (!d) {
         config_free(base);
@@ -729,8 +747,25 @@ static void test_the_document_outlives_the_configuration(void)
         CHECK_U64(t->rules[0].sinks, 1u);
     }
     CHECK(strstr(config_logconfig_document(d), "payments") != nullptr);
+    CHECK_U64(config_logconfig_document_len(d), sizeof(text) - 1);
+    CHECK(config_logconfig_generation(d) != 0);
     CHECK_STR(config_logconfig_sink_name(d, 0), "loki");
+    CHECK_STR(config_logconfig_sink_name(d, 1), "out");
+    CHECK(config_logconfig_sink_name(d, 2) == nullptr);
     CHECK(config_logconfig_sink_name(d, 99) == nullptr);
+    const char *origin = nullptr, *sink = nullptr;
+    CHECK_U64(config_logconfig_left_out(d, &origin, &sink, 1), 1);
+    CHECK_STR(origin, "c/d");
+    CHECK_STR(sink, "missing");
+    uint32_t n;
+    const multiline_override *ml = config_logconfig_multiline(d, &n);
+    CHECK_U64(n, 1);
+    if (n == 1) {
+        CHECK_STR(ml->rule.start, "begin*");
+        CHECK(ml->rule.boundary != nullptr);
+        CHECK(multiline_classify(&ml->rule, "begin", 5, "begin two", 9) == ML_START);
+        CHECK(multiline_classify(&ml->rule, "begin", 5, "detail", 6) == ML_CONTINUE);
+    }
     config_logconfig_free(d);
 }
 

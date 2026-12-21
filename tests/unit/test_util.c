@@ -182,6 +182,31 @@ static void test_buf_basic(void)
     CHECK_U64(b.cap, 0);
 }
 
+static void test_buf_large_growth(void)
+{
+    buf b = BUF_INIT;
+    CHECK(buf_puts(&b, "keep") == 0);
+    CHECK(buf_reserve(&b, (128u << 10) + 1 - b.len) == 0);
+    CHECK_U64(b.cap, 256u << 10);
+    for (size_t size = 256u << 10; size <= 512u << 10; size *= 2) {
+        size_t mid = size + size / 2;
+        CHECK(buf_reserve(&b, size - b.len) == 0);
+        CHECK_U64(b.cap, size);
+        CHECK(buf_reserve(&b, size + 1 - b.len) == 0);
+        CHECK_U64(b.cap, mid);
+        CHECK(buf_reserve(&b, mid - b.len) == 0);
+        CHECK_U64(b.cap, mid);
+        CHECK(buf_reserve(&b, mid + 1 - b.len) == 0);
+        CHECK_U64(b.cap, 2 * size);
+        CHECK_MEM(b.p, b.len, "keep");
+    }
+    size_t before = b.cap;
+    CHECK(buf_reserve(&b, SIZE_MAX) != 0);
+    CHECK_U64(b.cap, before);
+    CHECK_MEM(b.p, b.len, "keep");
+    buf_free(&b);
+}
+
 static void test_buf_large_printf(void)
 {
     buf b = BUF_INIT;
@@ -1710,6 +1735,7 @@ void suite_util(void)
     test_run("arena/reset-releases-a-big-first-block",
              test_arena_reset_releases_a_big_first_block);
     test_run("buf/basic", test_buf_basic);
+    test_run("buf/large-growth", test_buf_large_growth);
     test_run("buf/large-printf", test_buf_large_printf);
     test_run("json/escape", test_json_escape);
     test_run("json/escape-across-words", test_json_escape_across_words);

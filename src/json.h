@@ -61,6 +61,19 @@ json_value *json_parse(arena *a, const char *text, size_t len);
 
 json_value *json_parse_object(arena *a, const char *text, size_t len);
 
+typedef struct {
+    buf   partial;
+    arena events;
+} json_lines;
+
+typedef bool json_event_fn(void *ud, const json_value *event);
+
+void json_lines_init(json_lines *lines);
+void json_lines_reset(json_lines *lines);
+void json_lines_free(json_lines *lines);
+bool json_lines_feed(json_lines *lines, const char *data, size_t len, size_t max_frame,
+                     json_event_fn *accept, void *ud);
+
 const json_value *json_object_get(const json_value *v, const char *key);
 
 typedef struct {

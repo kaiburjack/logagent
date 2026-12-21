@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "config.h"
+#include "memstat.h"
 #include "suites.h"
 #include "test.h"
 
@@ -162,10 +163,13 @@ static void test_an_overlay_outlives_the_configuration(void)
     if (!base)
         return;
 
-    config_overlay *o = parse(base,
-                              "overrides:\n"
-                              "  - match: {namespace: payments}\n"
-                              "    sinks: [loki]\n");
+    char text[] = "overrides:\n"
+                  "  - match: {namespace: payments, message: 'order *'}\n"
+                  "    sinks: [loki]\n";
+    memstat_fail_size(sizeof(config));
+    config_overlay *o = parse(base, text);
+    memstat_fail_size(0);
+    memset(text, 0, sizeof(text));
     CHECK(o != nullptr);
     if (!o) {
         config_free(base);
@@ -179,9 +183,15 @@ static void test_an_overlay_outlives_the_configuration(void)
     if (t->count == 1) {
         CHECK_STR(t->rules[0].match.namespace_, "payments");
         CHECK_U64(t->rules[0].sinks, 1u);
+        pod_identity id = { .namespace_ = (char *)"payments" };
+        route_input  in = { .id = &id, .msg = "order 42", .msg_len = 8 };
+        CHECK(route_lookup(t, &in, nullptr) == t->rules);
     }
     CHECK(strstr(config_overlay_text(o), "payments") != nullptr);
+    CHECK_U64(config_overlay_text_len(o), sizeof(text) - 1);
     CHECK_STR(config_overlay_sink_name(o, 0), "loki");
+    CHECK_STR(config_overlay_sink_name(o, 1), "out");
+    CHECK(config_overlay_sink_name(o, 2) == nullptr);
     CHECK(config_overlay_sink_name(o, 99) == nullptr);
     config_overlay_free(o);
 }

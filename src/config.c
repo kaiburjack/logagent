@@ -22,13 +22,15 @@ static constexpr uint32_t INFLIGHT_PER_FILE_MAX         = 65536;
 static constexpr uint32_t INFLIGHT_PER_FILE_MIN_DEFAULT = 1024;
 
 typedef struct {
-    config *c;
-    char   *err;
-    size_t  errcap;
-    bool    failed;
-    bool    sinks_unknown;
-    bool    asks_namespaces;
-    int     asks_namespaces_line;
+    config          *c;
+    const config    *base;
+    arena           *mem;
+    pattern_library *library;
+    char            *err;
+    size_t           errcap;
+    bool             failed;
+    bool             asks_namespaces;
+    int              asks_namespaces_line;
 } binder;
 
 LA_PRINTF(3, 4) static void berr(binder *b, int line, const char *fmt, ...);
@@ -465,7 +467,7 @@ static bool bind_condition(binder *b, yaml_node *map, const char *key, const cha
         berr(b, n->line, "%s has an empty name before '%s'", path, out->negated ? "!=" : "=");
         return false;
     }
-    char *k = arena_strndup(&b->c->arena, s, (size_t)(end - s));
+    char *k = arena_strndup(b->mem, s, (size_t)(end - s));
     if (!k) {
         berr(b, n->line, "out of memory");
         return false;
@@ -536,7 +538,7 @@ static bool bind_match_fields(binder *b, yaml_node *n, const char *path, match_r
             return false;
         }
         char experr[192] = { 0 };
-        out->where = expr_parse(&b->c->arena, s, strlen(s), experr, sizeof(experr));
+        out->where = expr_parse(b->mem, s, strlen(s), experr, sizeof(experr));
         if (out->where && expr_needs_namespaces(out->where) && !b->asks_namespaces) {
             b->asks_namespaces      = true;
             b->asks_namespaces_line = w->line;
@@ -610,7 +612,7 @@ static bool bind_filter_list(binder *b, yaml_node *map, const char *key, const c
     if (n->u.seq.count == 0)
         return true;
 
-    match_rule *rules = arena_calloc(&b->c->arena, n->u.seq.count * sizeof(*rules));
+    match_rule *rules = arena_calloc(b->mem, n->u.seq.count * sizeof(*rules));
     if (!rules) {
         berr(b, n->line, "out of memory");
         return false;
@@ -1213,8 +1215,8 @@ static bool bind_telemetry(binder *b, yaml_node *root)
 
 static pat_builder compiler(binder *b, const char *path)
 {
-    return (pat_builder){ .mem = &b->c->arena, .err = b->err, .errcap = b->errcap,
-                          .path = path, .lib = b->c->library };
+    return (pat_builder){ .mem = b->mem, .err = b->err, .errcap = b->errcap,
+                          .path = path, .lib = b->library };
 }
 
 static bool bind_multiline_rule(binder *b, yaml_node *n, const char *path, const char *mode_key,
@@ -1224,7 +1226,7 @@ static bool bind_multiline_rule(binder *b, yaml_node *n, const char *path, const
     yaml_node *mode = yaml_map_get(n, mode_key);
     yaml_node *use = yaml_map_get(n, "use");
     yaml_node *single = yaml_map_get(n, "single");
-    if (b->sinks_unknown && (use || single)) {
+    if (!b->c && (use || single)) {
         berr(b, n->line, "%s requires local parser configuration", path);
         return false;
     }
@@ -1241,7 +1243,7 @@ static bool bind_multiline_rule(binder *b, yaml_node *n, const char *path, const
         out->program = pat_join(&pb, use);
         if (!out->program)
             return false;
-        b->c->library = pb.lib;
+        b->library = pb.lib;
         out->mode = ML_PATTERN;
         out->json = &b->c->json;
         out->owner = b->c;
@@ -1254,7 +1256,7 @@ static bool bind_multiline_rule(binder *b, yaml_node *n, const char *path, const
         out->single_plan = pat_boundary(&pb, single, out->single);
         if (!out->single_plan)
             return false;
-        b->c->library = pb.lib;
+        b->library = pb.lib;
     }
     // Replace both globs together. An inherited start would shadow a rule's continuation.
     if (explicit_pattern) {
@@ -1317,7 +1319,7 @@ static bool bind_multiline_rule(binder *b, yaml_node *n, const char *path, const
             out->boundary = pat_boundary(&pb, n, glob);
             if (!out->boundary)
                 return false;
-            b->c->library = pb.lib;
+            b->library = pb.lib;
             out->pattern_hash = fnv1a64(glob, strlen(glob)) ^ (start ? 0 : UINT64_MAX);
         }
     }
@@ -1343,7 +1345,7 @@ static bool text_program(binder *b, yaml_node *n, const char *path, bool dflt,
         if (!pb.lib) {
             if (!pat_library(&pb, nullptr))
                 return false;
-            b->c->library = pb.lib;
+            b->library = pb.lib;
         }
         *out = use ? pat_format(&pb, use) : pat_inline(&pb, format);
         b->c->text.custom = true;
@@ -1380,7 +1382,7 @@ static bool bind_text(binder *b, yaml_node *parse)
     if (!want_kind(b, rules, YAML_SEQ, "parse.text.rules"))
         return false;
 
-    b->c->text.rules = arena_calloc(&b->c->arena, rules->u.seq.count * sizeof(text_override));
+    b->c->text.rules = arena_calloc(b->mem, rules->u.seq.count * sizeof(text_override));
     if (!b->c->text.rules) {
         berr(b, rules->line, "out of memory");
         return false;
@@ -1420,7 +1422,7 @@ static bool bind_parse(binder *b, yaml_node *root)
         pat_builder pb = compiler(b, "parse.library");
         if (!pat_library(&pb, library))
             return false;
-        b->c->library = pb.lib;
+        b->library = pb.lib;
     }
     if (!bind_text(b, n))
         return false;
@@ -1463,7 +1465,7 @@ static bool bind_parse(binder *b, yaml_node *root)
     if (rules->u.seq.count == 0)
         return true;
 
-    multiline_override *ov = arena_calloc(&b->c->arena, rules->u.seq.count * sizeof(*ov));
+    multiline_override *ov = arena_calloc(b->mem, rules->u.seq.count * sizeof(*ov));
     if (!ov) {
         berr(b, rules->line, "out of memory");
         return false;
@@ -1576,7 +1578,7 @@ static bool bind_redact(binder *b, yaml_node *root)
     if (rules->u.seq.count == 0)
         return true;
 
-    redact_override *ov = arena_calloc(&b->c->arena, rules->u.seq.count * sizeof(*ov));
+    redact_override *ov = arena_calloc(b->mem, rules->u.seq.count * sizeof(*ov));
     if (!ov) {
         berr(b, rules->line, "out of memory");
         return false;
@@ -2174,7 +2176,7 @@ static bool bind_route_list(binder *b, yaml_node *n, const char *what, route_sou
     if (n->u.seq.count == 0)
         return true;
 
-    route_rule *rules = arena_calloc(&b->c->arena, n->u.seq.count * sizeof(*rules));
+    route_rule *rules = arena_calloc(b->mem, n->u.seq.count * sizeof(*rules));
     if (!rules) {
         berr(b, n->line, "out of memory");
         return false;
@@ -2215,7 +2217,7 @@ static bool bind_route_list(binder *b, yaml_node *n, const char *what, route_sou
         snprintf(sub, sizeof(sub), "%s.match", path);
         if (!bind_match(b, item, "match", sub, &rules[i].match))
             return false;
-        if (!route_rule_ready(&rules[i], &b->c->arena)) {
+        if (!route_rule_ready(&rules[i], b->mem)) {
             berr(b, item->line, "out of memory");
             return false;
         }
@@ -2264,9 +2266,9 @@ static bool bind_route_list(binder *b, yaml_node *n, const char *what, route_sou
                 berr(b, item_sink->line, "%s.sinks entries must be sink names", path);
                 return false;
             }
-            int idx = config_sink_index(b->c, name);
+            int idx = b->base ? config_sink_index(b->base, name) : -1;
             if (idx < 0) {
-                if (b->sinks_unknown)
+                if (src == ROUTE_FROM_LOGCONFIG)
                     continue;
                 berr(b, item_sink->line, "%s names sink \"%s\", which is not configured", path,
                      name);
@@ -2322,7 +2324,7 @@ static bool edit_step(binder *b, int line, const char *path, edit_steps *steps, 
 
 static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_rule *out)
 {
-    arena     *a = &b->c->arena;
+    arena     *a = b->mem;
     char       sub[96];
     edit_steps steps = { 0 };
 
@@ -2456,7 +2458,7 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
                 berr(b, e->line, "%s.%s must be a value", sub, e->key);
                 return false;
             }
-            if (strlen(val) > b->c->json.max_field_bytes) {
+            if (b->c && strlen(val) > b->c->json.max_field_bytes) {
                 berr(b, e->line,
                      "%s.%s is %zu bytes, and parse.json.max_field_bytes lets a field have %zu",
                      sub, e->key, strlen(val), b->c->json.max_field_bytes);
@@ -2579,7 +2581,7 @@ static bool bind_edit(binder *b, yaml_node *root)
     edit_table *t = &b->c->edit;
     if (n->u.seq.count == 0)
         return true;
-    t->rules = arena_calloc(&b->c->arena, n->u.seq.count * sizeof(*t->rules));
+    t->rules = arena_calloc(b->mem, n->u.seq.count * sizeof(*t->rules));
     if (!t->rules) {
         berr(b, n->line, "out of memory");
         return false;
@@ -2783,7 +2785,7 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
         return nullptr;
     }
 
-    binder b = { .c = c, .err = err, .errcap = errcap };
+    binder b = { .c = c, .base = c, .mem = &c->arena, .err = err, .errcap = errcap };
 
     bool ok = bind_input(&b, root) && bind_checkpoint(&b, root) && bind_buffer(&b, root) &&
               bind_telemetry(&b, root) && bind_shutdown(&b, root) && bind_security(&b, root) &&
@@ -2836,6 +2838,7 @@ config *config_parse(const char *text, size_t len, char *err, size_t errcap)
         config_free(c);
         return nullptr;
     }
+    c->library = b.library;
     return c;
 }
 
@@ -2971,11 +2974,17 @@ int config_sink_index(const config *c, const char *name)
     return -1;
 }
 
+typedef struct {
+    arena       storage;
+    route_table routes;
+    const char *sinks[CONFIG_MAX_SINKS];
+    const char *text;
+    size_t      len;
+    uint32_t    generation;
+} rule_document;
+
 struct config_overlay {
-    config  *shim;
-    char    *text;
-    size_t   len;
-    uint32_t rule_count;
+    rule_document doc;
 };
 
 static bool all_space(const char *s, size_t n)
@@ -2986,6 +2995,29 @@ static bool all_space(const char *s, size_t n)
     }
     return true;
 }
+
+static bool bind_overlay(binder *b, yaml_node *root, route_table *routes)
+{
+    if (yaml_map_get(root, "routes")) {
+        berr(b, 0,
+             "an override document names its rules \"overrides\", not \"routes\": they "
+             "are consulted before the configured routes rather than replacing them");
+        return false;
+    }
+
+    yaml_node *n = yaml_map_get(root, "overrides");
+    if (!n)
+        return true;
+    if (n->kind == YAML_SEQ && n->u.seq.count > CONFIG_OVERLAY_MAX_RULES) {
+        berr(b, n->line, "%u overrides; the limit is %u", n->u.seq.count,
+             CONFIG_OVERLAY_MAX_RULES);
+        return false;
+    }
+    return bind_route_list(b, n, "overrides", ROUTE_FROM_OVERRIDE, routes);
+}
+
+static bool bind_document(rule_document *doc, config_logconfig *lc, const config *base,
+                          const char *text, size_t len, char *err, size_t errcap);
 
 config_overlay *config_overlay_parse(const config *base, const char *text, size_t len, char *err,
                                      size_t errcap)
@@ -3003,90 +3035,10 @@ config_overlay *config_overlay_parse(const config *base, const char *text, size_
             snprintf(err, errcap, "out of memory");
         return nullptr;
     }
-
-    o->shim = calloc(1, sizeof(*o->shim));
-    o->text = malloc(len + 1);
-    if (!o->shim || !o->text) {
-        config_overlay_free(o);
-        if (errcap)
-            snprintf(err, errcap, "out of memory");
-        return nullptr;
-    }
-    arena_init(&o->shim->arena, 8u * 1024u);
-    o->shim->generation = next_generation();
-    memcpy(o->text, text, len);
-    o->text[len] = '\0';
-    o->len       = len;
-
-    for (uint32_t i = 0; i < base->sink_count && i < CONFIG_MAX_SINKS; i++) {
-        o->shim->sinks[i].name = arena_strdup(&o->shim->arena, base->sinks[i].name);
-        if (!o->shim->sinks[i].name) {
-            config_overlay_free(o);
-            if (errcap)
-                snprintf(err, errcap, "out of memory");
-            return nullptr;
-        }
-        o->shim->sink_count++;
-    }
-
-    if (all_space(text, len))
-        return o;
-
-    yaml_error yerr;
-    yaml_node *root = yaml_parse(&o->shim->arena, text, len, &yerr);
-    if (!root) {
-        if (errcap) {
-            if (yerr.line > 0)
-                snprintf(err, errcap, "line %d: %s", yerr.line, yerr.msg);
-            else
-                snprintf(err, errcap, "%s", yerr.msg);
-        }
+    if (!bind_document(&o->doc, nullptr, base, text, len, err, errcap)) {
         config_overlay_free(o);
         return nullptr;
     }
-    if (root->kind != YAML_MAP) {
-        if (errcap)
-            snprintf(err, errcap, "an override document must be a map with an \"overrides\" key");
-        config_overlay_free(o);
-        return nullptr;
-    }
-
-    if (yaml_map_get(root, "routes")) {
-        if (errcap)
-            snprintf(err, errcap,
-                     "an override document names its rules \"overrides\", not \"routes\": they "
-                     "are consulted before the configured routes rather than replacing them");
-        config_overlay_free(o);
-        return nullptr;
-    }
-
-    binder     b  = { .c = o->shim, .err = err, .errcap = errcap,
-                      .sinks_unknown = false };
-    yaml_node *n  = yaml_map_get(root, "overrides");
-    bool       ok = true;
-    if (n) {
-        if (n->kind == YAML_SEQ && n->u.seq.count > CONFIG_OVERLAY_MAX_RULES) {
-            berr(&b, n->line, "%u overrides; the limit is %u", n->u.seq.count,
-                 CONFIG_OVERLAY_MAX_RULES);
-            ok = false;
-        } else {
-            ok = bind_route_list(&b, n, "overrides", ROUTE_FROM_OVERRIDE, &o->shim->routes);
-        }
-    }
-
-    const char *unknown_key  = nullptr;
-    int         unknown_line = 0;
-    if (ok && find_unused(root, &unknown_key, &unknown_line)) {
-        berr(&b, unknown_line, "unknown setting \"%s\"", unknown_key);
-        ok = false;
-    }
-
-    if (!ok || b.failed) {
-        config_overlay_free(o);
-        return nullptr;
-    }
-
-    o->rule_count = o->shim->routes.count;
     return o;
 }
 
@@ -3094,56 +3046,51 @@ void config_overlay_free(config_overlay *o)
 {
     if (!o)
         return;
-    config_free(o->shim);
-    free(o->text);
+    arena_free(&o->doc.storage);
     free(o);
 }
 
 const route_table *config_overlay_routes(const config_overlay *o)
 {
-    return o ? &o->shim->routes : nullptr;
+    return o ? &o->doc.routes : nullptr;
 }
 
 const char *config_overlay_text(const config_overlay *o)
 {
-    return o ? o->text : "";
+    return o ? o->doc.text : "";
 }
 
 size_t config_overlay_text_len(const config_overlay *o)
 {
-    return o ? o->len : 0;
+    return o ? o->doc.len : 0;
 }
 
 uint32_t config_overlay_generation(const config_overlay *o)
 {
-    return o ? o->shim->generation : 0;
+    return o ? o->doc.generation : 0;
 }
 
 const char *config_overlay_sink_name(const config_overlay *o, uint32_t i)
 {
-    if (!o || !o->shim || i >= o->shim->sink_count)
-        return nullptr;
-    return o->shim->sinks[i].name;
+    return o && i < CONFIG_MAX_SINKS ? o->doc.sinks[i] : nullptr;
 }
 
 uint32_t config_overlay_rule_count(const config_overlay *o)
 {
-    return o ? o->rule_count : 0;
+    return o ? o->doc.routes.count : 0;
 }
 
 static constexpr uint32_t LC_LEFT_OUT_NAMED = 16;
 
 struct config_logconfig {
-    config             *shim;
+    rule_document       doc;
+    edit_table          edit;
     collect_rule       *collect;
     uint32_t            collect_count;
     multiline_override *multiline;
     uint32_t            multiline_count;
     text_override      *text;
     uint32_t            text_count;
-    char               *doc;
-    size_t              doc_len;
-    uint32_t            rule_count;
     uint32_t            left_out;
     const char         *left_out_origin[LC_LEFT_OUT_NAMED];
     const char         *left_out_sink[LC_LEFT_OUT_NAMED];
@@ -3161,7 +3108,7 @@ static bool bind_lc_collect(binder *b, yaml_node *n, config_logconfig *d)
     if (n->u.seq.count == 0)
         return true;
 
-    collect_rule *rules = arena_calloc(&b->c->arena, n->u.seq.count * sizeof(*rules));
+    collect_rule *rules = arena_calloc(b->mem, n->u.seq.count * sizeof(*rules));
     if (!rules) {
         berr(b, n->line, "out of memory");
         return false;
@@ -3201,7 +3148,7 @@ static bool bind_lc_collect(binder *b, yaml_node *n, config_logconfig *d)
     return true;
 }
 
-static bool bind_lc_multiline(binder *b, yaml_node *n, config_logconfig *d, const config *base)
+static bool bind_lc_multiline(binder *b, yaml_node *n, config_logconfig *d)
 {
     if (!want_kind(b, n, YAML_SEQ, "multiline"))
         return false;
@@ -3214,8 +3161,8 @@ static bool bind_lc_multiline(binder *b, yaml_node *n, config_logconfig *d, cons
         return true;
 
     // A LogConfig selects the mode and its own globs. Keep the agent's limits.
-    const multiline_rule limits = base ? base->multiline.dflt : multiline_rule_defaults();
-    multiline_override *ov = arena_calloc(&b->c->arena, n->u.seq.count * sizeof(*ov));
+    const multiline_rule limits = b->base ? b->base->multiline.dflt : multiline_rule_defaults();
+    multiline_override *ov = arena_calloc(b->mem, n->u.seq.count * sizeof(*ov));
     if (!ov) {
         berr(b, n->line, "out of memory");
         return false;
@@ -3264,8 +3211,8 @@ static bool bind_lc_edit(binder *b, yaml_node *n, config_logconfig *d)
     if (n->u.seq.count == 0)
         return true;
 
-    edit_table *t = &d->shim->edit;
-    t->rules      = arena_calloc(&b->c->arena, n->u.seq.count * sizeof(*t->rules));
+    edit_table *t = &d->edit;
+    t->rules      = arena_calloc(b->mem, n->u.seq.count * sizeof(*t->rules));
     if (!t->rules) {
         berr(b, n->line, "out of memory");
         return false;
@@ -3297,7 +3244,7 @@ static bool bind_lc_text(binder *b, yaml_node *n, config_logconfig *d)
     if (n->u.seq.count == 0)
         return true;
 
-    text_override *ov = arena_calloc(&b->c->arena, n->u.seq.count * sizeof(*ov));
+    text_override *ov = arena_calloc(b->mem, n->u.seq.count * sizeof(*ov));
     if (!ov) {
         berr(b, n->line, "out of memory");
         return false;
@@ -3386,7 +3333,7 @@ static bool lc_edit_fits(const config *base, edit_rule *all, uint32_t mine, cons
 static bool lc_edit_crowded(const config *base, config_logconfig *d, const char **gone,
                             uint32_t *ngone, uint8_t *alone)
 {
-    const edit_table *t    = &d->shim->edit;
+    const edit_table *t    = &d->edit;
     const uint32_t    mine = base->edit.count;
     edit_rule        *all  = malloc((size_t)(mine + t->count) * sizeof(*all));
     uint8_t          *in   = malloc(t->count);
@@ -3431,15 +3378,15 @@ static bool lc_edit_crowded(const config *base, config_logconfig *d, const char 
     return true;
 }
 
-static bool leave_out(const config *base, yaml_node *root, config_logconfig *d)
+static bool leave_out(const config *base, yaml_node *root, config_logconfig *d, arena *scratch)
 {
     yaml_node  *routes = yaml_map_get(root, "routes");
     uint32_t    nr     = routes && routes->kind == YAML_SEQ ? routes->u.seq.count : 0;
-    edit_table *et     = &d->shim->edit;
+    edit_table *et     = &d->edit;
     if (!nr && !et->count)
         return true;
-    const char **gone  = arena_calloc(&d->shim->arena, (size_t)(nr + et->count) * sizeof(*gone));
-    uint8_t     *alone = arena_calloc(&d->shim->arena, et->count);
+    const char **gone  = arena_calloc(scratch, (size_t)(nr + et->count) * sizeof(*gone));
+    uint8_t     *alone = arena_calloc(scratch, et->count);
     if (!gone || !alone)
         return false;
     uint32_t ngone = 0;
@@ -3462,34 +3409,49 @@ static bool leave_out(const config *base, yaml_node *root, config_logconfig *d)
     if (!d->left_out)
         return true;
 
-    route_table *t    = &d->shim->routes;
+    route_table *t    = &d->doc.routes;
     uint32_t     keep = 0;
     for (uint32_t i = 0; i < t->count; i++) {
         yaml_node  *item = lc_item(routes, i);
         const char *o    = lc_origin(item);
-        if (o ? !lc_gone(gone, ngone, o) : !lc_foreign_sink(base, item))
-            t->rules[keep++] = t->rules[i];
+        if (o ? lc_gone(gone, ngone, o) : lc_foreign_sink(base, item) != nullptr)
+            continue;
+        if (keep != i)
+            t->rules[keep] = t->rules[i];
+        keep++;
     }
     t->count = keep;
 
     keep = 0;
-    for (uint32_t i = 0; i < d->collect_count; i++)
-        if (!lc_gone(gone, ngone, d->collect[i].origin))
-            d->collect[keep++] = d->collect[i];
+    for (uint32_t i = 0; i < d->collect_count; i++) {
+        if (lc_gone(gone, ngone, d->collect[i].origin))
+            continue;
+        if (keep != i)
+            d->collect[keep] = d->collect[i];
+        keep++;
+    }
     d->collect_count = keep;
 
     yaml_node *ml = yaml_map_get(root, "multiline");
     keep          = 0;
-    for (uint32_t i = 0; i < d->multiline_count; i++)
-        if (!lc_gone(gone, ngone, lc_origin(lc_item(ml, i))))
-            d->multiline[keep++] = d->multiline[i];
+    for (uint32_t i = 0; i < d->multiline_count; i++) {
+        if (lc_gone(gone, ngone, lc_origin(lc_item(ml, i))))
+            continue;
+        if (keep != i)
+            d->multiline[keep] = d->multiline[i];
+        keep++;
+    }
     d->multiline_count = keep;
 
     yaml_node *tx = yaml_map_get(root, "text");
     keep          = 0;
-    for (uint32_t i = 0; i < d->text_count; i++)
-        if (!lc_gone(gone, ngone, lc_origin(lc_item(tx, i))))
-            d->text[keep++] = d->text[i];
+    for (uint32_t i = 0; i < d->text_count; i++) {
+        if (lc_gone(gone, ngone, lc_origin(lc_item(tx, i))))
+            continue;
+        if (keep != i)
+            d->text[keep] = d->text[i];
+        keep++;
+    }
     d->text_count = keep;
 
     keep = 0;
@@ -3504,6 +3466,89 @@ static bool leave_out(const config *base, yaml_node *root, config_logconfig *d)
     et->count = keep;
     edit_table_ready(et);
     return true;
+}
+
+static bool bind_logconfig(binder *b, yaml_node *root, config_logconfig *d)
+{
+    yaml_node  *v = yaml_map_get(root, "version");
+    const char *vs;
+    if (!v || !yaml_as_string(v, &vs)) {
+        berr(b, root->line, "the document has no version; this agent speaks version 1");
+    } else if (strcmp(vs, "1") != 0) {
+        berr(b, v->line, "document version \"%s\" is not understood; this agent speaks "
+                          "version 1 (is the control plane newer than this agent?)",
+             vs);
+    }
+
+    bool ok = !b->failed;
+
+    yaml_node *n;
+    if (ok && (n = yaml_map_get(root, "routes")) != nullptr) {
+        if (n->kind == YAML_SEQ && n->u.seq.count > CONFIG_LOGCONFIG_MAX_ROUTES) {
+            berr(b, n->line, "%u routes; the limit is %u", n->u.seq.count,
+                 CONFIG_LOGCONFIG_MAX_ROUTES);
+            ok = false;
+        } else {
+            ok = bind_route_list(b, n, "routes", ROUTE_FROM_LOGCONFIG, &d->doc.routes);
+        }
+    }
+    if (ok && (n = yaml_map_get(root, "collect")) != nullptr)
+        ok = bind_lc_collect(b, n, d);
+    if (ok && (n = yaml_map_get(root, "multiline")) != nullptr)
+        ok = bind_lc_multiline(b, n, d);
+    if (ok && (n = yaml_map_get(root, "text")) != nullptr)
+        ok = bind_lc_text(b, n, d);
+    if (ok && (n = yaml_map_get(root, "edit")) != nullptr)
+        ok = bind_lc_edit(b, n, d);
+
+    return ok;
+}
+
+static bool bind_document(rule_document *doc, config_logconfig *lc, const config *base,
+                          const char *text, size_t len, char *err, size_t errcap)
+{
+    arena_init(&doc->storage, 2u * 1024u);
+    binder b = { .base = base, .mem = &doc->storage, .err = err, .errcap = errcap };
+    doc->generation = next_generation();
+    doc->text       = arena_strndup(b.mem, text, len);
+    doc->len        = len;
+    if (!doc->text) {
+        berr(&b, 0, "out of memory");
+        return false;
+    }
+    for (uint32_t i = 0; base && i < base->sink_count && i < CONFIG_MAX_SINKS; i++) {
+        doc->sinks[i] = arena_strdup(b.mem, base->sinks[i].name);
+        if (!doc->sinks[i]) {
+            berr(&b, 0, "out of memory");
+            return false;
+        }
+    }
+
+    if (all_space(text, len))
+        return true;
+
+    arena scratch;
+    arena_init(&scratch, 4096);
+    yaml_error yerr;
+    yaml_node *root = yaml_parse_split(&scratch, b.mem, nullptr, text, len, &yerr);
+    bool       ok   = false;
+    if (!root)
+        berr(&b, yerr.line, "%s", yerr.msg);
+    else if (root->kind != YAML_MAP)
+        berr(&b, 0, "%s", lc ? "a LogConfig document must be a map with a \"version\" key"
+                             : "an override document must be a map with an \"overrides\" key");
+    else
+        ok = lc ? bind_logconfig(&b, root, lc) : bind_overlay(&b, root, &doc->routes);
+
+    const char *unknown_key  = nullptr;
+    int         unknown_line = 0;
+    if (ok && find_unused(root, &unknown_key, &unknown_line))
+        berr(&b, unknown_line, "unknown setting \"%s\"", unknown_key);
+    if (ok && !b.failed && lc && base && !leave_out(base, root, lc, &scratch))
+        berr(&b, 0, "out of memory");
+
+    arena_free(&scratch);
+    return ok && !b.failed;
 }
 
 config_logconfig *config_logconfig_parse(const config *base, const char *text, size_t len,
@@ -3522,107 +3567,10 @@ config_logconfig *config_logconfig_parse(const config *base, const char *text, s
             snprintf(err, errcap, "out of memory");
         return nullptr;
     }
-    d->shim = calloc(1, sizeof(*d->shim));
-    d->doc  = malloc(len + 1);
-    if (!d->shim || !d->doc) {
-        config_logconfig_free(d);
-        if (errcap)
-            snprintf(err, errcap, "out of memory");
-        return nullptr;
-    }
-    arena_init(&d->shim->arena, 8u * 1024u);
-    d->shim->generation = next_generation();
-    d->shim->json.max_field_bytes = SIZE_MAX;
-    memcpy(d->doc, text, len);
-    d->doc[len] = '\0';
-    d->doc_len  = len;
-
-    for (uint32_t i = 0; base && i < base->sink_count && i < CONFIG_MAX_SINKS; i++) {
-        d->shim->sinks[i].name = arena_strdup(&d->shim->arena, base->sinks[i].name);
-        if (!d->shim->sinks[i].name) {
-            config_logconfig_free(d);
-            if (errcap)
-                snprintf(err, errcap, "out of memory");
-            return nullptr;
-        }
-        d->shim->sink_count++;
-    }
-
-    if (all_space(text, len))
-        return d;
-
-    yaml_error yerr;
-    yaml_node *root = yaml_parse(&d->shim->arena, text, len, &yerr);
-    if (!root) {
-        if (errcap) {
-            if (yerr.line > 0)
-                snprintf(err, errcap, "line %d: %s", yerr.line, yerr.msg);
-            else
-                snprintf(err, errcap, "%s", yerr.msg);
-        }
+    if (!bind_document(&d->doc, d, base, text, len, err, errcap)) {
         config_logconfig_free(d);
         return nullptr;
     }
-    if (root->kind != YAML_MAP) {
-        if (errcap)
-            snprintf(err, errcap, "a LogConfig document must be a map with a \"version\" key");
-        config_logconfig_free(d);
-        return nullptr;
-    }
-
-    binder b = { .c = d->shim, .err = err, .errcap = errcap, .sinks_unknown = true };
-
-    yaml_node  *v = yaml_map_get(root, "version");
-    const char *vs;
-    if (!v || !yaml_as_string(v, &vs)) {
-        berr(&b, root->line, "the document has no version; this agent speaks version 1");
-    } else if (strcmp(vs, "1") != 0) {
-        berr(&b, v->line, "document version \"%s\" is not understood; this agent speaks "
-                          "version 1 (is the control plane newer than this agent?)",
-             vs);
-    }
-
-    bool ok = !b.failed;
-
-    yaml_node *n;
-    if (ok && (n = yaml_map_get(root, "routes")) != nullptr) {
-        if (n->kind == YAML_SEQ && n->u.seq.count > CONFIG_LOGCONFIG_MAX_ROUTES) {
-            berr(&b, n->line, "%u routes; the limit is %u", n->u.seq.count,
-                 CONFIG_LOGCONFIG_MAX_ROUTES);
-            ok = false;
-        } else {
-            ok = bind_route_list(&b, n, "routes", ROUTE_FROM_LOGCONFIG, &d->shim->routes);
-        }
-    }
-    if (ok && (n = yaml_map_get(root, "collect")) != nullptr)
-        ok = bind_lc_collect(&b, n, d);
-    if (ok && (n = yaml_map_get(root, "multiline")) != nullptr)
-        ok = bind_lc_multiline(&b, n, d, base);
-    if (ok && (n = yaml_map_get(root, "text")) != nullptr)
-        ok = bind_lc_text(&b, n, d);
-    if (ok && (n = yaml_map_get(root, "edit")) != nullptr)
-        ok = bind_lc_edit(&b, n, d);
-
-    const char *unknown_key  = nullptr;
-    int         unknown_line = 0;
-    if (ok && find_unused(root, &unknown_key, &unknown_line)) {
-        berr(&b, unknown_line, "unknown setting \"%s\"", unknown_key);
-        ok = false;
-    }
-
-    if (!ok || b.failed) {
-        config_logconfig_free(d);
-        return nullptr;
-    }
-    if (base && !leave_out(base, root, d)) {
-        if (errcap)
-            snprintf(err, errcap, "out of memory");
-        config_logconfig_free(d);
-        return nullptr;
-    }
-
-    d->rule_count = d->shim->routes.count + d->collect_count + d->multiline_count +
-                    d->text_count + d->shim->edit.count;
     return d;
 }
 
@@ -3630,19 +3578,18 @@ void config_logconfig_free(config_logconfig *d)
 {
     if (!d)
         return;
-    config_free(d->shim);
-    free(d->doc);
+    arena_free(&d->doc.storage);
     free(d);
 }
 
 const route_table *config_logconfig_routes(const config_logconfig *d)
 {
-    return d ? &d->shim->routes : nullptr;
+    return d ? &d->doc.routes : nullptr;
 }
 
 const edit_table *config_logconfig_edit(const config_logconfig *d)
 {
-    return d ? &d->shim->edit : nullptr;
+    return d ? &d->edit : nullptr;
 }
 
 const collect_rule *config_logconfig_collect(const config_logconfig *d, uint32_t *count)
@@ -3665,29 +3612,30 @@ const text_override *config_logconfig_text(const config_logconfig *d, uint32_t *
 
 const char *config_logconfig_sink_name(const config_logconfig *d, uint32_t i)
 {
-    if (!d || !d->shim || i >= d->shim->sink_count)
-        return nullptr;
-    return d->shim->sinks[i].name;
+    return d && i < CONFIG_MAX_SINKS ? d->doc.sinks[i] : nullptr;
 }
 
 const char *config_logconfig_document(const config_logconfig *d)
 {
-    return d ? d->doc : "";
+    return d ? d->doc.text : "";
 }
 
 size_t config_logconfig_document_len(const config_logconfig *d)
 {
-    return d ? d->doc_len : 0;
+    return d ? d->doc.len : 0;
 }
 
 uint32_t config_logconfig_generation(const config_logconfig *d)
 {
-    return d ? d->shim->generation : 0;
+    return d ? d->doc.generation : 0;
 }
 
 uint32_t config_logconfig_rule_count(const config_logconfig *d)
 {
-    return d ? d->rule_count : 0;
+    if (!d)
+        return 0;
+    return d->doc.routes.count + d->collect_count + d->multiline_count + d->text_count +
+           d->edit.count;
 }
 
 uint32_t config_logconfig_left_out(const config_logconfig *d, const char **origins,

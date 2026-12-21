@@ -1268,6 +1268,15 @@ static void test_opening_byte_classes(void)
             CHECK(redact_may_mask(&plan, text, at + 4));
         }
     }
+
+    rule = (redact_rule){ .keys = { "pot" }, .key_count = 1 };
+    redact_plan_init(&plan, &rule);
+    for (size_t at = 0; at <= sizeof(text) - 6; at++) {
+        memset(text, '.', at);
+        memcpy(text + at, "p/tPOT", 6);
+        CHECK(!redact_may_mask(&plan, text, at + 5));
+        CHECK(redact_may_mask(&plan, text, at + 6));
+    }
 }
 
 static void test_texts_proven_alike_at_every_length(void)
