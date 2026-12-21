@@ -134,7 +134,7 @@ static void block_give(void *p, size_t n)
 #endif
 }
 
-// Pack small records from a busy Loki source into the same
+// Pack small records from a busy source into the same
 // block. Each record still owns a source reference. The last one out
 // returns the block, regardless of send order, retries or sink changes.
 typedef struct record_page {
@@ -336,7 +336,7 @@ static record_keys *learn_keys(record_keys **cache, const record_spec *spec)
     return keys;
 }
 
-// Access logs without a separate message keep the original line. Store
+// Records without a separate message keep the original line. Store
 // offsets into its owned copy when all the fields are still part of it.
 typedef struct {
     uint16_t key, key_len, val, val_len;
@@ -349,7 +349,14 @@ static size_t message_stride(record_width width)
     return width == FIELD_IN_MESSAGE_SHORT ? sizeof(uint32_t) : sizeof(message_field);
 }
 
-static uint32_t message_field_bytes(const record_spec *spec, record_width *width)
+static bool tail_matches(const record_keys *keys, const log_field *last)
+{
+    return keys->tail_len && keys->tail_len == last->val_len &&
+           mem_eq(keys->names + keys->bytes + keys->count, last->val, last->val_len);
+}
+
+static uint32_t message_field_bytes(const record_spec *spec, record_width *width,
+                                    record_keys **cache)
 {
     if (spec->msg_len > UINT16_MAX || !spec->msg)
         return 0;
@@ -380,16 +387,26 @@ static uint32_t message_field_bytes(const record_spec *spec, record_width *width
         else if (spec->msg_len <= RECORD_SHORT_OFFSET_MAX)
             form = FIELD_IN_MESSAGE_SHORT;
     }
-    if (values <= sizeof(bytes) + spec->field_count * sizeof(message_field)) {
-        if (form == FIELD_IN_MESSAGE)
-            return 0;
-        uint32_t tail = spec->fields[spec->field_count - 1].val_len;
-        if (tail >= MIN_SHARED_TAIL)
-            values -= tail;
-        if (values <= ROW_BYTES || values <= sizeof(bytes) + spec->field_count * message_stride(form))
+    size_t offsets = sizeof(bytes) + spec->field_count * message_stride(form);
+    if (values <= offsets)
+        return 0;
+    *width = form;
+    if (spec->layout == RECORD_KEYS_LOGFMT &&
+        values > sizeof(bytes) + spec->field_count * sizeof(message_field))
+        return bytes;
+    // Leave room for an indexed row when the final value can be shared.
+    // Keep the offset format as a fallback if the names don't match.
+    const log_field *last = &spec->fields[spec->field_count - 1];
+    uint32_t rest = values - last->val_len;
+    if (cache && spec->field_count >= 2 && lengths <= UINT8_MAX &&
+        last->val_len >= MIN_SHARED_TAIL && (rest <= ROW_BYTES || rest <= offsets)) {
+        const record_keys *keys = *cache;
+        size_t names = bytes - (values - spec->field_count) + spec->field_count;
+        if (names + last->val_len <= sizeof(keys->names) &&
+            (!keys || !keys->sources ||
+             (keys->count == spec->field_count && tail_matches(keys, last))))
             return 0;
     }
-    *width = form;
     return bytes;
 }
 
@@ -432,9 +449,9 @@ static void store_message_fields(char *p, const record_spec *spec, uint32_t byte
 
 // Both the key/value bytes and the complete line (including '=', quotes
 // and spaces) fit in one 16-bit length each.
-static_assert(32 * (RECORD_SHORT_PAIR_MAX + 4) <= UINT16_MAX);
+static_assert(RECORD_LOGFMT_FIELDS <= 32 && RECORD_LOGFMT_MAX <= UINT16_MAX);
 
-// For a single Loki owner the line can be assembled at encode time.
+// The line can be assembled at encode time by any destination.
 // Check every byte outside the spans, including the final delimiter.
 // Escapes, redaction, clipped fields and extra whitespace fall back.
 static record_keys *logfmt_values(const record_spec *spec, record_keys **cache,
@@ -504,18 +521,27 @@ static record_keys *logfmt_values(const record_spec *spec, record_keys **cache,
 static record_keys *size_fields(const record_spec *spec, record_keys **cache,
                                 record_width *width, size_t *blob, uint32_t *quotes)
 {
-    if (spec->layout == RECORD_KEYS_LOGFMT) {
-        if (cache && spec->allow_compact && spec->msg && spec->msg_len >= 128 &&
-            spec->field_count >= 2 && spec->field_count <= 32) {
-            record_keys *compact = logfmt_values(spec, cache, quotes, blob);
-            if (compact) {
-                *width = FIELD_WIDTH_16;
-                return compact;
-            }
+    if (spec->layout == RECORD_KEYS_LOGFMT && cache && spec->msg &&
+        spec->msg_len >= 128 && spec->msg_len <= RECORD_LOGFMT_MAX &&
+        spec->field_count >= 2 && spec->field_count <= RECORD_LOGFMT_FIELDS) {
+        record_keys *compact = logfmt_values(spec, cache, quotes, blob);
+        if (compact) {
+            *width = FIELD_WIDTH_16;
+            return compact;
         }
-        *blob = message_field_bytes(spec, width);
-        if (*blob)
+    }
+    // A verified JSON layout already tells us when the values fit a row.
+    // Otherwise check the actual spans, including on the first line.
+    bool small_json = spec->layout == RECORD_KEYS_JSON && spec->layout_id &&
+                      spec->json_value_bytes + spec->field_count <= ROW_BYTES;
+    record_width fallback = FIELD_WIDTH_8;
+    if (spec->layout == RECORD_KEYS_LOGFMT ||
+        (!spec->msg_parsed && spec->msg_len > ROW_BYTES && !small_json)) {
+        *blob = message_field_bytes(spec, &fallback, cache);
+        if (*blob) {
+            *width = fallback;
             return nullptr;
+        }
     }
     record_keys *keys = cache ? *cache : nullptr;
     uint32_t i = 0;
@@ -564,7 +590,10 @@ static record_keys *size_fields(const record_spec *spec, record_keys **cache,
         *width = lengths <= UINT16_MAX ? FIELD_WIDTH_16 : FIELD_WIDTH_32;
         return nullptr;
     }
-    return cache && spec->field_count >= 2 ? learn_keys(cache, spec) : nullptr;
+    keys = cache && spec->field_count >= 2 ? learn_keys(cache, spec) : nullptr;
+    if (!keys)
+        *width = fallback;
+    return keys;
 }
 
 static bool share_tail(record_keys *keys, const log_field *last)
@@ -589,8 +618,7 @@ static bool share_tail(record_keys *keys, const log_field *last)
         mem_copy(tail, last->val, last->val_len);
         return true;
     }
-    return keys->tail_len && keys->tail_len == last->val_len &&
-           mem_eq(tail, last->val, last->val_len);
+    return tail_matches(keys, last);
 }
 
 static void store_fields(char *restrict p, const log_field *fields, uint32_t count,
@@ -943,9 +971,12 @@ record *record_new(const record_spec *spec)
         }
     }
 
-    bool   origin   = spec->end_offset || spec->stamp_ns || spec->line_count > 1;
-    bool   wide_seq = spec->seq >= RECORD_WIDE_SEQ;
-    size_t extra    = blob + (origin ? sizeof(record_origin) : 0) + (wide_seq ? sizeof(uint64_t) : 0);
+    bool origin = spec->end_offset || spec->stamp_ns || spec->line_count > 1;
+    bool short_origin = origin && spec->end_offset <= UINT32_MAX && spec->line_count <= 1 &&
+                        (!spec->stamp_ns || spec->stamp_ns == spec->ts_ns);
+    bool wide_seq = spec->seq >= RECORD_WIDE_SEQ;
+    size_t extra = blob + record_origin_bytes(origin, short_origin) +
+                   (wide_seq ? sizeof(uint64_t) : 0);
     if (extra >= UINT8_MAX)
         extra += sizeof(uint32_t);
     size_t inline_len = compact ? (column_tag ? 1u : 2u) * sizeof(uint32_t) : spec->msg_len - prefix;
@@ -953,7 +984,7 @@ record *record_new(const record_spec *spec)
     if (footprint + prefix > UINT32_MAX)
         return nullptr;
     bool paged;
-    record *r = record_take(footprint, spec->allow_compact ? src : nullptr, &paged);
+    record *r = record_take(footprint, (spec->allow_compact || compact) ? src : nullptr, &paged);
     if (!r)
         return nullptr;
 
@@ -964,6 +995,7 @@ record *record_new(const record_spec *spec)
     r->read_ms         = spec->read_ms;
     r->msg_len         = (uint32_t)inline_len;
     r->has_origin      = origin;
+    r->short_origin    = short_origin;
     r->refs            = 1;
     r->paged           = paged;
     r->field_count     = (uint8_t)count;
@@ -1011,7 +1043,10 @@ record *record_new(const record_spec *spec)
         store_columns(fields, spec, columns, saved, shared_tail);
     else if (count)
         store_fields(fields, spec->fields, count, width, keys != nullptr, shared_tail);
-    if (origin) {
+    if (short_origin) {
+        uint32_t end = (uint32_t)spec->end_offset;
+        memcpy(fields + blob, &end, sizeof(end));
+    } else if (origin) {
         record_origin data = {
             .end_offset = spec->end_offset,
             .stamp      = record_stamp(spec->stamp_ns ? spec->stamp_ns : spec->ts_ns),
@@ -1050,13 +1085,10 @@ static const record_value_row *record_row(const record *r)
     return &r->src->field_keys->rows[record_value_index(r)];
 }
 
-// Shared names normally imply FIELD_WIDTH_8. FIELD_WIDTH_16 is the
-// compact line, FIELD_WIDTH_32 its expanded form after a sink handoff.
-// Only these two forms can have column references.
+// Only packed logfmt can have column references.
 static bool uses_columns(const record *r, const char *fields)
 {
-    return (r->field_width == FIELD_WIDTH_16 || r->field_width == FIELD_WIDTH_32) &&
-           ((uint8_t)*fields & RECORD_VALUE_REF);
+    return record_compact_logfmt(r) && ((uint8_t)*fields & RECORD_VALUE_REF);
 }
 
 static inline void shared_begin(const record *r, record_field_iter *it)
@@ -1082,27 +1114,55 @@ static inline void shared_begin(const record *r, record_field_iter *it)
     }
 }
 
+static void write_logfmt(char *out, const record *r, record_field_iter it, record_line_cache *cache)
+{
+    uint32_t quotes = record_logfmt_quotes(r, &it);
+    log_field f;
+    while (record_shared_next(&it, &f)) {
+        mem_copy(out, f.key, f.key_len);
+        out += f.key_len;
+        *out++ = '=';
+        if (quotes & 1u)
+            *out++ = '"';
+        if (cache && f.val_len && (uint8_t)it.p[-1] < RECORD_VALUE_REF) {
+            cache->values[cache->count].at = (uint16_t)(out - cache->line);
+            cache->values[cache->count++].len = (uint16_t)f.val_len;
+        }
+        mem_copy(out, f.val, f.val_len);
+        out += f.val_len;
+        if (quotes & 1u)
+            *out++ = '"';
+        quotes >>= 1;
+        if (it.p != it.end)
+            *out++ = ' ';
+    }
+}
+
+void record_restore_logfmt(const record *r, record_line_cache *cache)
+{
+    record_field_iter it;
+    shared_begin(r, &it);
+    // An immutable tag row fixes all names, delimiters, lengths and shared
+    // values. Only the inline values can differ from the previous line.
+    if (it.values && cache->layout == it.p) {
+        for (unsigned i = 0; i < cache->count; i++) {
+            size_t len = cache->values[i].len;
+            mem_copy(cache->line + cache->values[i].at, it.values, len);
+            it.values += len;
+        }
+        return;
+    }
+    cache->layout = it.values ? it.p : nullptr;
+    cache->count = 0;
+    write_logfmt(cache->line, r, it, it.values ? cache : nullptr);
+}
+
 void record_write_message(char *out, const record *r)
 {
     if (record_compact_logfmt(r)) {
         record_field_iter it;
         shared_begin(r, &it);
-        uint32_t quotes = record_logfmt_quotes(r, &it);
-        log_field f;
-        while (record_shared_next(&it, &f)) {
-            mem_copy(out, f.key, f.key_len);
-            out += f.key_len;
-            *out++ = '=';
-            if (quotes & 1u)
-                *out++ = '"';
-            mem_copy(out, f.val, f.val_len);
-            out += f.val_len;
-            if (quotes & 1u)
-                *out++ = '"';
-            quotes >>= 1;
-            if (it.p != it.end)
-                *out++ = ' ';
-        }
+        write_logfmt(out, r, it, nullptr);
         return;
     }
     if (r->field_width == FIELD_VALUES_PREFIXED) {
@@ -1129,12 +1189,11 @@ void record_write_message(char *out, const record *r)
     record_copy_message(out, r->msg, r->msg_len);
 }
 
-// A successor with the same name can use a different sink type. Transfer
-// ownership without releasing the source, settling the sequence or repacking
-// the row index, optional origin and wide sequence after the message.
+// All sinks accept packed logfmt, even when other queues still hold it.
+// Only a single-owner message with a shared prefix needs expansion.
 record *record_for_handoff(record *r)
 {
-    if (r->field_width != FIELD_VALUES_PREFIXED && !record_compact_logfmt(r))
+    if (r->field_width != FIELD_VALUES_PREFIXED)
         return r;
     if (r->refs != 1)
         return nullptr;
@@ -1149,12 +1208,8 @@ record *record_for_handoff(record *r)
     full->msg_len = (uint32_t)len;
     record_write_message(full->msg, r);
     memcpy(full->msg + len, r->msg + r->msg_len, record_extra(r));
-    if (record_compact_logfmt(r)) {
-        full->field_width = uses_columns(r, record_blob(r)) ? FIELD_WIDTH_32 : FIELD_WIDTH_8;
-    } else {
-        full->field_width = FIELD_VALUES_INDEXED;
-        full->msg[full->msg_len] = (char)record_value_index(r);
-    }
+    full->field_width = FIELD_VALUES_INDEXED;
+    full->msg[full->msg_len] = (char)record_value_index(r);
     g_live_bytes += extra;
     record_give(r, bytes);
     return full;

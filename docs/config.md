@@ -4184,22 +4184,32 @@ in bytes.
   request buffer is a large *allocation* but barely any resident memory,
   faulted in only as used.
 
-On a 64-bit build each queued record takes 32 bytes plus the message, field
-names, values and their lengths, before allocator rounding. Add 16 bytes once
-if the record has multiple lines or goes to Cloud Logging or to Elasticsearch
-with `document_ids: true`. The longest field name or value in the record
+On a 64-bit build each queued record takes 32 bytes plus the message and
+fields, before allocator rounding. Multiline records add 16 bytes. For a
+single line sent to Cloud Logging or Elasticsearch with `document_ids: true`,
+add four bytes if the file offset fits in 32 bits and the input timestamp
+is unchanged, otherwise 16. A record shared by several destinations stores
+this information once.
+
+For fields stored separately, the longest field name or value in the record
 determines the space for each pair of lengths. It takes two bytes per field
 up to 255 bytes, four up to 65,535 and eight beyond that. Records that
 share a table of field names store each value and its one-byte length.
 The source file holds the table pointer once. A repeated last value, such as a
 logger name, can also live in the table. If the values and lengths take
-16 to 95 bytes after any such saving, a matching record can store a single
-byte for all its fields. The table reserves 3 KiB per pipeline for these
-combinations. Those up to 47 bytes leave room in their slots for message
-prefixes. A record sent to a single Loki sink can save
-another 48 bytes when its first 48 message bytes match the prefix stored
-with its field values. Queue and batch byte limits count the bytes held in
-the record. Loki push limits still account for the complete message.
+up to 95 bytes after any such saving, a matching record can store a single
+byte for all its fields. A pipeline can allocate separate tables for Spring,
+logfmt and other records. Each reserves 3 KiB for combinations. Short rows
+leave room for 16 to 56 bytes of a repeated message prefix when the record
+goes to a single Loki sink.
+
+For logfmt and JSON that keep the original message, the record can store
+offsets into the line instead of copying fields. When logfmt keys, separators
+and values reproduce the exact line, the record can keep only the values and
+layout information. All destinations can read this packed form. Queue limits
+count the bytes held in the record. For packed logfmt, Elasticsearch, Cloud
+Logging and OTLP count at least the record header and the full message
+toward `batch_bytes`. Loki separately limits the size of the complete push.
 
 An individual source adds eight bytes per record once its sequence number
 reaches 16,777,215. If all data after the message totals 255 bytes or more,

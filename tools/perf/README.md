@@ -154,8 +154,9 @@ compare them only with each other.
   multiline joining is off. Both options check the corresponding parser
   counters on delivery. They skip the duplicate `logfmt` input in the
   proxy drill. The burst drill only checks delivery.
-  With `--field-rows` the drill replays the two JSON inputs from `queued.py`
+  With `--field-rows` the drill replays the JSON inputs from `queued.py`
   and a five-field variant where the sequence number changes on every line.
+  The `raw-json` object has no separate message and its request ID changes on each line.
   With `--escaped-json` it cycles through 1,024 JSON messages per input in
   one file. The five inputs cover a 17-frame stack trace, a first escape
   after 500 or more bytes, escaped Unicode including a surrogate pair,
@@ -199,8 +200,9 @@ compare them only with each other.
   column measures the Loki requests in either mode.
 - `python3 tools/perf/drills/queued.py <old binary> <new binary>` holds
   65,536 records behind a local Loki listener that never replies. It prints
-  live record bytes and process RSS in KiB for plain text and two JSON
-  shapes. With `--proxy`, the drill holds the 24-field Istio logfmt
+  live record bytes and process RSS in KiB for plain text and three JSON
+  shapes. Each run checks the number of fields lifted. With `--proxy`,
+  the drill holds the 24-field Istio logfmt
   workload from `loki-cpu.py` and checks the lifted field count. It raises
   the buffer and queue limits to 128 MB to fit the larger records.
   Use `--dev` to queue the same proxy lines with the dev parser and join
@@ -208,7 +210,9 @@ compare them only with each other.
   Use `--short-logfmt` to hold 24 fields with changing six-digit values
   and measure the choice between packed values and offsets.
   Use `--loggen build/loggen` to hold Spring messages with changing paths,
-  worker names and sequence numbers.
+  worker names and sequence numbers. With `--mixed-spring build/loggen`,
+  three JSON records from a different file enter the queue first. This
+  keeps the general key table in use throughout the Spring burst.
   Both binaries run in turn for three rounds per shape. Use
   `--files 512 --lines 4` for many lightly loaded files or
   `--files 8 --lines 8192` to fill eight files to their limits. Compare
@@ -1173,6 +1177,71 @@ in a separate comparison of 20 JSON inputs matched byte for byte.
 | Escaped Unicode | 1,200,000 | 289.3 ms | 238.2 ms |
 | Tiny | 2,000,000 | 312.5 ms | 307.5 ms |
 | Dense escapes | 720,000 | 355.1 ms | 277.4 ms |
+
+### Mixed Spring queues, raw JSON and file offsets
+
+These are median RSS readings from five runs per Linux ARM64 binary with
+`drills/queued.py`, comparing `20caaae` with the changes to record storage.
+Each run held 65,536 records from 16 files behind stalled receivers. The
+mixed case also held three JSON records from a seventeenth file before
+the Spring input arrived. This tests the order in which files occupy
+the shared tables. The Spring-only run uses the same generator.
+
+| Input | Static before (KiB) | Static after (KiB) | glibc before (KiB) | glibc after (KiB) |
+|---|---:|---:|---:|---:|
+| Spring after JSON | 15,880 | 6,004 | 16,720 | 7,640 |
+| Spring alone | 5,996 | 5,992 | 7,632 | 7,632 |
+| Raw JSON, 12 fields | 35,516 | 29,008 | 32,824 | 26,688 |
+| Istio, three sinks | 70,836 | 58,048 | 59,084 | 59,004 |
+| Istio, Loki only | 14,704 | 14,700 | 15,452 | 15,452 |
+
+Spring can now share fields and prefixes while JSON occupies the general
+table. Live record bytes in the mixed case fell from 11,989,581 to
+2,818,365. The raw JSON input has no separate message. Storing offsets
+into the retained line reduced live bytes from 28,315,313 to 21,626,880.
+The three-sink case saved 12 bytes of origin data per record, 768 KiB in
+total. Many records crossed a size class in the static musl build. The
+RSS effect depends on line lengths and the allocator.
+
+To reproduce, use the default `queued.py` inputs and then repeat with
+`--mixed-spring build/loggen`, `--loggen build/loggen`, `--dev-fanout`
+and `--dev`, each with `--rounds 5`.
+
+With an accepting receiver, `drills/loki-cpu.py BEFORE AFTER --field-rows
+--verify-output --lines 800000 --files 1 --rounds 5 --parsing omit` gave
+median CPU times of 303.5 and 294.6 ms for raw JSON with changing request
+IDs over ten runs per static binary. The other three JSON cases changed
+by less than 2% in either direction. A separate comparison of seven inputs
+with 257 records each matched all 24 compressed request bodies byte for
+byte across Loki, Elasticsearch and OTLP.
+
+### Packed logfmt across multiple destinations
+
+The baseline here includes the Spring, JSON and file offset changes above.
+The same Istio input went to Loki, Elasticsearch and OTLP. Each sink
+could keep a reference to one packed record until delivery or reload.
+The earlier implementation only packed the line on a route to Loki alone.
+
+With `drills/queued.py BEFORE AFTER --dev-fanout --rounds 5`, the receivers
+stalled with 65,536 records from 16 files. Median Linux ARM64 RSS fell by
+70% for static musl and 68% for glibc.
+
+| Measurement | Before | After |
+|---|---:|---:|
+| Live record bytes | 52,242,240 | 11,066,468 |
+| Static RSS (KiB) | 58,048 | 17,132 |
+| glibc RSS (KiB) | 59,004 | 18,656 |
+
+With accepting receivers, `drills/parser-cpu.py BEFORE AFTER --dev-fanout
+--lines 120000 --rounds 5` alternated the static binaries for ten runs
+each. Median peak RSS fell from 8,348 to 4,408 KiB. Median agent CPU time
+went from 312.0 to 290.4 ms. CPU ranges overlapped. Reusing the last
+line's fixed parts avoids copying shared fields again for a matching layout.
+
+This workload has many repeated columns and changing request IDs.
+Escaped values that require decoding still use the original line.
+The Loki-only control (`queued.py --dev`) held 10,804,324 live record
+bytes in both versions. These are isolated replay results.
 
 ## experiments/
 

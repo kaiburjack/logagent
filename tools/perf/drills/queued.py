@@ -10,6 +10,7 @@ from pathlib import Path
 
 FILES = 16
 LINES = 4096
+JSON_WARMUP = 3  # Learn the layout, then hold verified rows in the queue.
 SHAPES = {
     "plain": "request completed",
     "5fields": '{"level":"info","msg":"request served","container":2,"seq":1782,'
@@ -17,14 +18,20 @@ SHAPES = {
     "12fields": '{"msg":"access","method":"POST","path":"/orders","protocol":"HTTP/1.1",'
                 '"status":201,"bytes":432,"host":"api.example.org","latency":18,"region":"eu",'
                 '"tls":true,"request_id":"0123456789abcdef","retry":0,"user_agent":"curl"}',
+    "raw-json": '{"method":"POST","path":"/api/v1/orders/12345","protocol":"HTTP/1.1",'
+                '"status":201,"bytes":432,"host":"api.example.org","latency":18,"region":"eu",'
+                '"request_id":"0123456789abcdef","upstream":"orders.default.svc.cluster.local",'
+                '"remote_addr":"192.0.2.1","user_agent":"curl"}',
 }
+FIELDS = {"plain": 0, "5fields": 5, "12fields": 12, "raw-json": 12,
+          "spring": 4, "mixed-spring": 4}
 
 
 def short_logfmt(n):
     return " ".join(f"field_{k}={n + k:06d}" for k in range(24))
 
 
-def wait_for_backlog(agent, address, expected, logfmt=False):
+def wait_for_backlog(agent, address, expected, expected_fields=None):
     deadline = time.monotonic() + 15
     live = 0
     while time.monotonic() < deadline:
@@ -40,11 +47,11 @@ def wait_for_backlog(agent, address, expected, logfmt=False):
                   for line in metrics if line.startswith("logagent_records_live")}
         live = counts.get("logagent_records_live", 0)
         if live == expected:
-            if logfmt:
+            if expected_fields is not None:
                 lifted = sum(int(s.split()[-1]) for s in metrics
                              if s.startswith("logagent_fields_lifted_total"))
-                if lifted != 24 * expected:
-                    raise RuntimeError(f"expected 24 fields per logfmt record, got {lifted} in total")
+                if lifted != expected_fields:
+                    raise RuntimeError(f"expected {expected_fields} lifted fields, got {lifted}")
             return counts["logagent_records_live_bytes"]
     raise TimeoutError(f"held {live} of {expected} records")
 
@@ -57,7 +64,8 @@ def measure(binary, shape, files, lines, loggen=None):
         proxy = shape in ("istio", "dev", "dev-fanout")
         logfmt = proxy or shape == "short-logfmt"
         container = "istio-proxy" if proxy else "app"
-        if shape == "spring":
+        warmup = JSON_WARMUP if shape == "mixed-spring" else 0
+        if shape in ("spring", "mixed-spring"):
             spring = runpy.run_path(str(Path(__file__).with_name("loki-cpu.py")))["spring_log"]
             spring(loggen, root / "spring.log", lines)
             data = (root / "spring.log").read_bytes()
@@ -70,10 +78,17 @@ def measure(binary, shape, files, lines, loggen=None):
                            for n in range(lines)).encode()
         else:
             data = f"2026-08-23T10:00:00.000000000Z stdout F {SHAPES[shape]}\n".encode() * lines
+        if warmup:
+            folder = root / "pods/ns_json_10000000-0000-0000-0000-000000000000/app"
+            folder.mkdir(parents=True)
+            row = f"2026-08-23T10:00:00.000000000Z stdout F {SHAPES['5fields']}\n"
+            (folder / "0.log").write_text(row * warmup)
+        paths = []
         for i in range(files):
             folder = root / f"pods/ns{i}_pod{i}_{i:08d}-0000-0000-0000-000000000000/{container}"
             folder.mkdir(parents=True)
-            (folder / "0.log").write_bytes(data)
+            paths.append(folder / "0.log")
+            paths[-1].write_bytes(b"" if warmup else data)
         config = root / "config.yaml"
         limit = "128MB" if logfmt else "64MB"
         inflight = 16384 if shape == "dev-fanout" else 8192
@@ -82,7 +97,7 @@ def measure(binary, shape, files, lines, loggen=None):
         if shape in ("dev", "dev-fanout"):
             dev = runpy.run_path(str(Path(__file__).with_name("parser-cpu.py")))
             parse = dev["dev_parse"]()
-        elif shape == "spring":
+        elif shape in ("spring", "mixed-spring"):
             parse = "parse: { text: { default: auto }, multiline: { default: auto, flush_timeout: 50ms } }\n"
         config.write_text(f"""
 input: {{ pods_dir: {root}/pods, start_position: beginning, inflight_per_file: {inflight} }}
@@ -110,10 +125,18 @@ routes:
         command = [binary, "-c", config, "-p", root / "positions", "-a", address, "-l", "warn"]
         with subprocess.Popen(command) as agent:
             try:
-                held = wait_for_backlog(agent, address, files * lines, logfmt)
+                if warmup:
+                    # Keep another file's keys alive for the entire Spring burst.
+                    wait_for_backlog(agent, address, warmup, FIELDS["5fields"] * warmup)
+                    for path in paths:
+                        path.write_bytes(data)
+                records = files * lines + warmup
+                fields = 24 if logfmt else FIELDS[shape]
+                expected = fields * files * lines + FIELDS["5fields"] * warmup
+                held = wait_for_backlog(agent, address, records, expected)
                 smaps = Path(f"/proc/{agent.pid}/smaps_rollup").read_text().splitlines()
                 rss = next(row.split()[1] for row in smaps if row.startswith("Rss:"))
-                print(binary, shape, files * lines, held, rss, flush=True)
+                print(binary, shape, records, held, rss, flush=True)
             finally:
                 agent.kill()
 
@@ -131,18 +154,20 @@ if __name__ == "__main__":
                        help="hold dev proxy records with Loki, Elasticsearch and OTLP stalled")
     group.add_argument("--short-logfmt", action="store_true", help="hold 24 six-digit logfmt values per record")
     group.add_argument("--loggen", help="hold Spring messages generated by this loggen binary")
+    group.add_argument("--mixed-spring", metavar="LOGGEN",
+                       help="queue JSON records before a Spring burst from other files")
     args = parser.parse_args()
     if args.rounds < 1 or not 1 <= args.files <= 512 or not 1 <= args.lines <= 8192:
         parser.error("use positive rounds, 1 to 512 files and 1 to 8192 lines per file")
-    if args.files * args.lines > 100000:
+    if args.files * args.lines + (JSON_WARMUP if args.mixed_spring else 0) > 100000:
         parser.error("the stalled sink can hold up to 100000 records in this drill")
     print("binary shape records record_bytes rss_KiB")
     shapes = ("istio",) if args.proxy else ("short-logfmt",) if args.short_logfmt else SHAPES
     if args.dev or args.dev_fanout:
         shapes = ("dev-fanout" if args.dev_fanout else "dev",)
-    elif args.loggen:
-        shapes = ("spring",)
+    elif args.loggen or args.mixed_spring:
+        shapes = ("mixed-spring" if args.mixed_spring else "spring",)
     for name in shapes:
         for _ in range(args.rounds):
             for path in args.binaries:
-                measure(path, name, args.files, args.lines, args.loggen)
+                measure(path, name, args.files, args.lines, args.loggen or args.mixed_spring)

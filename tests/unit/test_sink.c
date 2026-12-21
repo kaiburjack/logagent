@@ -2697,8 +2697,9 @@ static void test_loki_reload_queue_limit(void)
     int listener = listen_loopback();
     sink *from = l && listener >= 0 ? loki_at(l, listener, 8, 1, 1000) : nullptr;
     sink *to = from ? loki_at(l, listener, 8, 2, 1000) : nullptr;
-    sink plain = { 0 };
-    bool ready = to && sink_init(&plain, "replacement", &inert, 8, 4096);
+    record *batch[2];
+    netsink plain = { .recs = batch, .batch_entries = _Countof(batch), .batch_bytes = 160 };
+    bool ready = to && sink_init(&plain.base, "replacement", &inert, 8, 4096);
     CHECK(ready && g_src);
     if (ready && g_src) {
         char line[160];
@@ -2730,18 +2731,31 @@ static void test_loki_reload_queue_limit(void)
         CHECK_U64(rqueue_bytes(&to->q), to->q.max_bytes);
         CHECK_U64(rqueue_len(&to->q), 2);
         CHECK_U64(g_src->safe_offset, 0);
-        // A subsequent change of sink type requires the full message.
-        CHECK_U64(sink_pass_queue(to, &plain), 2);
-        for (record *r = rqueue_pop(&plain.q); r; r = rqueue_pop(&plain.q)) {
-            CHECK(!record_compact_logfmt(r) && r->msg_len == sizeof(line) &&
-                  !memcmp(r->msg, line, sizeof(line)));
+        // A different sink type can read the same packed records.
+        CHECK_U64(sink_pass_queue(to, &plain.base), 2);
+        CHECK(rqueue_bytes(&plain.base.q) < plain.batch_bytes);
+        for (unsigned i = 0; i < 2; i++) {
+            netsink_take(&plain, 1);
+            CHECK_U64(plain.rec_count, 1);
+            if (plain.rec_count != 1)
+                break;
+            record *r = plain.recs[0];
+            CHECK(netsink_full(&plain));
+            netsink_recount(&plain);
+            CHECK_U64(plain.rec_bytes, sizeof(*r) + sizeof(line));
+            record_line_cache cache = { 0 };
+            record_text msg = record_message_view(r, &cache);
+            CHECK(record_compact_logfmt(r) && msg.len == sizeof(line) &&
+                  !memcmp(msg.p, line, sizeof(line)));
             record_release(r);
+            plain.rec_count = 0;
+            netsink_recount(&plain);
         }
         CHECK_U64(g_src->safe_offset, 2);
         from->leaving.to = nullptr;
     }
     if (ready)
-        sink_destroy(&plain);
+        sink_destroy(&plain.base);
     if (to)
         sink_destroy(to);
     if (from)

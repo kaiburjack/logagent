@@ -12,7 +12,7 @@
 #include "redact.h"
 
 static_assert(PARSE_MAX_FIELDS <= UINT8_MAX, "record field count fits in a byte");
-static_assert(CONFIG_MAX_SINKS + 1 <= (UINT8_MAX >> 1), "record references fit in seven bits");
+static_assert(CONFIG_MAX_SINKS + 1 <= (UINT8_MAX >> 2), "record references fit in six bits");
 
 enum {
     PM_EMITTED,
@@ -73,6 +73,7 @@ struct pipeline {
     arena        scratch;
     parse_layout layout;
     record_keys *keys;
+    record_keys *spring_keys;
     record_keys *logfmt_keys;
     buf          rendered;
     buf          redacted;
@@ -565,6 +566,7 @@ void pipeline_free(pipeline *p)
         return;
     arena_free(&p->scratch);
     record_keys_release(p->keys);
+    record_keys_release(p->spring_keys);
     record_keys_release(p->logfmt_keys);
     buf_free(&p->rendered);
     buf_free(&p->redacted);
@@ -1487,7 +1489,7 @@ bool pipeline_emit(void *ud, const entry *e)
         .msg_parsed  = status.message,
         .lift_incomplete = pl.lift_incomplete,
         .keys_plain  = pl.keys_plain,
-        // Only a single owner can expand the record on a sink replacement.
+        // Only a single owner can expand a shared prefix on sink replacement.
         .allow_compact = (sinks & p->compact_sinks) && !(sinks & (sinks - 1)),
         .layout      = pl.layout,
         .json_value_bytes = pl.json_value_bytes,
@@ -1497,8 +1499,13 @@ bool pipeline_emit(void *ud, const entry *e)
         .field_count = pl.field_count,
     };
 
-    record_keys **cache = spec.allow_compact && spec.layout == RECORD_KEYS_LOGFMT
-                              ? &p->logfmt_keys : &p->keys;
+    // A queued record from an unrelated file can pin the general table
+    // for an entire burst. Keep the fixed Spring names available throughout.
+    record_keys **cache = &p->keys;
+    if (spec.layout == RECORD_KEYS_SPRING)
+        cache = &p->spring_keys;
+    else if (spec.layout == RECORD_KEYS_LOGFMT)
+        cache = &p->logfmt_keys;
     record *rec = record_new_cached(&spec, pl.keys_plain ? cache : nullptr);
     if (!rec) {
         source_ack(e->src, seq);

@@ -486,7 +486,7 @@ uint32_t sink_pass_queue(sink *from, sink *to)
 {
     uint32_t moved = 0;
     while (!rqueue_full(&to->q)) {
-        // Expanding records during a Loki reload would consume extra
+        // Expanding shared prefixes during a Loki reload would consume extra
         // queue bytes and could prevent the rest of the batch fitting.
         record *r = to->accepts_compact ? rqueue_pop(&from->q) : rqueue_pop_for_handoff(&from->q);
         if (!r)
@@ -720,7 +720,7 @@ void netsink_take(netsink *ns, uint64_t now_ms)
             break;
         if (ns->rec_count == 0)
             ns->first_added_ms = now_ms;
-        ns->rec_bytes += record_footprint(r);
+        ns->rec_bytes += netsink_batch_cost(r);
         ns->recs[ns->rec_count++] = r;
     }
 }
@@ -887,7 +887,7 @@ void netsink_recount(netsink *ns)
 {
     ns->rec_bytes = 0;
     for (uint32_t i = 0; i < ns->rec_count; i++)
-        ns->rec_bytes += record_footprint(ns->recs[i]);
+        ns->rec_bytes += netsink_batch_cost(ns->recs[i]);
 }
 
 void netsink_put_down(sink *s)

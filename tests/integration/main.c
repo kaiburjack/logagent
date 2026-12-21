@@ -31939,11 +31939,40 @@ static void scenario_loki_changing_logfmt_layouts(void)
 {
     env e;
     env_init(&e);
-    it_stub stub;
-    int port = next_port();
+    it_stub stub, es, otlp;
+    int port = next_port(), eport = next_port(), oport = next_port();
     CHECK(it_stub_start(&stub, port, e.root, 204));
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s/es", e.root);
+    CHECK(it_mkdirs(dir) == 0 && it_stub_start(&es, eport, dir, 200));
+    it_stub_set_reply(&es, "{\"took\":1,\"errors\":false}");
+    snprintf(dir, sizeof(dir), "%s/otlp", e.root);
+    CHECK(it_mkdirs(dir) == 0 && it_stub_start(&otlp, oport, dir, 200));
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "istio-proxy", "0.log");
-    loki_config(&e, port, "    batch_entries: 96\nparse: {text: {default: logfmt}}\n");
+    env_config(&e,
+               "input: { start_position: beginning }\n"
+               "parse: { text: { default: logfmt } }\n"
+               "sinks:\n"
+               "  - { name: out, type: stdout, path: \"%s\" }\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n" BATCH_OF(96)
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    index: logs\n"
+               "    url: \"http://127.0.0.1:%d\"\n" BATCH_OF(96)
+               "  - name: otlp\n"
+               "    type: otlp\n"
+               "    compression: none\n"
+               "    url: \"http://127.0.0.1:%d\"\n" BATCH_OF(96)
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n" BATCH_OF(96)
+               "routes: [{ match: {}, sinks: [out, loki, es, otlp, gcp] }]\n",
+               e.out, port, eport, oport, g.api_port, g.meta_port);
 
     // Keep the lengths constant while moving quotes. Revisit the old
     // layout after a different status, an escaped value and a wider path.
@@ -31967,7 +31996,12 @@ static void scenario_loki_changing_logfmt_layouts(void)
     CHECK(it_append(log, input.p, input.len) == 0);
     buf_free(&input);
     env_start_config(&e);
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", _Countof(lines), 5000));
+    const char *sinks[] = { "loki", "es", "otlp", "gcp", "out" };
+    for (unsigned i = 0; i < _Countof(sinks); i++) {
+        char metric[96];
+        snprintf(metric, sizeof(metric), "logagent_sink_sent_total{sink=\"%s\"}", sinks[i]);
+        CHECK(it_wait_metric(e.port, metric, _Countof(lines), 5000));
+    }
     size_t n = it_stub_last_body(&stub, g_pb_body, sizeof(g_pb_body));
     buf plain = BUF_INIT;
     CHECK(n && snappy_ref_uncompress(g_pb_body, n, &plain));
@@ -32024,8 +32058,45 @@ static void scenario_loki_changing_logfmt_layouts(void)
     CHECK(pb_read_ok(&push));
     CHECK_U64(seen, _Countof(lines));
     buf_free(&plain);
+
+    // All five destinations must preserve the same original messages.
+    CHECK(ot_last_request(&otlp, false));
+    size_t ot_seen = 0;
+    for (unsigned group = 0; group < ot_group_count(); group++) {
+        pb_field resource, scope;
+        CHECK(ot_group(group, &resource, &scope));
+        unsigned count = ot_record_count(&scope);
+        for (unsigned i = 0; i < count; i++, ot_seen++) {
+            pb_field rec, text;
+            CHECK(ot_seen < _Countof(lines) && ot_record(&scope, i, &rec) &&
+                  ot_body(&rec, &text) && pb_str_is(&text, lines[ot_seen]));
+        }
+    }
+    CHECK_U64(ot_seen, _Countof(lines));
+    char *out = it_read_file(e.out);
+    CHECK(out != nullptr);
+    const it_stub *json[] = { &es, &g.api, nullptr };
+    buf want = BUF_INIT;
+    for (unsigned i = 0; i < _Countof(json); i++) {
+        if (json[i])
+            CHECK(it_stub_last_body(json[i], g_pb_body, sizeof(g_pb_body)) > 0);
+        const char *at = json[i] ? g_pb_body : out;
+        for (unsigned j = 0; at && j < _Countof(lines); j++) {
+            buf_reset(&want);
+            CHECK(buf_puts_lit(&want, "\"message\":\"") == 0);
+            CHECK(buf_append_json_escaped(&want, lines[j], strlen(lines[j])) == 0);
+            CHECK(buf_puts_lit(&want, "\"\0") == 0);
+            at = strstr(at, want.p);
+            CHECK(at != nullptr);
+        }
+    }
+    buf_free(&want);
+    free(out);
     env_stop(&e);
     it_stub_stop(&stub);
+    it_stub_stop(&es);
+    it_stub_stop(&otlp);
+    gcp_stubs_stop(&g);
     free(log);
     env_done(&e);
 }

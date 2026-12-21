@@ -529,8 +529,11 @@ static void test_record_without_fields(void)
         CHECK(r && !keys && !s->field_keys && !s->key_users);
         if (!r)
             continue;
-        size_t extra = (i % 4 ? sizeof(record_origin) : 0) +
-                       (spec.seq >= RECORD_WIDE_SEQ ? sizeof(spec.seq) : 0);
+        static const size_t origins[] = { 0, sizeof(uint32_t), sizeof(record_origin),
+                                         sizeof(record_origin) };
+        size_t extra = origins[i % 4];
+        if (spec.seq >= RECORD_WIDE_SEQ)
+            extra += sizeof(spec.seq);
         CHECK_U64(record_footprint(r), sizeof(*r) + n + extra);
         CHECK_U64(record_live_bytes(), before + record_footprint(r));
         CHECK_U64(record_blob_len(r), 0);
@@ -570,6 +573,7 @@ static void test_record_ids_during_handoff(void)
         CHECK(source_track(s, 42, &spec.seq));
         spec.joined = i == 2;
         spec.line_count = spec.joined ? 2 : 1;
+        spec.stamp_ns = i == 1 ? spec.ts_ns : 0;
         spec.end_offset = i == 3 ? 42 : 0;
         record *r = record_new(&spec);
         CHECK(r != nullptr);
@@ -610,10 +614,12 @@ static void test_record_extended_sizes_and_sequences(void)
     size_t held = 0;
     for (unsigned i = 0; i < _Countof(rows); i++) {
         spec.end_offset = 100 + i;
+        spec.stamp_ns = i % 2;
         CHECK(source_track(s, spec.end_offset, &spec.seq));
-        // Cross the size escape with a wide sequence and an unaligned origin.
+        // Cross the size escape with a wide sequence and both origin sizes.
         size_t tail = 253 + i;
-        size_t blob = tail - sizeof(record_origin) - (i ? sizeof(uint64_t) : 0);
+        size_t origin = spec.stamp_ns ? sizeof(record_origin) : sizeof(uint32_t);
+        size_t blob = tail - origin - (i ? sizeof(uint64_t) : 0);
         field.val_len = (uint32_t)blob - 3;
         record *r = rows[i] = record_new(&spec);
         CHECK(r != nullptr);
@@ -625,6 +631,8 @@ static void test_record_extended_sizes_and_sequences(void)
         CHECK_U64(record_footprint(r), bytes);
         CHECK_U64(record_blob_len(r), blob);
         CHECK_U64(record_origin_of(r).end_offset, spec.end_offset);
+        CHECK_U64(record_origin_of(r).stamp, record_stamp(spec.stamp_ns));
+        CHECK_U64(record_origin_of(r).line_count, 1);
         record_field_iter it;
         log_field got = { 0 };
         record_fields_begin(r, &it);
@@ -644,6 +652,7 @@ static void test_record_extended_sizes_and_sequences(void)
     // same low sequence bits.
     spec.field_count = 0;
     spec.end_offset = 0;
+    spec.stamp_ns = 0;
     CHECK(source_track(s, 104, &spec.seq));
     record *old = record_new(&spec);
     source_seek(s, 0);
@@ -1625,12 +1634,13 @@ static void test_record_keeps_its_own_offset(void)
     source  *s = make_source(8);
     uint64_t a, b;
 
-    CHECK(source_track(s, 10, &a));
-    CHECK(source_track(s, 20, &b));
+    const uint64_t limit = UINT32_MAX;
+    CHECK(source_track(s, limit, &a));
+    CHECK(source_track(s, limit + 1, &b));
 
-    record_spec sa = { .src = s, .seq = a, .end_offset = 10, .ts_ns = 1, .msg = "a",
+    record_spec sa = { .src = s, .seq = a, .end_offset = limit, .ts_ns = 1, .msg = "a",
                        .msg_len = 1 };
-    record_spec sb = { .src = s, .seq = b, .end_offset = 20, .ts_ns = 2, .msg = "b",
+    record_spec sb = { .src = s, .seq = b, .end_offset = limit + 1, .ts_ns = 2, .msg = "b",
                        .msg_len = 1 };
     record     *ra = record_new(&sa);
     record     *rb = record_new(&sb);
@@ -1639,8 +1649,10 @@ static void test_record_keeps_its_own_offset(void)
 
     if (ra && rb) {
         source_seek(s, 0);
-        CHECK_U64(record_origin_of(ra).end_offset, 10);
-        CHECK_U64(record_origin_of(rb).end_offset, 20);
+        CHECK_U64(record_footprint(ra), sizeof(record) + 1 + sizeof(uint32_t));
+        CHECK_U64(record_footprint(rb), sizeof(record) + 1 + sizeof(record_origin));
+        CHECK_U64(record_origin_of(ra).end_offset, limit);
+        CHECK_U64(record_origin_of(rb).end_offset, limit + 1);
     }
     if (ra)
         record_release(ra);
@@ -1878,16 +1890,13 @@ static void test_logfmt_values_only(void)
         CHECK(written[n] == '!');
         size_t queued = rqueue_bytes(&q), compact = record_footprint(r);
         record_ref(r);
-        CHECK(!rqueue_pop_for_handoff(&q));
-        CHECK_U64(rqueue_bytes(&q), queued);
-        record_release(r);
-        r = rqueue_pop_for_handoff(&q);
-        CHECK(r);
-        if (!r)
-            break;
+        CHECK(rqueue_pop_for_handoff(&q) == r);
         CHECK_U64(rqueue_bytes(&q), queued - compact);
-        CHECK(!record_compact_logfmt(r));
-        CHECK_MEM(r->msg, r->msg_len, expected[j]);
+        record_release(r);
+        CHECK(record_compact_logfmt(r));
+        record_line_cache cache = { 0 };
+        record_text msg = record_message_view(r, &cache);
+        CHECK_MEM(msg.p, msg.len, expected[j]);
         CHECK_U64(record_origin_of(r).stamp, record_stamp(17));
         CHECK_U64(record_origin_of(r).end_offset, 101 + j);
         record_field_iter it;
@@ -1909,6 +1918,38 @@ static void test_logfmt_values_only(void)
     rqueue_free(&q);
     source_release(s);
     CHECK_U64(record_live_bytes(), before);
+}
+
+static void test_logfmt_longest_line(void)
+{
+    source *s = make_source(8);
+    record_keys *keys = nullptr;
+    log_field fields[RECORD_LOGFMT_FIELDS];
+    char line[RECORD_LOGFMT_MAX];
+    // At the limit all 32 pairs are quoted, with no trailing space.
+    for (unsigned i = 0; i < _Countof(fields); i++) {
+        char *key = line + i * 127;
+        snprintf(key, 6, "k%02u=\"", i);
+        memset(key + 5, 'a' + (int)(i % 26), 120);
+        key[125] = '"';
+        key[126] = ' ';
+        fields[i] = (log_field){ key, 3, key + 5, 120 };
+    }
+    record_spec spec = { .src = s, .layout = RECORD_KEYS_LOGFMT, .keys_plain = true,
+                         .msg = line, .msg_len = sizeof(line) - 1, .fields = fields,
+                         .field_count = _Countof(fields) };
+    CHECK(source_track(s, 1, &spec.seq));
+    record *r = record_new_cached(&spec, &keys);
+    CHECK(r && record_compact_logfmt(r));
+    if (r) {
+        record_line_cache cache = { 0 };
+        record_text msg = record_message_view(r, &cache);
+        CHECK(msg.len == spec.msg_len && !memcmp(msg.p, line, msg.len));
+        CHECK(cache.line[spec.msg_len] == 0);
+        record_release(r);
+    }
+    record_keys_release(keys);
+    source_release(s);
 }
 
 static void test_logfmt_repeated_values(void)
@@ -1982,12 +2023,11 @@ static void test_logfmt_repeated_values(void)
         CHECK_U64(record_message_len(r), strlen(expected[j]));
         record_write_message(input, r);
         CHECK_MEM(input, record_message_len(r), expected[j]);
-        record *next = record_for_handoff(r);
-        CHECK(next != nullptr);
-        if (next)
-            r = next;
-        CHECK(!record_compact_logfmt(r));
-        CHECK_MEM(r->msg, r->msg_len, expected[j]);
+        CHECK(record_for_handoff(r) == r);
+        CHECK(record_compact_logfmt(r) == (j != 0));
+        record_line_cache cache = { 0 };
+        record_text msg = record_message_view(r, &cache);
+        CHECK_MEM(msg.p, msg.len, expected[j]);
         CHECK_U64(record_field_data_bytes(r), sizes[j]);
         CHECK_U64(r->seq, RECORD_WIDE_SEQ);
         CHECK_U64(record_origin_of(r).end_offset, 100 + j);
@@ -2144,6 +2184,18 @@ static void test_logfmt_tagged_layouts(void)
     }
     CHECK(tags[2] && tags[3] && tags[2] != tags[3]);
     CHECK(tags[6] == tags[2] && tags[8] == tags[2]);
+    // Reuse a layout across varying values, change the quotes, then
+    // interleave an untagged record with two uses of the same layout.
+    record_line_cache cache = { 0 };
+    const unsigned order[] = { 2, 6, 8, 3, 2, 7, 6 };
+    for (unsigned i = 0; i < _Countof(order); i++) {
+        unsigned j = order[i];
+        if (rows[j]) {
+            record_text msg = record_message_view(rows[j], &cache);
+            CHECK_MEM(msg.p, msg.len, expected[j]);
+            CHECK(cache.layout == tags[j]);
+        }
+    }
     record_keys_release(keys);
     memset(input, '?', sizeof(input));
     for (unsigned j = _Countof(rows); j-- > 0;) {
@@ -2154,16 +2206,12 @@ static void test_logfmt_tagged_layouts(void)
         CHECK_U64(record_message_len(r), n);
         record_write_message(input, r);
         CHECK_MEM(input, n, expected[j]);
-        record *full = record_for_handoff(r);
-        CHECK(full != nullptr);
-        if (full)
-            r = full;
+        CHECK(record_for_handoff(r) == r);
         CHECK_U64(record_field_data_bytes(r), field_bytes);
         CHECK_U64(record_origin_of(r).end_offset, 100 + j);
         CHECK_U64(record_origin_of(r).line_count, 3);
         CHECK_U64(record_origin_of(r).stamp, record_stamp(17));
         CHECK_U64(r->seq, RECORD_WIDE_SEQ);
-        CHECK_MEM(r->msg, r->msg_len, expected[j]);
         record_field_iter it;
         record_fields_begin(r, &it);
         logfmt_summary info;
@@ -2231,11 +2279,10 @@ static void test_logfmt_changing_columns(void)
         CHECK_U64(record_field_data_bytes(r), 24 * 3 + 23 * 6);
         record_write_message(input, r);
         CHECK_MEM(input, record_message_len(r), expected[j]);
-        record *full = record_for_handoff(r);
-        CHECK(full != nullptr);
-        if (full)
-            r = full;
-        CHECK_MEM(r->msg, r->msg_len, expected[j]);
+        CHECK(record_for_handoff(r) == r);
+        record_line_cache cache = { 0 };
+        record_text msg = record_message_view(r, &cache);
+        CHECK_MEM(msg.p, msg.len, expected[j]);
         CHECK_U64(record_field_data_bytes(r), 24 * 3 + 23 * 6);
         CHECK_U64(record_origin_of(r).end_offset, 100 + j);
         record_release(r);
@@ -2341,10 +2388,11 @@ static void test_logfmt_values_fallback(void)
     static const unsigned changed[] = { 0, 3, 124, 129, 130, 135 };
     for (unsigned i = 0; i < _Countof(changed) + 6; i++) {
         record_spec other = spec;
+        record_keys **cache = &keys;
         if (i < _Countof(changed))
             line[changed[i]] ^= 1;
         else switch (i - _Countof(changed)) {
-        case 0: other.allow_compact = false; break;
+        case 0: cache = nullptr; break;
         case 1: other.msg_len++; break;
         case 2: other.msg_len--; break;
         case 3: fields[1].val = "safe"; break;
@@ -2352,7 +2400,7 @@ static void test_logfmt_values_fallback(void)
         case 5: other.layout = RECORD_KEYS_DYNAMIC; break;
         }
         CHECK(source_track(s, 2 + i, &other.seq));
-        record *r = record_new_cached(&other, &keys);
+        record *r = record_new_cached(&other, cache);
         CHECK(r && !record_compact_logfmt(r));
         if (r) {
             char out[sizeof(line)];
@@ -2476,6 +2524,8 @@ static void test_logfmt_shared_tail_stays_indexed(void)
         memcpy(key + 1, "=200 ", 5);
         fields[i] = (log_field){ key, 1, key + 2, 3 };
     }
+    // A tab between pairs keeps the original line in the record.
+    line[5] = '\t';
     memset(line + 23 * 6 + 2, 'x', 30);
     fields[23].val_len = 30;
     record_spec spec = { .src = s, .msg = line, .msg_len = 23 * 6 + 2 + 30, .fields = fields,
@@ -2489,11 +2539,56 @@ static void test_logfmt_shared_tail_stays_indexed(void)
         CHECK_U64(record_blob_len(b), 1);
         CHECK_U64(record_value_index(a), record_value_index(b));
     }
+    // The pinned tail belongs to the first two records. Once it
+    // changes, all 24 values together are too large for a shared row.
+    line[23 * 6 + 2] = 'y';
+    CHECK(source_track(s, 3, &spec.seq));
+    record *changed = record_new_cached(&spec, &keys);
+    CHECK(changed && changed->field_width == FIELD_IN_MESSAGE_DELTA);
+    record_release(changed);
+    line[23 * 6 + 2] = 'x';
+    line[0] = 'z';
+    CHECK(source_track(s, 4, &spec.seq));
+    changed = record_new_cached(&spec, &keys);
+    CHECK(changed && changed->field_width == FIELD_IN_MESSAGE_DELTA);
+    record_release(changed);
     record_release(a);
     record_release(b);
     record_keys_release(keys);
     source_release(s);
     CHECK_U64(record_live_bytes(), before);
+}
+
+static void test_logfmt_long_tail_changes(void)
+{
+    source *s = make_source(8);
+    record_keys *keys = nullptr;
+    char line[sizeof("status=200 request_id=") - 1 + 160];
+    memcpy(line, "status=200 request_id=", 22);
+    memset(line + 22, 'x', 160);
+    log_field fields[] = { { line, 6, line + 7, 3 }, { line + 11, 10, line + 22, 160 } };
+    record_spec spec = { .src = s, .msg = line, .msg_len = sizeof(line), .fields = fields,
+                         .field_count = _Countof(fields), .layout = RECORD_KEYS_LOGFMT,
+                         .keys_plain = true };
+    CHECK(source_track(s, 1, &spec.seq));
+    record *first = record_new_cached(&spec, &keys);
+    CHECK(first && record_fields_in_message(first));
+    CHECK(keys == nullptr);
+    // Keep the first record queued. Change only the tail, then only a key.
+    for (unsigned i = 0; i < 2; i++) {
+        line[22] = i ? 'x' : 'y';
+        if (i)
+            memcpy(line, "reason", 6);
+        CHECK(source_track(s, 2 + i, &spec.seq));
+        record *next = record_new_cached(&spec, &keys);
+        CHECK(next && record_fields_in_message(next));
+        if (next)
+            CHECK_U64(record_blob_len(next), 4 + 2 * 8);
+        record_release(next);
+    }
+    record_release(first);
+    record_keys_release(keys);
+    source_release(s);
 }
 
 static void test_record_shared_keys(void)
@@ -3506,6 +3601,7 @@ void suite_source(void)
     test_run("record/fields-in-message", test_record_fields_in_message);
     test_run("record/short-message-fields", test_record_short_message_fields);
     test_run("record/logfmt-values-only", test_logfmt_values_only);
+    test_run("record/logfmt-longest-line", test_logfmt_longest_line);
     test_run("record/logfmt-repeated-values", test_logfmt_repeated_values);
     test_run("record/layout-ids-are-scoped-by-format", test_layout_ids_are_scoped_by_format);
     test_run("record/logfmt-tagged-layouts", test_logfmt_tagged_layouts);
@@ -3515,6 +3611,7 @@ void suite_source(void)
     test_run("record/logfmt-short-values", test_logfmt_short_values);
     test_run("record/logfmt-delta-boundaries", test_logfmt_delta_boundaries);
     test_run("record/logfmt-shared-tail-stays-indexed", test_logfmt_shared_tail_stays_indexed);
+    test_run("record/logfmt-long-tail-changes", test_logfmt_long_tail_changes);
     test_run("record/shared-keys", test_record_shared_keys);
     test_run("record/sources-hold-queued-field-names", test_sources_hold_their_queued_field_names);
     test_run("record/shared-last-value", test_record_shared_last_value);

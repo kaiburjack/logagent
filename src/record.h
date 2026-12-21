@@ -107,9 +107,10 @@ typedef struct {
     uint32_t     seq : 24;
     uint32_t     extra : 8;
     uint32_t     read_ms;
-    uint32_t     msg_len; // Inline bytes only. Loki uses record_message_len for the complete line.
-    uint8_t      refs : 7;
+    uint32_t     msg_len; // Inline bytes only. Use record_message_len for the complete line.
+    uint8_t      refs : 6;
     bool         paged : 1;
+    bool         short_origin : 1;
     uint8_t      field_count;
     log_stream   stream : 1;
     log_severity severity : 3;
@@ -144,7 +145,7 @@ typedef struct {
     bool         msg_parsed;
     bool         lift_incomplete;
     bool         keys_plain;
-    bool         allow_compact;
+    bool         allow_compact; // Single owner that can decode shared message prefixes.
 
     record_layout    layout;
     uint32_t         line_count;
@@ -248,17 +249,55 @@ static inline size_t record_message_len(const record *r)
 }
 
 void record_write_message(char *out, const record *r);
+
+// Each pair contributes at most '=', two quotes and a separator.
+static constexpr unsigned RECORD_LOGFMT_FIELDS = 32;
+static constexpr size_t RECORD_LOGFMT_MAX = RECORD_LOGFMT_FIELDS * (RECORD_SHORT_PAIR_MAX + 4);
+typedef struct {
+    const char *p;
+    size_t      len;
+} record_text;
+
+// Keep one line for a synchronous batch. Initialize layout to null and
+// clear it before releasing the last reference to the shared tag row.
+typedef struct {
+    const char *layout;
+    unsigned    count;
+    struct {
+        uint16_t at, len;
+    } values[RECORD_LOGFMT_FIELDS];
+    char line[RECORD_LOGFMT_MAX];
+} record_line_cache;
+
+void record_restore_logfmt(const record *r, record_line_cache *cache);
+
+// The view borrows the record or cache until the next decode or release.
+// A shared prefix is expanded on handoff before reaching these encoders.
+static inline record_text record_message_view(const record *r, record_line_cache *cache)
+{
+    if (!record_compact_logfmt(r))
+        return (record_text){ r->msg, r->msg_len };
+    record_restore_logfmt(r, cache);
+    return (record_text){ cache->line, record_message_len(r) };
+}
+
 static constexpr size_t RECORD_ID_SUFFIX_MAX = 1 + 16 + 1 + 20;
 size_t record_write_id_suffix(char *out, const record *r);
 // Consumes the original on success. A null result leaves it untouched.
 record *record_for_handoff(record *r);
+
+// Single lines retaining the input timestamp need only the offset for IDs.
+static inline size_t record_origin_bytes(bool present, bool short_origin)
+{
+    return present ? (short_origin ? sizeof(uint32_t) : sizeof(record_origin)) : 0;
+}
 
 static inline size_t record_blob_len(const record *r)
 {
     if (record_indexed(r))
         return 1;
     return record_extra(r) - (r->extra == UINT8_MAX ? sizeof(uint32_t) : 0) -
-           (r->has_origin ? sizeof(record_origin) : 0) -
+           record_origin_bytes(r->has_origin, r->short_origin) -
            (r->seq == RECORD_WIDE_SEQ ? sizeof(uint64_t) : 0);
 }
 
@@ -274,8 +313,11 @@ static inline uint8_t record_value_index(const record *r)
 
 static inline record_origin record_origin_of(const record *r)
 {
-    if (!r->has_origin)
-        return (record_origin){ .stamp = record_stamp(r->ts_ns), .line_count = 1 };
+    if (!r->has_origin || r->short_origin) {
+        uint32_t end = r->short_origin ? load_u32(record_blob(r) + record_blob_len(r)) : 0;
+        return (record_origin){ .end_offset = end, .stamp = record_stamp(r->ts_ns),
+                                .line_count = 1 };
+    }
     record_origin origin;
     memcpy(&origin, record_blob(r) + record_blob_len(r), sizeof(origin));
     return origin;

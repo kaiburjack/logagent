@@ -90,7 +90,10 @@ static int format_record(buf *b, const record *r)
 
     if (buf_puts_lit(b, ",\"message\":\"") != 0)
         return -1;
-    if (buf_append_json_escaped(b, r->msg, r->msg_len) != 0)
+    record_line_cache cache;
+    cache.layout = nullptr;
+    record_text msg = record_message_view(r, &cache);
+    if (buf_append_json_escaped(b, msg.p, msg.len) != 0)
         return -1;
     return buf_puts_lit(b, "\"}\n");
 }

@@ -97,7 +97,7 @@ struct sink {
         metric *delay;
     } m;
 
-    bool     accepts_compact; // Can restore packed messages during encoding.
+    bool     accepts_compact; // Can restore shared message prefixes during encoding.
     bool     resting;
     uint64_t resting_since_ms;
 
@@ -349,6 +349,17 @@ static inline void netsink_arm(netsink *ns, uint64_t delay_ms)
 uint64_t netsink_tick_transport(netsink *ns, uint64_t now_ms);
 
 bool netsink_busy(netsink *ns, uint64_t now_ms);
+
+static inline size_t netsink_batch_cost(const record *r)
+{
+    size_t bytes = record_footprint(r);
+    if (record_compact_logfmt(r)) {
+        size_t restored = sizeof(*r) + record_message_len(r);
+        if (restored > bytes)
+            bytes = restored;
+    }
+    return bytes;
+}
 
 void netsink_take(netsink *ns, uint64_t now_ms);
 

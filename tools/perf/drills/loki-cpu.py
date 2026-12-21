@@ -18,7 +18,7 @@ from statistics import median
 
 FILES = 16
 SHAPES = ("json", "access", "rotate", "plain")
-FIELD_ROWS = ("5fields", "vary5", "12fields")
+FIELD_ROWS = ("5fields", "vary5", "12fields", "raw-json")
 PROXY_ROWS = ("istio", "logfmt", "istio-msg", "default")
 ESCAPED_ROWS = ("stack", "late", "unicode", "tiny", "dense")
 BURST_LINE = b"2026-08-23T10:00:00.000000000Z stdout F request completed\n"
@@ -170,6 +170,8 @@ routes:
                     body = fixed or message(shape, n, i)
                 if shape == "vary5":
                     body = body.replace('"seq":1782', f'"seq":{n + 1000}')
+                elif shape == "raw-json":
+                    body = body.replace("0123456789abcdef", f"{n:016x}")
                 log.write(f"2026-08-23T10:00:00.{n:09d}Z stdout F {body}\n")
 
 

@@ -399,7 +399,7 @@ static int encode_http(buf *b, const httplog_val *slot)
     return 0;
 }
 
-static int encode_entry(es_sink *es, buf *b, const record *r)
+static int encode_entry(es_sink *es, buf *b, const record *r, record_text msg)
 {
     if (!identity_memo(es, r))
         return -1;
@@ -483,28 +483,29 @@ static int encode_entry(es_sink *es, buf *b, const record *r)
     if (buf_puts_lit(b, ",\"message\":\"") != 0)
         return -1;
     size_t at = b->len;
-    if (buf_append_json_escaped(b, r->msg, es->cut ? es->cut_len : r->msg_len) != 0)
+    if (buf_append_json_escaped(b, msg.p, es->cut ? es->cut_len : msg.len) != 0)
         return -1;
     es->msg_enc = b->len - at;
     return buf_puts_lit(b, "\"}\n") != 0 ? -1 : 0;
 }
 
-static int fit_document(es_sink *es, buf *b, const record *r, size_t before, size_t *len)
+static int fit_document(es_sink *es, buf *b, const record *r, record_text msg,
+                        size_t before, size_t *len)
 {
     enum { ROUNDS = 8 };
     static constexpr size_t MARK = 64;
     int rc = 0;
 
     es->cut     = true;
-    es->cut_len = r->msg_len;
+    es->cut_len = msg.len;
     for (int round = 0; round < ROUNDS && *len > ES_MAX_DOC && es->cut_len; round++) {
         size_t   over  = *len - ES_MAX_DOC + MARK;
         uint64_t share = es->msg_enc > over
                              ? (uint64_t)es->cut_len * (es->msg_enc - over) / es->msg_enc
                              : 0;
-        es->cut_len = utf8_cut(r->msg, es->cut_len, (size_t)share);
+        es->cut_len = utf8_cut(msg.p, es->cut_len, (size_t)share);
         b->len      = before;
-        if (encode_entry(es, b, r) != 0) {
+        if (encode_entry(es, b, r, msg) != 0) {
             rc = -1;
             break;
         }
@@ -533,6 +534,8 @@ static bool encode_batch(es_sink *es)
                           (size_t)es->ns.rec_bytes + (size_t)es->ns.rec_count * 128) != 0)
         return encode_gave_up(es, 0, 0);
 
+    record_line_cache cache;
+    cache.layout = nullptr;
     uint32_t written    = 0;
     uint32_t carry_from = es->ns.rec_count;
     for (uint32_t i = 0; i < es->ns.rec_count; i++) {
@@ -544,12 +547,13 @@ static bool encode_batch(es_sink *es)
 
         buf   *b      = es->gzip ? gzip_stream_room(es->gz) : &es->wire.body;
         size_t before = b->len;
-        if (encode_entry(es, b, es->ns.recs[i]) != 0)
+        record_text msg = record_message_view(es->ns.recs[i], &cache);
+        if (encode_entry(es, b, es->ns.recs[i], msg) != 0)
             return encode_gave_up(es, written, i);
         size_t len = b->len - before;
 
         size_t was  = len;
-        int    fits = len <= ES_MAX_DOC ? 1 : fit_document(es, b, es->ns.recs[i], before, &len);
+        int    fits = len <= ES_MAX_DOC ? 1 : fit_document(es, b, es->ns.recs[i], msg, before, &len);
         if (fits < 0)
             return encode_gave_up(es, written, i);
         if (!fits) {
@@ -560,6 +564,7 @@ static bool encode_batch(es_sink *es)
                      sink_or_empty(es->ns.recs[i]->src->pod.container), ES_MAX_DOC);
             sink_dropped(&es->ns.base, SINK_DROP_TOO_LARGE, 1);
             b->len = before;
+            cache.layout = nullptr;
             record_release(es->ns.recs[i]);
             continue;
         }
@@ -841,7 +846,7 @@ static void take_more(es_sink *es, uint64_t now_ms)
             break;
         if (es->ns.rec_count == 0)
             es->ns.first_added_ms = now_ms;
-        es->ns.rec_bytes            += record_footprint(r);
+        es->ns.rec_bytes            += netsink_batch_cost(r);
         es->faults[es->ns.rec_count] = 0;
         es->ns.recs[es->ns.rec_count++] = rqueue_pop(&es->ns.base.q);
     }
@@ -937,7 +942,7 @@ static bool es_check(const sink *s, char *why, size_t why_len)
         return false;
     }
     for (uint32_t i = 0; i < es->ns.rec_count; i++)
-        footprint += record_footprint(es->ns.recs[i]);
+        footprint += netsink_batch_cost(es->ns.recs[i]);
     if (footprint != es->ns.rec_bytes) {
         snprintf(why, why_len, "rec_bytes %llu, the records' %llu",
                  (unsigned long long)es->ns.rec_bytes, (unsigned long long)footprint);

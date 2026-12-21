@@ -357,7 +357,7 @@ static void test_only_routes_needing_ids_keep_the_offset(void)
         CHECK(small && !small->has_origin);
         CHECK(full && full->has_origin && full == rqueue_peek(&b.q));
         if (small && full) {
-            CHECK_U64(record_footprint(full), record_footprint(small) + sizeof(record_origin));
+            CHECK_U64(record_footprint(full), record_footprint(small) + sizeof(uint32_t));
             CHECK_U64(record_origin_of(full).end_offset, 20);
             CHECK_U64(record_origin_of(full).stamp, record_stamp(1));
         }
@@ -567,6 +567,120 @@ static void test_json_severity_after_layout_change(void)
     rig_down(&r);
 }
 
+static void test_raw_json_field_spans(void)
+{
+    rig r;
+    if (!rig_up(&r, "sinks: [{name: a, type: elasticsearch, index: logs, url: 'http://es:9200'}]\n"
+                    "routes: [{match: {}, sinks: [a]}]\n", nullptr))
+        return;
+    sink a = { 0 };
+    CHECK(sink_init(&a, "a", &keeps, 16, 1u << 20));
+    sink *sinks[] = { &a };
+    pipeline_configure(r.pipe, r.cfg, sinks, 1);
+    source *src = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 64);
+    CHECK(src != nullptr);
+    if (src) {
+        static const char id[] = "1234567890abcdef1234567890abcdef1234567890abcdef";
+        static const char *const values[] = { "first", "second", "a\\tb", "last" };
+        char line[256];
+        for (unsigned i = 0; i < _Countof(values); i++) {
+            snprintf(line, sizeof(line), "{\"id\":\"%s\",\"ref\":\"%s\",\"tag\":\"%s\"}",
+                     id, id, values[i]);
+            CHECK(emit_line(r.pipe, src, (i + 1) * 10, line));
+        }
+        memset(line, '?', sizeof(line));
+        for (unsigned i = 0; i < _Countof(values); i++) {
+            record *rec = rqueue_pop(&a.q);
+            CHECK(rec != nullptr);
+            if (!rec)
+                break;
+            // A decoded tab must come from the owned fields, never the raw escape.
+            const char *tag = i == 2 ? "a\tb" : values[i];
+            CHECK(record_fields_in_message(rec) == (i != 2));
+            if (i != 2) {
+                CHECK(rec->field_width == FIELD_IN_MESSAGE_DELTA);
+                CHECK_U64(record_blob_len(rec), 4 + 3 * 2);
+            }
+            CHECK_U64(record_origin_of(rec).end_offset, (i + 1) * 10);
+            CHECK_U64(record_field_data_bytes(rec), 8 + 2 * strlen(id) + strlen(tag));
+            record_field_iter it;
+            record_fields_begin(rec, &it);
+            log_field f;
+            unsigned j = 0;
+            while (record_field_next(&it, &f)) {
+                CHECK_MEM(f.key, f.key_len, j == 0 ? "id" : j == 1 ? "ref" : "tag");
+                CHECK_MEM(f.val, f.val_len, j < 2 ? id : tag);
+                CHECK(log_field_in_message(&f, rec->msg, rec->msg_len) == (i != 2));
+                j++;
+            }
+            CHECK_U64(j, 3);
+            record_release(rec);
+        }
+        CHECK_U64(src->safe_offset, 40);
+        source_release(src);
+    }
+    sink_destroy(&a);
+    rig_down(&r);
+}
+
+static void test_spring_shares_with_json_queued(void)
+{
+    rig r;
+    if (!rig_up(&r, "parse: {text: {default: auto}}\n"
+                    "sinks: [{name: a, type: loki, url: 'http://loki:3100/loki/api/v1/push'}]\n"
+                    "routes: [{match: {}, sinks: [a]}]\n", nullptr))
+        return;
+    uint64_t before = record_live_bytes();
+    sink a = { 0 };
+    CHECK(sink_init(&a, "a", &keeps, 16, 1u << 20));
+    a.accepts_compact = true;
+    sink *sinks[] = { &a };
+    pipeline_configure(r.pipe, r.cfg, sinks, 1);
+    source *json = source_new("/var/log/pods/prod_api_uid/web/0.log", 1, 7, 64);
+    source *spring = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 8, 64);
+    CHECK(json && spring);
+    if (json && spring) {
+        const char *line = "{\"msg\":\"access\",\"status\":200,\"method\":\"GET\"}";
+        CHECK(emit_line(r.pipe, json, 10, line));
+        CHECK(emit_line(r.pipe, json, 20, line));
+        CHECK(json->field_keys != nullptr);
+        const char *msg = "upstream http://orders.default.svc.cluster.local answered 200";
+        char event[256];
+        snprintf(event, sizeof(event), "2026-12-18T10:00:00.000Z  INFO 1 --- [api] [worker-1] "
+                 "dev.orders.Controller : %s", msg);
+        CHECK(emit_line(r.pipe, spring, 10, event));
+        CHECK(emit_line(r.pipe, spring, 20, event));
+        CHECK(spring->field_keys && spring->field_keys != json->field_keys);
+        CHECK(emit_line(r.pipe, json, 30, line));
+        // Both tables must survive pipeline shutdown until their own last release.
+        rig_down(&r);
+        unsigned i = 0;
+        for (record *rec = rqueue_pop(&a.q); rec; rec = rqueue_pop(&a.q)) {
+            if (rec->src == spring) {
+                CHECK(record_indexed(rec) && record_prefix_len(rec) > 0);
+                CHECK_U64(rec->field_count, 4);
+                char restored[256];
+                record_write_message(restored, rec);
+                CHECK_MEM(restored, record_message_len(rec), msg);
+            } else if (i) {
+                CHECK(rec->shared_keys);
+                CHECK_U64(rec->field_count, 2);
+            }
+            record_release(rec);
+            i++;
+        }
+        CHECK_U64(i, 5);
+        CHECK_U64(json->safe_offset, 30);
+        CHECK_U64(spring->safe_offset, 20);
+    } else {
+        rig_down(&r);
+    }
+    source_release(json);
+    source_release(spring);
+    sink_destroy(&a);
+    CHECK_U64(record_live_bytes(), before);
+}
+
 static void test_json_fields_survive_changes(void)
 {
 #define JSON_CONFIG                                                                             \
@@ -747,6 +861,68 @@ static void test_loki_logfmt_survives_changes(void)
 #undef CODE
 #undef ROW
 #undef LOGFMT_CONFIG
+}
+
+static void test_logfmt_fanout_handoff(void)
+{
+#define ACCESS(method, client)                                                                    \
+    "method=" method " path=\"/api/v1/orders/123\" protocol=HTTP/2 response_code=200 "             \
+    "upstream=orders.default.svc.cluster.local route_name=inbound client=\"" client "\""
+    static const char *const lines[] = {
+        ACCESS("GET", "first client"), ACCESS("PUT", "other client"), ACCESS("GET", "a\\\"b"),
+    };
+#undef ACCESS
+    rig r;
+    if (!rig_up(&r, "parse: {text: {default: logfmt}}\n"
+                    "sinks:\n"
+                    "  - {name: a, type: loki, url: 'http://loki:3100/loki/api/v1/push'}\n"
+                    "  - {name: b, type: elasticsearch, index: logs, url: 'http://es:9200'}\n"
+                    "routes: [{match: {}, sinks: [a, b]}]\n", nullptr))
+        return;
+    uint64_t before = record_live_bytes();
+    sink a = { 0 }, b = { 0 }, replacement = { 0 };
+    CHECK(sink_init(&a, "a", &keeps, 8, 4096));
+    CHECK(sink_init(&b, "b", &keeps, 8, 4096));
+    CHECK(sink_init(&replacement, "a", &keeps, 8, 4096));
+    a.accepts_compact = true;
+    sink *sinks[] = { &a, &b };
+    pipeline_configure(r.pipe, r.cfg, sinks, 2);
+    source *src = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 64);
+    CHECK(src != nullptr);
+    if (src) {
+        for (unsigned i = 0; i < _Countof(lines); i++)
+            CHECK(emit_line(r.pipe, src, (i + 1) * 10, lines[i]));
+        // Replace Loki while Elasticsearch still owns every record.
+        // The first record is in flight and the others are queued.
+        record *first = rqueue_pop(&a.q);
+        CHECK(first && first == rqueue_peek(&b.q));
+        a.leaving.to = &replacement;
+        if (first)
+            sink_put_down(&a, &first, 1, "in flight");
+        CHECK_U64(sink_pass_queue(&a, &replacement), _Countof(lines) - 1);
+        CHECK_U64(rqueue_bytes(&replacement.q), rqueue_bytes(&b.q));
+        for (unsigned i = 0; i < _Countof(lines); i++) {
+            record *rec = rqueue_pop(&replacement.q);
+            CHECK(rec && rec == rqueue_peek(&b.q));
+            if (rec) {
+                CHECK(record_compact_logfmt(rec) == (i != 2));
+                record_line_cache cache = { 0 };
+                record_text msg = record_message_view(rec, &cache);
+                CHECK_MEM(msg.p, msg.len, lines[i]);
+                CHECK_U64(record_origin_of(rec).end_offset, (i + 1) * 10);
+                record_release(rec);
+            }
+            CHECK_U64(src->safe_offset, i * 10);
+            record_release(rqueue_pop(&b.q));
+            CHECK_U64(src->safe_offset, (i + 1) * 10);
+        }
+        source_release(src);
+    }
+    sink_destroy(&a);
+    sink_destroy(&b);
+    sink_destroy(&replacement);
+    rig_down(&r);
+    CHECK_U64(record_live_bytes(), before);
 }
 
 static void test_a_pods_own_sinks_are_names_across_a_reload(void)
@@ -1932,6 +2108,8 @@ void suite_matching(void)
     test_run("matching/json-severity-after-layout-change", test_json_severity_after_layout_change);
     test_run("matching/logfmt-severity-after-layout-change", test_logfmt_severity_after_layout_change);
     test_run("matching/json-fields-survive-changes", test_json_fields_survive_changes);
+    test_run("matching/raw-json-field-spans", test_raw_json_field_spans);
+    test_run("matching/spring-shares-with-json-queued", test_spring_shares_with_json_queued);
     test_run("matching/logconfig-rebinds-multiline-limits", test_logconfig_rebinds_multiline_limits);
     test_run("matching/custom-selector-precedence", test_custom_selector_precedence);
     test_run("matching/restored-time-field-layout", test_restored_time_field_layout);
@@ -1957,6 +2135,7 @@ void suite_matching(void)
     test_run("matching/loki-prefix-survives-sink-replacement",
              test_loki_prefix_survives_sink_replacement);
     test_run("matching/loki-logfmt-survives-changes", test_loki_logfmt_survives_changes);
+    test_run("matching/logfmt-fanout-handoff", test_logfmt_fanout_handoff);
     test_run("matching/a-pods-own-sinks-are-names-across-a-reload",
              test_a_pods_own_sinks_are_names_across_a_reload);
     test_run("matching/rules-no-program-holds-are-run-as-written",

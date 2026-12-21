@@ -161,8 +161,10 @@ other names that share a bit with the message. Any possible role in a later
 field, duplicate, escape or exceeded limit uses normal role assignment.
 Reindexing the configuration rebuilds the role mask.
 
-For logfmt records that keep the original message, the writer compares the
-cost of copying values with storing offsets. For short offsets a pair has at most 123
+When a record keeps the original line, the writer can store offsets into that
+copy. This covers logfmt access logs and JSON objects without a separate message.
+Every key and value must lie inside the retained bytes. Decoded escapes and
+replacement values outside the line require separate storage. For short offsets a pair has at most 123
 bytes in total and at most 63 bytes in either key or value. When all pairs
 are short and each span follows the previous one by at most three bytes,
 each field takes two bytes. Each byte stores a two-bit gap and a six-bit
@@ -173,8 +175,12 @@ fits in 1,023 bytes. Other layouts can use eight bytes per field with
 the total key and value byte count for sizing outgoing requests.
 
 Rows that fit the 95-byte value table still get a chance to share their
-values. When only the shorter offsets would save space, the writer also
-allows for sharing a last value of at least 16 bytes before choosing offsets.
+values. The writer also allows for sharing a last value of at least 16 bytes
+when this would make a row fit or cost less than the offsets. If the table
+is already in use, both the field names and the last value must match.
+For logfmt, when the values and lengths alone exceed even the eight-byte
+offset format, the writer keeps offsets. This leaves the table available
+for other files when a long final field prevents packing.
 
 **Recovery keeps only acknowledged decisions.** Native automatic joining
 uses the checkpoint's `.voices` file. Custom remembered join modes use
@@ -239,10 +245,11 @@ takes the original reference. Each additional sink needs one more reference.
 
 Cloud Logging and Elasticsearch with document IDs need the original end offset and a hash
 of the input timestamp to distinguish entries across restarts. The pipeline checks the selected
-destinations on each record. If any needs an ID, a 16-byte block after the fields holds
-the offset, hash and line count. Records spanning multiple lines also use this block
-for their line count, even when the offset is absent. Loki and OTLP estimate request
-sizes independently of the optional block.
+destinations on each record. If any needs an ID, a single line retaining its input timestamp
+stores just the four-byte offset when it fits. The encoder derives the hash from the record
+timestamp. Larger offsets, changed timestamps and multiline records use a 16-byte block
+after the fields for the offset, hash and line count. Multiline records keep this block
+even when the offset is absent. Loki and OTLP estimate request sizes independently of it.
 
 On reload, a replacement sink may need IDs for records queued without file positions.
 The offset in the acknowledgement ring marks a safe checkpoint and can be the same
@@ -257,8 +264,9 @@ stores the size of everything after the message. At 255 bytes or more, a four-by
 size immediately after the message includes its own length. The queue can therefore
 account for a record without walking its fields or consulting the current routes.
 
-**Small records from busy files can share an allocation.** A single Loki owner
-can pack records up to 240 bytes into 2,024-byte pages. A source may open a
+**Small records from busy files can share an allocation.** Records routed to
+a single Loki sink and packed logfmt records on any route can share 2,024-byte
+pages when each record fits in 240 bytes. A source may open a
 page at 32 references. If the last burst grew the acknowledgement ring to at
 least 128 slots, four references suffice until the ring shrinks again. A page
 with space left can accept more records even as the queue drains.
@@ -270,8 +278,11 @@ holds up to 1,024 pages. It stops opening pages once more than 64 KiB lies
 outside live, aligned slots, including gaps left by released records. Separate
 allocations do not increase that budget.
 
-**Queued records can share field names, values and message prefixes.** Each pipeline can hold
-two tables, one for compact logfmt and one for other records. Each holds up to 512 bytes
+**Queued records can share field names, values and message prefixes.** Each pipeline allocates
+up to three tables on demand. Logfmt and the fixed four-field Spring layout
+each have their own table. Other records use the general table. This lets a Spring
+batch share repeated fields even while another file's queued JSON records are
+using the general table. Each holds up to 512 bytes
 of length-prefixed names. Records with at least two plain keys and
 one-byte field lengths can use the table through their source. The source holds one pointer
 and counts its queued records using the table. The table counts those sources. The first
@@ -323,8 +334,9 @@ both parts into the same protobuf string. It uses the complete length when sizin
 the push. If a replacement sink takes over queued or in-flight records on reload,
 it gets contiguous messages again.
 
-For a single Loki destination, a logfmt line of at least 128 bytes with 2 to 32
-pairs can store just the values, their lengths, the line length and a quote mask.
+A logfmt line of at least 128 bytes with 2 to 32 pairs can store just the
+values, their lengths, the line length and a quote mask. All destinations can
+read the same packed record, including after a sink replacement.
 Each key and value together must fit in 123 bytes. The writer
 first verifies that the keys, separators and values reconstruct the exact message.
 Repeated columns can occupy free slots when they save at least 64 bytes together.
@@ -333,12 +345,20 @@ column from future comparisons. With verified field positions another slot can h
 the lengths, column references and quote mask, even when every value changes.
 A one-byte index then replaces those per-record tags. A four-byte word holds both
 the line length and the total size of the keys and values for request sizing.
-Queued records keep using their original slots
-through layout changes and sink replacement.
+Queued records keep their original slots through layout changes.
+
+Elasticsearch, Cloud Logging, OTLP and stdout restore one line at a time in a
+4,064-byte buffer. The bound includes the equals signs, quotes and separators.
+Within a network batch, another record with the same immutable tag row can
+reuse the line by replacing just the inline values. OTLP uses the full line
+for UTF-8 validation and the original field sizes to estimate request space.
 
 The table remains valid through configuration changes and pipeline shutdown until the last
 record releases it. Live record bytes count the table once while in use. Queues charge each
-record for its own storage. Loki and OTLP include the full names and values when sizing requests.
+record for its own storage. For packed logfmt, Elasticsearch, Cloud Logging
+and OTLP count at least the header and restored line against the active batch
+limit. This keeps small references to repeated columns from creating large
+request buffers. Loki and OTLP include the full names and values when sizing requests.
 The table also records which key lengths occur, modulo 16. Loki can skip a search for label
 fields when no length matches. Any overlap still requires comparing the names.
 

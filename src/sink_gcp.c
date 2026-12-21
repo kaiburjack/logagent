@@ -165,11 +165,6 @@ typedef struct {
     metric *m_cut;
 } gcp_sink;
 
-static size_t msg_sent(const gcp_sink *gs, const record *r)
-{
-    return gs->fit.cut ? utf8_cut(r->msg, r->msg_len, gs->fit.msg_len) : r->msg_len;
-}
-
 static bool is_grpc(const gcp_sink *gs)
 {
     return gs->transport == GCP_TRANSPORT_GRPC;
@@ -770,7 +765,8 @@ static bool name_already_sent(const record *r, field_mask consumed, unsigned idx
     return false;
 }
 
-static int encode_payload(gcp_sink *gs, buf *b, const record *r, field_mask consumed)
+static int encode_payload(gcp_sink *gs, buf *b, const record *r, record_text msg,
+                          field_mask consumed)
 {
     record_field_iter it;
     log_field         f;
@@ -789,7 +785,7 @@ static int encode_payload(gcp_sink *gs, buf *b, const record *r, field_mask cons
                                : sizeof("\"textPayload\":") - 1);
     if (!left) {
         if (buf_puts_lit(b, "\"textPayload\":") != 0 ||
-            put_json_str(b, r->msg, msg_sent(gs, r)) != 0)
+            put_json_str(b, msg.p, msg.len) != 0)
             return -1;
         gs->msg_enc = b->len - at;
         return 0;
@@ -797,7 +793,7 @@ static int encode_payload(gcp_sink *gs, buf *b, const record *r, field_mask cons
 
     if (buf_puts_lit(b, "\"jsonPayload\":{\"message\":") != 0)
         return -1;
-    if (put_json_str(b, r->msg, msg_sent(gs, r)) != 0)
+    if (put_json_str(b, msg.p, msg.len) != 0)
         return -1;
     gs->msg_enc = b->len - at;
 
@@ -1095,7 +1091,8 @@ static int encode_labels_pb(gcp_sink *gs, buf *b, const record *r, field_mask ma
     return 0;
 }
 
-static int encode_payload_pb(gcp_sink *gs, buf *b, const record *r, field_mask consumed)
+static int encode_payload_pb(gcp_sink *gs, buf *b, const record *r, record_text msg,
+                             field_mask consumed)
 {
     record_field_iter it;
     log_field         f;
@@ -1112,7 +1109,7 @@ static int encode_payload_pb(gcp_sink *gs, buf *b, const record *r, field_mask c
 
     size_t at = b->len;
     if (!left) {
-        if (put_text_pb(b, PB_ENTRY_TEXT_PAYLOAD, r->msg, (uint32_t)msg_sent(gs, r)) != 0)
+        if (put_text_pb(b, PB_ENTRY_TEXT_PAYLOAD, msg.p, (uint32_t)msg.len) != 0)
             return -1;
         gs->msg_enc = b->len - at;
         return 0;
@@ -1122,7 +1119,7 @@ static int encode_payload_pb(gcp_sink *gs, buf *b, const record *r, field_mask c
     if (pb_begin_big(b, PB_ENTRY_JSON_PAYLOAD, &m) != 0)
         return -1;
     at = b->len;
-    if (encode_text_field_pb(b, "message", 7, r->msg, (uint32_t)msg_sent(gs, r)) != 0)
+    if (encode_text_field_pb(b, "message", 7, msg.p, (uint32_t)msg.len) != 0)
         return -1;
     gs->msg_enc = b->len - at;
 
@@ -1149,7 +1146,7 @@ static int encode_insert_id_pb(gcp_sink *gs, buf *b, const record *r)
     return put_text_pb(b, PB_ENTRY_INSERT_ID, id, (uint32_t)n);
 }
 
-static int encode_entry_pb(gcp_sink *gs, buf *b, const record *r)
+static int encode_entry_pb(gcp_sink *gs, buf *b, const record *r, record_text msg)
 {
     size_t m;
     if (pb_begin_big(b, PB_WRITE_ENTRIES, &m) != 0)
@@ -1187,7 +1184,7 @@ static int encode_entry_pb(gcp_sink *gs, buf *b, const record *r)
     if (encode_labels_pb(gs, b, r, labelled, &sp) != 0)
         return -1;
 
-    if (encode_payload_pb(gs, b, r, elsewhere) != 0)
+    if (encode_payload_pb(gs, b, r, msg, elsewhere) != 0)
         return -1;
     return pb_end_big(b, m);
 }
@@ -1314,7 +1311,7 @@ static bool entry_prefix(gcp_sink *gs, buf *b, const record *r)
     return to == from || buf_append(b, gs->id_memo.p + from, to - from) == 0;
 }
 
-static int encode_entry(gcp_sink *gs, buf *b, const record *r)
+static int encode_entry(gcp_sink *gs, buf *b, const record *r, record_text msg)
 {
     char ts[40];
 
@@ -1353,7 +1350,7 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r)
     if (encode_labels(gs, b, r, labelled, &sp) != 0)
         return -1;
 
-    if (buf_puts_lit(b, ",") != 0 || encode_payload(gs, b, r, elsewhere) != 0)
+    if (buf_puts_lit(b, ",") != 0 || encode_payload(gs, b, r, msg, elsewhere) != 0)
         return -1;
     return buf_puts_lit(b, "}");
 }
@@ -1442,14 +1439,16 @@ static bool encode_gave_up(gcp_sink *gs, uint32_t written, uint32_t from)
     return false;
 }
 
-static int encode_one(gcp_sink *gs, const record *r, bool first)
+static int encode_one(gcp_sink *gs, const record *r, record_text msg, bool first)
 {
     gs->entry_cuts = 0;
+    if (gs->fit.cut)
+        msg.len = utf8_cut(msg.p, msg.len, gs->fit.msg_len);
     if (is_grpc(gs))
-        return encode_entry_pb(gs, &gs->body, r);
+        return encode_entry_pb(gs, &gs->body, r, msg);
     if (!first && buf_puts_lit(&gs->body, ",") != 0)
         return -1;
-    return encode_entry(gs, &gs->body, r);
+    return encode_entry(gs, &gs->body, r, msg);
 }
 
 static uint32_t leave_out_largest(gcp_sink *gs, const record *r)
@@ -1472,14 +1471,15 @@ static uint32_t leave_out_largest(gcp_sink *gs, const record *r)
     return most;
 }
 
-static int fit_entry(gcp_sink *gs, const record *r, size_t before, bool first, size_t *entry_len)
+static int fit_entry(gcp_sink *gs, const record *r, record_text msg, size_t before, bool first,
+                     size_t *entry_len)
 {
     enum { ROUNDS = 8 };
     static constexpr size_t MARK = 128;
     size_t was = *entry_len;
     int    rc  = 0;
 
-    gs->fit = (gcp_fit){ .cut = true, .msg_len = r->msg_len };
+    gs->fit = (gcp_fit){ .cut = true, .msg_len = msg.len };
     for (int round = 0; round < ROUNDS && *entry_len > GCP_MAX_ENTRY; round++) {
         size_t over = *entry_len - GCP_MAX_ENTRY + MARK;
         if (!gs->fit.msg_len || gs->msg_enc <= over) {
@@ -1495,10 +1495,10 @@ static int fit_entry(gcp_sink *gs, const record *r, size_t before, bool first, s
             uint64_t share = gs->msg_enc > over
                                  ? (uint64_t)gs->fit.msg_len * (gs->msg_enc - over) / gs->msg_enc
                                  : 0;
-            gs->fit.msg_len = utf8_cut(r->msg, r->msg_len, (size_t)share);
+            gs->fit.msg_len = utf8_cut(msg.p, msg.len, (size_t)share);
         }
         gs->body.len = before;
-        if (encode_one(gs, r, first) != 0) {
+        if (encode_one(gs, r, msg, first) != 0) {
             rc = -1;
             break;
         }
@@ -1512,7 +1512,7 @@ static int fit_entry(gcp_sink *gs, const record *r, size_t before, bool first, s
                  gs->ns.base.name, sink_or_empty(r->src->pod.namespace_),
                  sink_or_empty(r->src->pod.pod), sink_or_empty(r->src->pod.container), was,
                  GCP_MAX_ENTRY,
-                 utf8_cut(r->msg, r->msg_len, gs->fit.msg_len), (size_t)r->msg_len,
+                 utf8_cut(msg.p, msg.len, gs->fit.msg_len), msg.len,
                  gs->fit.fields_out);
     }
     gs->fit = (gcp_fit){ 0 };
@@ -1533,6 +1533,8 @@ static bool encode_batch(gcp_sink *gs)
     if (!is_grpc(gs) && buf_puts_lit(&gs->body, ",\"entries\":[") != 0)
         return false;
 
+    record_line_cache cache;
+    cache.layout = nullptr;
     uint32_t written    = 0;
     uint32_t carry_from = gs->ns.rec_count;
     for (uint32_t i = 0; i < gs->ns.rec_count; i++) {
@@ -1544,13 +1546,15 @@ static bool encode_batch(gcp_sink *gs)
             break;
         }
 
-        if (encode_one(gs, gs->ns.recs[i], written == 0) != 0)
+        const record *r   = gs->ns.recs[i];
+        record_text   msg = record_message_view(r, &cache);
+        if (encode_one(gs, r, msg, written == 0) != 0)
             return encode_gave_up(gs, written, i);
 
         size_t entry_len = gs->body.len - before + gs->unsaid;
         int    fits      = entry_len <= GCP_MAX_ENTRY
                                ? 1
-                               : fit_entry(gs, gs->ns.recs[i], before, written == 0, &entry_len);
+                               : fit_entry(gs, r, msg, before, written == 0, &entry_len);
         if (fits < 0)
             return encode_gave_up(gs, written, i);
         if (!fits) {
@@ -1561,6 +1565,7 @@ static bool encode_batch(gcp_sink *gs)
                      sink_or_empty(gs->ns.recs[i]->src->pod.container), GCP_MAX_ENTRY);
             sink_dropped(&gs->ns.base, SINK_DROP_TOO_LARGE, 1);
             gs->body.len = before;
+            cache.layout = nullptr;
             record_release(gs->ns.recs[i]);
             continue;
         }
