@@ -4316,19 +4316,26 @@ file's empty buffers. A buffer holding half a line or an open multi-line group
 stays. The tailer's read buffer is freed after the same time with nothing
 read. The next record recreates them.
 
-**`malloc_trim()`.** `free()` returns memory to malloc, not to the kernel.
-glibc also raises its dynamic mmap threshold when a large mmap'd block is
-freed. The next batch buffer then comes from the `brk` heap, where `free()`
-cannot return it. So trimming the buffers alone leaves part of their memory as
-heap. `malloc_trim()` releases free pages inside the heap with
-`MADV_DONTNEED`, the only way to return them. It runs once a minute with the
-checkpoint GC, and right after a megabyte or more of held records drains. So
-the records a sink outage freed are returned within a second of the recovery,
-not at the next minute.
+**Returning memory to Linux.** In a glibc build, `free()` makes heap space
+available for reuse. The agent calls `malloc_trim(0)` on the first checkpoint
+tick at or after 60 seconds of housekeeping time. With the default five-second
+checkpoint interval this happens once a minute. The control plane also trims
+once a minute.
 
-Both are glibc behaviours. musl, which `make static` links against and the
-image ships, returns memory on its own, and `malloc_trim` is compiled out
-there. On the same drill it measures 2.8 MB at rest, against 4.9 for glibc.
+The agent makes an extra attempt when one checkpoint observes more than
+1 MiB of live record storage and a later checkpoint sees less than 64 KiB.
+These extra attempts are at least 30 seconds apart. A short burst between
+checkpoints can miss this trigger entirely.
+
+Trimming can return whole free pages to Linux. Live allocations can keep
+partially occupied pages resident. The heap's free blocks can still include
+pages Linux has reclaimed, so `logagent_heap_bytes{state="free"}` can stay
+high after RSS drops. The `releasable` series estimates space at the top of
+the heap and overlaps with `free`. Watch `logagent_resident_memory_bytes`
+for the same pod to see the effect on RSS.
+
+The static image uses musl, which returns memory on its own. It has neither
+these explicit trims nor glibc's heap gauges.
 
 ### Per-workload metrics do not scale to a busy node
 
