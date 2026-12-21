@@ -3097,11 +3097,15 @@ static void test_a_compressed_copys_position_stays_while_it_is_read(void)
     pump(&v);
     watcher_checkpoint(v.w);
 
+    v.linger_ms = 60000;
     env_crash_and_start(&v);
     v.hold = true;
     watcher_scan(v.w);
-    pump(&v);
+    pass(&v);
     CHECK_U64((uint64_t)count_message(&v, "late-3"), 2);
+    CHECK_U64((uint64_t)v.nheld, 3);
+    if (v.nheld)
+        CHECK(v.held[0].src->fd < 0);
     uint64_t abandoned = rendered_total("logagent_deleted_bytes_abandoned_total");
     watcher_checkpoint(v.w);
     struct stat gst;
@@ -3122,9 +3126,6 @@ static void test_a_compressed_copys_position_stays_while_it_is_read(void)
     CHECK_U64((uint64_t)count_message(&v, "late-3"), 3);
     CHECK_U64((uint64_t)count_message(&v, "old-5"), 1);
 
-    struct timespec pause = { .tv_nsec = 20 * 1000 * 1000 };
-    nanosleep(&pause, nullptr);
-    pump(&v);
     watcher_checkpoint(v.w);
     CHECK(!checkpoint_names_compressed(v.cp));
     int had = v.n;
@@ -3133,6 +3134,43 @@ static void test_a_compressed_copys_position_stays_while_it_is_read(void)
     pump(&v);
     CHECK_U64((uint64_t)v.n, (uint64_t)had);
 
+    env_done(&v);
+}
+
+static void test_a_closed_copy_keeps_its_last_line_in_order(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    v.hold  = true;
+    v.room  = 1;
+
+    char rotated[400], gz[420];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    snprintf(gz, sizeof(gz), "%s.gz", rotated);
+    append_raw(rotated, TS " stdout F first\n" TS " stdout P last-\n" TS " stdout F line");
+    compress_away(rotated);
+    record_position(&v, gz, 0);
+    append_raw(v.log, TS " stdout F current\n");
+    env_open(&v, false);
+    pass(&v);
+    CHECK_U64((uint64_t)v.n, 1);
+    CHECK_STR(v.msg[0], "first");
+    CHECK(v.nheld && v.held[0].src->fd < 0);
+
+    ack_held(&v);
+    watcher_checkpoint(v.w);
+    CHECK(checkpoint_names_compressed(v.cp));
+    watcher_scan(v.w);
+    v.room = 0;
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK_STR(v.msg[1], "last-line");
+    ack_held(&v);
+    v.hold = false;
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK_STR(v.msg[2], "current");
     env_done(&v);
 }
 
@@ -3170,6 +3208,7 @@ static void test_a_copy_is_not_a_deleted_log(void)
     watcher_scan(v.w);
     pump(&v);
     CHECK(v.n > 0 && count_message(&v, "late-100") == 0);
+    CHECK(v.nheld && v.held[0].src->fd >= 0 && v.held[0].src->wd < 0);
     uint64_t abandoned = rendered_total("logagent_deleted_bytes_abandoned_total");
     watcher_checkpoint(v.w);
     watcher_sample_gauges(v.w);
@@ -3182,6 +3221,8 @@ static void test_a_copy_is_not_a_deleted_log(void)
     }
     CHECK_U64((uint64_t)count_message(&v, "late-1"), 1);
     CHECK_U64((uint64_t)count_message(&v, "late-100"), 1);
+    watcher_sample_gauges(v.w);
+    CHECK_U64(rendered_total("logagent_files_held_after_rotation"), 0);
     env_done(&v);
 }
 
@@ -6836,6 +6877,8 @@ void suite_watcher(void)
              test_a_deleted_files_position_goes_once_it_is_delivered);
     test_run("watcher/a-compressed-copys-position-stays-while-it-is-read",
              test_a_compressed_copys_position_stays_while_it_is_read);
+    test_run("watcher/a-closed-copy-keeps-its-last-line-in-order",
+             test_a_closed_copy_keeps_its_last_line_in_order);
     test_run("watcher/a-copy-is-not-a-deleted-log", test_a_copy_is_not_a_deleted_log);
     test_run("watcher/a-copy-that-cannot-be-read-is-read-again",
              test_a_copy_that_cannot_be_read_is_read_again);

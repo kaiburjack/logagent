@@ -1058,6 +1058,7 @@ static copy_is is_copy_of(const cp_entry *e, const char *path, bool exact, struc
         is        = false;
         void *map = mmap(nullptr, (size_t)st->st_size, PROT_READ, MAP_PRIVATE, fd, 0);
         if (map != MAP_FAILED) {
+            (void)madvise(map, (size_t)st->st_size, MADV_SEQUENTIAL);
             copy_look l = { .e = e, .need = e->guard_at };
             gunzip(map, (size_t)st->st_size, look_at, &l, nullptr);
             is = l.at >= e->guard_at && guard_hash(l.guard, e->guard_len) == e->guard_hash &&

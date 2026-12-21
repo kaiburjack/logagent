@@ -5922,7 +5922,7 @@
     {
       "type": "timeseries",
       "title": "Positions and inotify watches held",
-      "description": "What the agents selected hold for the files they read.\n\n`positions` -- one for each file being read, and for each file read before that is remembered so that it is not read again. It follows the containers on the nodes.\n\n`inotify watches` -- one for each directory of pod logs and one for each file being read. The kernel's limit, `fs.inotify.max_user_watches`, is on all of a user's processes together, so the dashed line, the agent that holds the most, is the one to hold against it; \"could not watch\" in *File problems* is that limit reached.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "description": "What the agents selected hold for the files they read.\n\n`positions` -- one for each file being read, and for each file read before that is remembered so that it is not read again. It follows the containers on the nodes.\n\n`inotify watches` -- the agent watches each pod log directory and each log it reads, except private decompressed copies. The kernel's limit, `fs.inotify.max_user_watches`, is on all of a user's processes together, so the dashed line, the agent that holds the most, is the one to hold against it; \"could not watch\" in *File problems* is that limit reached.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

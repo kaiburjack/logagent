@@ -53,6 +53,11 @@ of one. At each rotation, the kubelet compresses the previous rotation and delet
 A copy that was read keeps a mark among the positions while it is on the node. So at startup, a
 copy that no entry names was written while the agent was down, and is read from its first byte.
 A copy is decompressed into an unlinked file beside the positions and read from there.
+The checkpoint probe and decoder each walk the archive forward. Both mark their
+mapping with `MADV_SEQUENTIAL` so Linux can reclaim pages as the reader moves on.
+The private decoded file has no writer once reading starts. The agent skips the
+inotify watch and closes it at EOF, keeping the source and its position until
+buffered lines and outstanding acknowledgements have cleared.
 
 **A container's files go out in the order they were written.** A container writes one `N.log` per
 instance, plus that instance's rotations. A destination that keys streams on the workload sees

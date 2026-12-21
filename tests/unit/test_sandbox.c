@@ -7,6 +7,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -107,6 +108,7 @@ static void test_filter_verdicts(void)
     const uint32_t process = sandbox_relaxed() ? RET_ALLOW : RET_EPERM;
 
     CHECK_U64(verdict(SYS_read, 0), RET_ALLOW);
+    CHECK_U64(verdict(SYS_madvise, MADV_SEQUENTIAL), RET_ALLOW);
     CHECK_U64(verdict(SYS_openat, 0), RET_ALLOW);
     CHECK_U64(verdict(SYS_epoll_pwait, 0), RET_ALLOW);
     CHECK_U64(verdict(SYS_connect, 0), RET_ALLOW);

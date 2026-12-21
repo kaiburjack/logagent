@@ -45,6 +45,16 @@ typedef struct {
 
 static void refill(inf *s)
 {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (s->bitcnt <= 56 && s->n - s->pos >= 8) {
+        unsigned bytes = (64 - s->bitcnt) / 8;
+        uint64_t word  = load_u64(s->in + s->pos);
+        s->bitbuf |= (word & (UINT64_MAX >> (64 - 8 * bytes))) << s->bitcnt;
+        s->pos += bytes;
+        s->bitcnt += 8 * bytes;
+        return;
+    }
+#endif
     while (s->bitcnt <= 56 && s->pos < s->n) {
         s->bitbuf |= (uint64_t)s->in[s->pos++] << s->bitcnt;
         s->bitcnt += 8;

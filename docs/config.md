@@ -495,7 +495,9 @@ rest from the copy. A file it still has open, or has lines of that a sink has no
 read through what it holds. Its copy is left alone until a start needs it.
 
 The copy is decompressed into a file in the positions' directory (`checkpoint.path`), unlinked
-at once. It takes the plain file's disk space while read, and none after. Copies being read
+at once. It takes the plain file's disk space while read, and none after. No writer can append
+to this private file, so the agent closes it at EOF without waiting for `input.rotated_linger`.
+The next log still waits for the sinks to acknowledge the last records. Copies being read
 plus deleted files held open stay within `input.max_deleted_bytes`. Past it, a copy waits on
 the node, compressed, until another is done. One copy is always read, whatever its size, and
 the container's later files are not held back for a waiting one. A copy that cannot be
@@ -3952,7 +3954,8 @@ lines stay in their files. The queue is bounded by
 `fs.inotify.max_queued_events` (16,384 by default). After an overflow the agent
 looks at every file: correct, but not cheap. `logagent_inotify_overflows_total`
 counts overflows. `logagent_inotify_watches` counts the agent's watches, one
-per directory of pod logs and one per file being read. The limit is
+per directory of pod logs and one per log being read. The agent skips
+watches on private decompressed copies. The limit is
 `fs.inotify.max_user_watches`, shared by all of a user's processes.
 
 ### One container on its own
@@ -4347,6 +4350,9 @@ contributes to the latter. Both appear in *Memory, as Kubernetes sees it*.
 After an agent reads a backlog, Linux can keep file pages active even
 after the agent closes the files. Heap trimming cannot evict them. Linux
 manages these pages according to access patterns and memory pressure.
+For compressed rotations the agent tells Linux it reads the archive
+sequentially. This can keep a one-time read out of the active file cache
+while leaving the pages available to other readers.
 The gauges read zero where the corresponding cgroup counters are unavailable.
 
 ### Per-workload metrics do not scale to a busy node

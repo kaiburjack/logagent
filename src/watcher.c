@@ -833,19 +833,22 @@ static int open_found(watcher *w, const char *path, const struct stat *st, struc
     return fd;
 }
 
+typedef enum { CURRENT_LOG, ROTATED_LOG, DECODED_COPY } log_kind;
+
 static source *start_on(watcher *w, const char *path, const struct stat *st, int fd,
                         uint64_t birth, uint64_t size, uint64_t offset, bool recorded,
-                        bool rotated, bool undefer)
+                        log_kind kind, bool undefer)
 {
     source *src = source_new(path, st->st_dev, st->st_ino, w->cfg.inflight_per_file);
     if (!src) {
         close(fd);
         return nullptr;
     }
-    src->fd       = fd;
-    src->seen     = true;
-    src->birth_ns = birth;
-    if (rotated)
+    src->fd         = fd;
+    src->seen       = true;
+    src->birth_ns   = birth;
+    src->compressed = kind == DECODED_COPY;
+    if (kind != CURRENT_LOG)
         adopt_identity_of_the_log_it_was(src, path);
     warn_if_unidentified(src);
     if (undefer)
@@ -859,7 +862,8 @@ static source *start_on(watcher *w, const char *path, const struct stat *st, int
         source_release(src);
         return nullptr;
     }
-    src->wd = add_watch(w, src->path, src);
+    if (!src->compressed)
+        src->wd = add_watch(w, src->path, src);
     metric_inc(w->m.files_discovered);
     return src;
 }
@@ -871,7 +875,7 @@ static source *start_source(watcher *w, const char *path, const struct stat *st,
     int         fd = open_found(w, path, st, &opened, true, failed);
     return fd < 0 ? nullptr
                   : start_on(w, path, st, fd, file_birth_ns(fd), (uint64_t)opened.st_size, offset,
-                             recorded, rotated, true);
+                             recorded, rotated ? ROTATED_LOG : CURRENT_LOG, true);
 }
 
 static void retire(source *src, bool exclude, uint64_t now)
@@ -1342,7 +1346,7 @@ static bool rotated_waits(watcher *w, const char *path, const struct stat *st,
     int         fd  = open_found(w, path, st, &opened, false, &failed);
     source     *src = fd < 0 ? nullptr
                              : start_on(w, path, st, fd, file_birth_ns(fd),
-                                        (uint64_t)opened.st_size, offset, named, true, false);
+                                        (uint64_t)opened.st_size, offset, named, ROTATED_LOG, false);
     if (!src)
         return false;
     retire(src, false, now_mono_ms());
@@ -1468,7 +1472,8 @@ static int decompressed_copy(watcher *w, int gz, const struct stat *st, const ch
         close(fd);
         return -1;
     }
-    decompressing d  = { .fd = fd };
+    (void)madvise(map, (size_t)st->st_size, MADV_SEQUENTIAL);
+    decompressing d   = { .fd = fd };
     gunzip_status st_ = gunzip(map, (size_t)st->st_size, write_decompressed, &d, nullptr);
     munmap(map, (size_t)st->st_size);
     if (d.err) {
@@ -1621,10 +1626,9 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
         return;
     }
 
-    source *src = start_on(w, path, st, fd, born, size, offset, true, true, false);
+    source *src = start_on(w, path, st, fd, born, size, offset, true, DECODED_COPY, false);
     if (!src)
         return;
-    src->compressed = true;
     retire(src, false, now_mono_ms());
     offset       = src->read_offset;
     uint64_t end = stopped ? owed.until : size;
@@ -2559,8 +2563,11 @@ static void reap(watcher *w)
             tailer_flush_eof(&w->t, src);
         say_end(w, src, now);
 
-        bool quiet = src->excluded || (src->eof && !src->maybe_more &&
-                                       now - src->idle_since_ms >= w->cfg.rotated_linger_ms);
+        bool copy_done = src->compressed && !src->read_failed && stat_ok &&
+                         (uint64_t)st.st_size == src->read_offset;
+        bool quiet = src->excluded ||
+                     (src->eof && !src->maybe_more &&
+                      (copy_done || now - src->idle_since_ms >= w->cfg.rotated_linger_ms));
 
         if ((src->retired || src->finished) && quiet && src->fd >= 0) {
             uint64_t unread = src->read_failed && stat_ok && !src->excluded
@@ -2872,8 +2879,8 @@ watcher *watcher_new(evloop *loop, const watcher_config *cfg, checkpoint *cp, ta
               "keeps rising means the queue (fs.inotify.max_queued_events) is too short for what "
               "the node writes.");
     w->m.inotify_watches = plain("logagent_inotify_watches", METRIC_GAUGE,
-                                 "inotify watches held: one for each directory of pod logs and "
-                                 "one for each file being read. The kernel's limit, "
+                                 "The agent watches each pod log directory and each log it "
+                                 "reads, except private decompressed copies. The kernel's limit, "
                                  "fs.inotify.max_user_watches, is on all of a user's processes "
                                  "together.");
     labelled(w->m.open_errors,

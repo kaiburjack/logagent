@@ -1243,6 +1243,35 @@ Escaped values that require decoding still use the original line.
 The Loki-only control (`queued.py --dev`) held 10,804,324 live record
 bytes in both versions. These are isolated replay results.
 
+### Catching up on compressed rotations
+
+On arm64 Linux 6.12 in a dedicated Podman container, compare the glibc
+build at `6dbf115` with the sequential archive reader. Use `spring_log`
+from `drills/loki-cpu.py` to generate 900,000 CRI lines, split into three
+300,000-line gzip files at level 6 under one container's rotated names.
+For each start, reset the positions file to `logagent-positions 2 copies`,
+sync and evict just the three test archives with `POSIX_FADV_DONTNEED`,
+and check with `mincore` that their pages are cold. Send the agent's stdout
+to a pipe. All 900,000 output lines matched byte for byte across runs.
+
+After warming both executables, alternate the order of the builds over
+six pairs. The table shows median changes from the pre-start cgroup v2
+counters, sampled every 5 ms and again 150 ms after the last line.
+
+| Memory added (MiB) | Before | After |
+|---|---:|---:|
+| Peak active file cache | 9.78 | 0.00 |
+| Peak working set | 16.66 | 4.83 |
+| Peak file cache, including temporary files | 197.65 | 197.65 |
+| File cache at the post-delivery check | 197.65 | 9.79 |
+
+The decoded files still take space while being read. Closing each at EOF
+released 187.87 MiB before the normal rotation linger expired. The archive
+pages remained cached and inactive on this kernel. The sequential hint
+leaves eviction to Linux. Agent CPU time through shutdown was essentially
+unchanged at 299 and 298 ms. These measurements cover a cold restart
+with stdout as the only sink.
+
 ## experiments/
 
 Changes measured but not taken, each with what it is waiting on.

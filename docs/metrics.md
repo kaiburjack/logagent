@@ -49,7 +49,7 @@ counter restarts at zero with the process.
 | `logagent_files_unrouted` | gauge |  | Files not read because the rules discard every record they could produce. |
 | `logagent_inotify_events_total` | counter |  | inotify events processed. |
 | `logagent_inotify_overflows_total` | counter |  | Times the kernel's inotify event queue was full and dropped events. The agent then checks every file again, so nothing is missed, only read later. A count that keeps rising means the queue (fs.inotify.max_queued_events) is too short for what the node writes. |
-| `logagent_inotify_watches` | gauge |  | inotify watches held: one for each directory of pod logs and one for each file being read. The kernel's limit, fs.inotify.max_user_watches, is on all of a user's processes together. |
+| `logagent_inotify_watches` | gauge |  | The agent watches each pod log directory and each log it reads, except private decompressed copies. The kernel's limit, fs.inotify.max_user_watches, is on all of a user's processes together. |
 | `logagent_lines_malformed_total` | counter | *workload* | Lines that did not parse as the CRI log format. |
 | `logagent_lines_read_total` | counter | *workload* | Log lines read from container log files. |
 | `logagent_multiline_cut_total` | counter | *workload* | Joined groups closed by a size, line or time limit rather than by the next entry starting. |
