@@ -3602,6 +3602,10 @@ static void test_a_scan_waits_for_a_copy_it_cannot_match(void)
 
     v.cp = checkpoint_open(v.positions);
     CHECK(v.cp != nullptr);
+    if (!v.cp) {
+        env_done(&v);
+        return;
+    }
     uint64_t before = memstat_failed();
     memstat_fail_size(64 * 1024);
     checkpoint_gc(v.cp, v.pods);
@@ -3615,6 +3619,10 @@ static void test_a_scan_waits_for_a_copy_it_cannot_match(void)
     memstat_fail_size(0);
     CHECK(v.w != nullptr);
     CHECK_U64(memstat_failed() - before, 2);
+    if (!v.w) {
+        env_done(&v);
+        return;
+    }
     CHECK_U64(watcher_source_count(v.w), 0);
     watcher_scan(v.w);
     pump(&v);

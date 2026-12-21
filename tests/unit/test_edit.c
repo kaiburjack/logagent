@@ -791,6 +791,39 @@ static void test_refused(void)
     refused(many, "write a second rule");
 }
 
+static void test_action_storage(void)
+{
+    buf yaml = BUF_INIT;
+    CHECK(buf_puts(&yaml, "edit:\n") == 0);
+    for (unsigned i = 0; i < EDIT_MAX_RULES; i++)
+        CHECK(buf_printf(&yaml, "  - remove: [a%u]\n", i) == 0);
+    CHECK(buf_putc(&yaml, '\0') == 0);
+    must_load(yaml.p);
+    buf_free(&yaml);
+    if (!g_cfg)
+        return;
+    CHECK_U64(g_cfg->edit.count, EDIT_MAX_RULES);
+    size_t kept = arena_bytes(&g_cfg->arena);
+    if (kept > 1024 * 1024)
+        test_failf(__FILE__, __LINE__, "one action per rule retained %zu bytes", kept);
+    const edit_rule *last = &g_cfg->edit.rules[EDIT_MAX_RULES - 1];
+    CHECK_U64(last->act_count, 1);
+    CHECK_MEM(last->acts[0].key, last->acts[0].n, "a1023");
+
+    CHECK(buf_puts(&yaml, "edit:\n  - remove: [") == 0);
+    for (unsigned i = 0; i < EDIT_MAX_ACTS - 3; i++)
+        CHECK(buf_printf(&yaml, "%sa%u", i ? ", " : "", i) == 0);
+    CHECK(buf_puts(&yaml, "]\n    rename: {b: c}\n    set: {d: e}\n    severity: warn\n") == 0);
+    CHECK(buf_putc(&yaml, '\0') == 0);
+    must_load(yaml.p);
+    buf_free(&yaml);
+    if (!g_cfg)
+        return;
+    const edit_rule *full = &g_cfg->edit.rules[0];
+    CHECK_U64(full->act_count, EDIT_MAX_ACTS);
+    CHECK(full->acts[EDIT_MAX_ACTS - 1].op == EDIT_SEVERITY);
+}
+
 static void test_rules_that_cannot_do_what_they_say(void)
 {
     refused("edit:\n  - rename: { lvl: level }\n", "parse.json.severity_keys");
@@ -3382,6 +3415,7 @@ static void test_patterns_take_the_names_they_match(void)
 void suite_edit(void)
 {
     test_run("edit/remove-rename-set", test_remove_rename_set);
+    test_run("edit/action-storage", test_action_storage);
     test_run("edit/one-field-a-key", test_one_field_a_key);
     test_run("edit/order", test_order);
     test_run("edit/a-rule-sees-the-rules-before-it", test_a_rule_sees_the_rules_before_it);

@@ -1084,6 +1084,53 @@ static bool head_has(const sink *s, const char *key, const char *val)
     return false;
 }
 
+static void test_idle_pipeline_releases_scratch(void)
+{
+    rig r;
+    if (!rig_up(&r, "redact: {keys: [token]}\n", nullptr))
+        return;
+    sink out = { 0 };
+    CHECK(sink_init(&out, "stdout", &keeps, 8, 1u << 20));
+    sink *sinks[] = { &out };
+    pipeline_configure(r.pipe, r.cfg, sinks, 1);
+    source *src = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 8);
+    CHECK(src != nullptr);
+    if (src) {
+        static const char line[] = "{\"msg\":\"token=secret\",\"data\":{\"n\":1}}";
+        CHECK(emit_line(r.pipe, src, 10, line));
+        pipeline_rest(r.pipe);
+        pipeline_rest(r.pipe);
+        CHECK(emit_line(r.pipe, src, 20, line));
+
+        memstat_counts before, after;
+        memstat_read(&before);
+        pipeline_rest(r.pipe);
+        pipeline_rest(r.pipe);
+        memstat_read(&after);
+        CHECK_U64(after.frees, before.frees);
+        pipeline_rest(r.pipe);
+        memstat_read(&after);
+        if (memstat_counting())
+            CHECK(after.frees >= before.frees + 3);
+
+        CHECK(emit_line(r.pipe, src, 30, line));
+        for (unsigned i = 1; i <= 3; i++) {
+            CHECK(head_has(&out, "data", "{\"n\":1}"));
+            record *rec = rqueue_pop(&out.q);
+            if (!rec)
+                break;
+            record_line_cache cache = { 0 };
+            record_text msg = record_message_view(rec, &cache);
+            CHECK_MEM(msg.p, msg.len, "token=" REDACT_MASK);
+            record_release(rec);
+            CHECK_U64(src->safe_offset, i * 10);
+        }
+        source_release(src);
+    }
+    sink_destroy(&out);
+    rig_down(&r);
+}
+
 static void test_termination_retries_reuse_redaction_scratch(void)
 {
     rig r;
@@ -2153,6 +2200,7 @@ void suite_matching(void)
     test_run("matching/restored-time-field-key-limit", test_restored_time_field_key_limit);
     test_run("matching/rejected-entries-keep-preference",
              test_rejected_entries_keep_parser_preference);
+    test_run("matching/idle-pipeline-releases-scratch", test_idle_pipeline_releases_scratch);
     test_run("matching/termination-retries-reuse-redaction-scratch",
              test_termination_retries_reuse_redaction_scratch);
     test_run("matching/text-for-meta-honors-labels", test_text_for_meta_honors_labels);

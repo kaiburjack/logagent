@@ -2304,31 +2304,32 @@ static bool edit_name_ok(const char *s)
     return true;
 }
 
-static bool edit_step(binder *b, int line, const char *path, edit_rule *r, cond_insn step)
+typedef struct {
+    cond_insn acts[EDIT_MAX_ACTS];
+    uint16_t  count;
+} edit_steps;
+
+static bool edit_step(binder *b, int line, const char *path, edit_steps *steps, cond_insn step)
 {
-    if (r->act_count == EDIT_MAX_ACTS) {
+    if (steps->count == EDIT_MAX_ACTS) {
         berr(b, line, "%s removes, renames and sets more than %u fields; write a second rule",
              path, EDIT_MAX_ACTS);
         return false;
     }
-    r->acts[r->act_count++] = step;
+    steps->acts[steps->count++] = step;
     return true;
 }
 
-static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_rule *r)
+static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_rule *out)
 {
-    arena *a = &b->c->arena;
-    char   sub[96];
+    arena     *a = &b->c->arena;
+    char       sub[96];
+    edit_steps steps = { 0 };
 
     snprintf(sub, sizeof(sub), "%s.match", path);
-    if (!bind_match(b, item, "match", sub, &r->match))
+    if (!bind_match(b, item, "match", sub, &out->match))
         return false;
-    r->line = item->line;
-    r->acts = arena_calloc(a, EDIT_MAX_ACTS * sizeof(*r->acts));
-    if (!r->acts) {
-        berr(b, item->line, "out of memory");
-        return false;
-    }
+    out->line = item->line;
 
     yaml_node *remove = yaml_map_get(item, "remove");
     yaml_node *rename = yaml_map_get(item, "rename");
@@ -2374,7 +2375,7 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
                                                 .key = g->head,
                                                 .n   = (uint16_t)g->head_len }
                                  : (cond_insn){ .op = EDIT_REMOVE_GLOB, .arg = g };
-            if (!edit_step(b, remove->line, path, r, step))
+            if (!edit_step(b, remove->line, path, &steps, step))
                 return false;
         }
     }
@@ -2405,8 +2406,8 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
                 return false;
             }
             const char *was = e->key;
-            for (uint16_t k = r->act_count; k-- > 0;) {
-                const cond_insn *up = &r->acts[k];
+            for (uint16_t k = steps.count; k-- > 0;) {
+                const cond_insn *up = &steps.acts[k];
                 if (up->op != EDIT_RENAME)
                     break;
                 const edit_text *named = up->arg;
@@ -2426,7 +2427,7 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
                 return false;
             }
             *t = (edit_text){ .s = to, .len = (uint32_t)strlen(to) };
-            if (!edit_step(b, e->line, path, r,
+            if (!edit_step(b, e->line, path, &steps,
                            (cond_insn){ .op    = EDIT_RENAME,
                                         .key   = e->key,
                                         .n     = (uint16_t)strlen(e->key),
@@ -2468,7 +2469,7 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
             }
             *t           = (edit_text){ .s = val, .len = (uint32_t)strlen(val) };
             size_t n     = strlen(e->key);
-            if (!edit_step(b, e->line, path, r,
+            if (!edit_step(b, e->line, path, &steps,
                            (cond_insn){ .op    = EDIT_SET,
                                         .key   = e->key,
                                         .n     = (uint16_t)n,
@@ -2490,18 +2491,26 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
                  v->kind == YAML_SCALAR ? v->u.scalar.s : "");
             return false;
         }
-        if (!edit_step(b, v->line, path, r,
+        if (!edit_step(b, v->line, path, &steps,
                        (cond_insn){ .op    = EDIT_SEVERITY,
                                     .n     = (uint16_t)to,
                                     .flags = unset ? EDIT_F_UNSET : 0 }))
             return false;
     }
 
-    if (r->act_count == 0) {
+    if (steps.count == 0) {
         berr(b, item->line, "%s does nothing: its remove, rename and set are all empty", path);
         return false;
     }
-    if (!edit_rule_ready(r, a)) {
+    size_t bytes = steps.count * sizeof(*out->acts);
+    out->acts = arena_alloc(a, bytes);
+    if (!out->acts) {
+        berr(b, item->line, "out of memory");
+        return false;
+    }
+    memcpy(out->acts, steps.acts, bytes);
+    out->act_count = steps.count;
+    if (!edit_rule_ready(out, a)) {
         berr(b, item->line, "out of memory");
         return false;
     }

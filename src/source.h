@@ -31,6 +31,12 @@ static constexpr uint64_t INFLIGHT_OFFSET = (UINT64_C(1) << 62) - 1;
 
 typedef struct source source;
 
+typedef enum : uint8_t {
+    RING_DELTA16,
+    RING_OFFSET32,
+    RING_OFFSET64,
+} source_ring_kind;
+
 static constexpr unsigned SOURCE_SERIES_TAILER   = 8;
 static constexpr unsigned SOURCE_SERIES_PIPELINE = 48;
 static constexpr unsigned SOURCE_SERIES          = SOURCE_SERIES_TAILER + SOURCE_SERIES_PIPELINE;
@@ -142,15 +148,14 @@ struct source {
     bool     awaiting_rules;
     bool     forget_position;
     bool     revive;
+    bool     drain_capped;
+    bool     skipping;
+    bool     pending_open; // The buffered bytes have already been checked for a newline.
     uint64_t revive_at;
     uint64_t stop_at;
     uint64_t drain_to;
-    bool     drain_capped;
 
-    buf  pending;
-    bool skipping;
-    bool pending_open; // The buffered bytes have already been checked for a newline.
-
+    buf        pending;
     buf        partial[2];
     uint64_t   partial_ts_ns[2];
     uint64_t   partial_start[2];
@@ -199,15 +204,16 @@ struct source {
     uint32_t ml_doc_gen;
     uint32_t ml_meta_gen;
 
-    uint32_t       seq_users;
-    uint64_t       seq_base;
-    void          *ring;
-    uint32_t       ring_cap;
-    uint32_t       ring_max;
-    uint32_t       ring_hw;
-    bool           ring_rested;
-    bool           ring_wide;
-    uint64_t       ring_spill;
+    uint32_t         seq_users;
+    uint64_t         seq_base;
+    void            *ring;
+    uint32_t         ring_cap;
+    uint32_t         ring_max;
+    uint32_t         ring_hw;
+    bool             ring_rested;
+    source_ring_kind ring_kind;
+    uint64_t         ring_last;
+    uint64_t         ring_spill;
 
     uint64_t       line_bytes;
     uint64_t       line_count;

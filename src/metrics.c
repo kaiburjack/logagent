@@ -317,42 +317,26 @@ metric *metrics_seriesv(metric_family *family, const char *const *label_values,
 
 static int append_escaped(buf *out, const char *s, bool escape_quote)
 {
-    const char *end = s + strlen(s);
-    for (const char *p = s; *p; p++) {
-        switch (*p) {
-        case '\\':
-            if (buf_puts(out, "\\\\") != 0)
-                return -1;
-            break;
-        case '\n':
-            if (buf_puts(out, "\\n") != 0)
-                return -1;
-            break;
-        case '"':
-            if (escape_quote) {
-                if (buf_puts(out, "\\\"") != 0)
-                    return -1;
-                break;
+    const char *p = s, *end = s + strlen(s);
+    for (; p < end; p++) {
+        if ((unsigned char)*p >= 0x80) {
+            size_t n = utf8_seq_len((const unsigned char *)p, (size_t)(end - p));
+            if (n) {
+                p += n - 1;
+                continue;
             }
-            [[fallthrough]];
-        default:
-            if ((unsigned char)*p >= 0x80) {
-                size_t n = utf8_seq_len((const unsigned char *)p, (size_t)(end - p));
-                if (n == 0) {
-                    if (buf_puts(out, "\xef\xbf\xbd") != 0)
-                        return -1;
-                } else {
-                    if (buf_append(out, p, n) != 0)
-                        return -1;
-                    p += n - 1;
-                }
-                break;
-            }
-            if (buf_putc(out, *p) != 0)
+            if (buf_append(out, s, (size_t)(p - s)) != 0 || buf_puts_lit(out, "\xef\xbf\xbd") != 0)
                 return -1;
+        } else if (*p == '\\' || *p == '\n' || (escape_quote && *p == '"')) {
+            if (buf_append(out, s, (size_t)(p - s)) != 0 || buf_putc(out, '\\') != 0 ||
+                buf_putc(out, *p == '\n' ? 'n' : *p) != 0)
+                return -1;
+        } else {
+            continue;
         }
+        s = p + 1;
     }
-    return 0;
+    return buf_append(out, s, (size_t)(end - s));
 }
 
 static const char *g_global_key;
@@ -369,7 +353,7 @@ static int render_labels(buf *out, const metric_family *f, const metric *m)
     bool any = false;
     if (g_global_key) {
         if (buf_putc(out, '{') != 0 || buf_puts(out, g_global_key) != 0 ||
-            buf_puts(out, "=\"") != 0 || append_escaped(out, g_global_value, true) != 0 ||
+            buf_puts_lit(out, "=\"") != 0 || append_escaped(out, g_global_value, true) != 0 ||
             buf_putc(out, '"') != 0)
             return -1;
         any = true;
@@ -378,10 +362,10 @@ static int render_labels(buf *out, const metric_family *f, const metric *m)
         const char *value = label_of(m, i);
         if (!value)
             continue;
-        if (buf_puts(out, any ? "," : "{") != 0)
+        if (buf_putc(out, any ? ',' : '{') != 0)
             return -1;
         any = true;
-        if (buf_puts(out, f->label_keys[i]) != 0 || buf_puts(out, "=\"") != 0 ||
+        if (buf_puts(out, f->label_keys[i]) != 0 || buf_puts_lit(out, "=\"") != 0 ||
             append_escaped(out, value, true) != 0 || buf_putc(out, '"') != 0)
             return -1;
     }
@@ -395,24 +379,30 @@ int metrics_render(buf *out)
         if (!f->series)
             continue;
 
-        if (buf_puts(out, "# HELP ") != 0 || buf_puts(out, f->name) != 0 || buf_putc(out, ' ') != 0)
+        size_t len = strlen(f->name);
+        if (buf_puts_lit(out, "# HELP ") != 0 || buf_append(out, f->name, len) != 0 ||
+            buf_putc(out, ' ') != 0)
             return -1;
         if (append_escaped(out, f->help, false) != 0 || buf_putc(out, '\n') != 0)
             return -1;
-        if (buf_puts(out, "# TYPE ") != 0 || buf_puts(out, f->name) != 0)
+        if (buf_puts_lit(out, "# TYPE ") != 0 || buf_append(out, f->name, len) != 0)
             return -1;
         if (buf_puts(out, f->kind == METRIC_COUNTER ? " counter\n" : " gauge\n") != 0)
             return -1;
 
         for (const metric *m = f->series; m; m = metric_next(m)) {
-            if (buf_puts(out, f->name) != 0)
+            if (buf_append(out, f->name, len) != 0)
                 return -1;
             if (render_labels(out, f, m) != 0)
                 return -1;
             uint64_t v = m->value;
             if (f->kind == METRIC_COUNTER)
                 v &= METRIC_COUNTER_WRAP - 1;
-            if (buf_printf(out, " %llu\n", (unsigned long long)v) != 0)
+            char sample[22];
+            sample[0] = ' ';
+            size_t n = 1 + u64_decimal(sample + 1, v);
+            sample[n++] = '\n';
+            if (buf_append(out, sample, n) != 0)
                 return -1;
         }
     }

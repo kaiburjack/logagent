@@ -1685,6 +1685,37 @@ static bool held_if_born_then(void *ud, dev_t dev, ino_t ino, uint64_t birth)
     return r->dev == dev && r->ino == ino && (!r->birth || !birth || r->birth == birth);
 }
 
+static void test_gc_shrinks_then_regrows(void)
+{
+    char path[512], log[544];
+    scratch_path(path, sizeof(path));
+    checkpoint *cp = checkpoint_open(path);
+    CHECK(cp != nullptr);
+    if (!cp)
+        return;
+    read_file keep = { .dev = 1, .ino = 200 };
+    checkpoint_set_held(cp, held_if_born_then, &keep);
+    for (unsigned round = 0; round < 2; round++) {
+        for (unsigned i = 1; i <= 256; i++) {
+            snprintf(log, sizeof(log), "%s/%u.log", path, i);
+            checkpoint_place(cp, 1, i, 0, i + 10, log);
+        }
+        memstat_counts before, after;
+        memstat_read(&before);
+        checkpoint_gc(cp, nullptr);
+        memstat_read(&after);
+        if (memstat_counting())
+            CHECK_U64(after.reallocs, before.reallocs + 1);
+        uint64_t off = 0;
+        CHECK(!checkpoint_lookup(cp, 1, 256, 0, log, &off));
+        snprintf(log, sizeof(log), "%s/200.log", path);
+        CHECK(checkpoint_lookup(cp, 1, 200, 0, log, &off));
+        CHECK_U64(off, 210);
+    }
+    checkpoint_close(cp);
+    scratch_done(path);
+}
+
 static void test_gc_drops_the_file_whose_number_a_new_one_has(void)
 {
     char dir[] = "/tmp/logagent-test-cp-number-XXXXXX";
@@ -3556,6 +3587,7 @@ void suite_checkpoint(void)
     test_run("checkpoint/gc-follows-a-gone-file-into-its-compressed-copy",
              test_gc_follows_a_gone_file_into_its_compressed_copy);
     test_run("checkpoint/gc-leaves-a-held-file-alone", test_gc_leaves_a_held_file_alone);
+    test_run("checkpoint/gc-shrinks-then-regrows", test_gc_shrinks_then_regrows);
     test_run("checkpoint/gc-drops-the-file-whose-number-a-new-one-has",
              test_gc_drops_the_file_whose_number_a_new_one_has);
     test_run("checkpoint/a-file-read-to-its-end-marks-its-copy",

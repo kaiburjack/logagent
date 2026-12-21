@@ -3,6 +3,11 @@
 One process and one `epoll` loop, on one thread. inotify, timers, signals, the metrics listener
 and every sink socket run on it. A second thread only looks up host names (see below).
 
+The Prometheus renderer writes sample values directly as decimal digits.
+It copies runs of valid text together, escaping quotes in label values,
+escaping backslashes and newlines in both labels and help, and replacing
+each invalid UTF-8 byte with the replacement character.
+
 Regular files are the exception. A file with unread bytes is *always* readable, so readiness
 cannot drive tailing without spinning. Instead, the tailer is a **work function**: the loop calls
 it once per iteration with a byte budget. It reads round-robin across files and reports whether
@@ -84,6 +89,19 @@ so just one contiguous part of the old ring moves into the upper half. The slots
 offsets and acknowledgement flags. The tailer sizes reads against the file's allowance,
 independently of how many slots it has allocated so far.
 
+Each slot starts at two bytes. One bit tracks acknowledgement and the
+other 15 bits store the increase in the safe checkpoint position for that
+record. The largest value is reserved for a dropped line that extends the
+last slot without an allocation. A larger step, a backwards step or an
+append after such an extension converts the ring to absolute offsets in
+four or eight bytes. The conversion keeps out-of-order acknowledgements.
+The tailer only looks up the last two positions, so it needs at most one
+subtraction from the stored tail position.
+
+After collecting stale positions, the checkpoint table shrinks when at
+most a quarter of its slots are occupied. It keeps at least 64 slots once
+allocated. A failed resize leaves all surviving positions in place.
+
 Between pushes, the tailer can borrow the empty compression window used by
 Snappy, gzip and LZ4. It must fit a full read and be at most 256 KiB. The
 tailer detaches it during the read so an emitter can allocate its own window.
@@ -124,7 +142,12 @@ The first successful rule supplies the message and fields. A miss preserves
 the original event. Inference, timestamp checks, redaction, edits and
 routing work on the resulting record. Each attempt resets the scratch
 arena, including retries of synthetic events that bypass application
-parsing.
+parsing. The third checkpoint tick after the last emission attempt frees
+the arena and the JSON rendering and redaction buffers. Queued records own
+their data, so delivery can continue while those buffers are absent.
+
+An edit rule is assembled in temporary storage during configuration binding.
+The configuration retains only the actions the rule uses.
 
 Each decision follows the same [selector precedence](config.md#parser-precedence).
 An explicit pushed mode wins. Pushed `auto` defers to the first matching
@@ -399,6 +422,10 @@ reusing the index. Changes to pod metadata advance the source serial.
 
 The Spring parser reuses the last timestamp with a time zone when every byte matches and the
 next byte is a space. It recognises a single-digit PID and the usual ` ---` separator together.
+It also remembers the span from the PID through the first closing bracket
+and a padded logger column ending in a colon. Each span must match byte for
+byte before the parser can reuse its field boundaries. All values come
+from the current line.
 It can copy the four standard fields together when they fit the configured
 limits. Shorter layouts and fields that need truncation take the ordinary path. Searches
 for closing brackets and the logger separator stop at the first newline so that a joined

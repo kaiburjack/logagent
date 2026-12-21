@@ -1302,9 +1302,21 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
             !log_severity_parse(line + lvl, i - lvl, &sev))
             return false;
     }
+    static struct {
+        char    text[32];
+        uint8_t len, pid_len, app, app_len, misses;
+    } prefix;
+    token braced[2];
+    uint32_t nb = 0;
     i = skip_byte(line, i, len, ' ');
     size_t pid = i, pid_end;
-    if (len - i >= 5 && is_digit(line[i]) && !memcmp(line + i + 1, " ---", 4)) {
+    bool cached = prefix.len && len - i >= prefix.len &&
+                  cached_equal(line + i, prefix.text, prefix.len);
+    if (cached) {
+        pid_end = pid + prefix.pid_len;
+        braced[nb++] = (token){ line + pid + prefix.app, prefix.app_len };
+        i += prefix.len;
+    } else if (len - i >= 5 && is_digit(line[i]) && !memcmp(line + i + 1, " ---", 4)) {
         pid_end = i + 1;
         i += 5;
     } else {
@@ -1317,8 +1329,6 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
         i += 3;
     }
 
-    token braced[2];
-    uint32_t nb = 0;
     while (nb < 2) {
         size_t at = skip_byte(line, i, len, ' ');
         if (at >= len || line[at] != '[')
@@ -1339,20 +1349,50 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
         braced[nb].len = n;
         nb++;
         i = (size_t)(close - line) + 1;
+        if (nb == 1 && i - pid <= sizeof(prefix.text) &&
+            (!prefix.len || ++prefix.misses == 16)) {
+            prefix.misses = 0;
+            prefix.len = (uint8_t)(i - pid);
+            prefix.pid_len = (uint8_t)(pid_end - pid);
+            prefix.app = (uint8_t)(b - (line + pid));
+            prefix.app_len = (uint8_t)n;
+            mem_copy(prefix.text, line + pid, prefix.len);
+        }
     }
     if (nb == 0)
         return false;
 
-    size_t logger = skip_byte(line, i, len, ' ');
-    i             = pair_stop(line, logger, len, ' ', '\n');
-    if (i == logger || i == len || line[i] != ' ')
-        return false;
-    size_t logger_end = i;
-
-    i = swar_skip_byte(line, i, len, ' ');
-    if (i >= len || line[i] != ':')
-        return false;
-    i++;
+    static struct {
+        char    text[64];
+        uint8_t len, start, width, misses;
+    } column;
+    size_t logger, logger_end;
+    if (cached && column.len && len - i >= column.len &&
+        !memcmp(line + i, column.text, 32) &&
+        !memcmp(line + i + column.len - 32, column.text + column.len - 32, 32)) {
+        logger = i + column.start;
+        logger_end = logger + column.width;
+        i += column.len;
+    } else {
+        size_t start = i;
+        logger = skip_byte(line, i, len, ' ');
+        i = pair_stop(line, logger, len, ' ', '\n');
+        if (i == logger || i == len || line[i] != ' ')
+            return false;
+        logger_end = i;
+        i = swar_skip_byte(line, i, len, ' ');
+        if (i >= len || line[i] != ':')
+            return false;
+        i++;
+        if (cached && i - start >= 32 && i - start <= sizeof(column.text) &&
+            (!column.len || ++column.misses == 16)) {
+            column.misses = 0;
+            column.len = (uint8_t)(i - start);
+            column.start = (uint8_t)(logger - start);
+            column.width = (uint8_t)(logger_end - logger);
+            memcpy(column.text, line + start, column.len);
+        }
+    }
     if (i < len && line[i] == ' ')
         i++;
 

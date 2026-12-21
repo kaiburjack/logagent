@@ -70,6 +70,7 @@ struct pipeline {
     pod_identity self;
     bool         self_warned;
 
+    uint8_t      scratch_ticks;
     arena        scratch;
     parse_layout layout;
     record_keys *keys;
@@ -560,16 +561,29 @@ pipeline *pipeline_new(void)
     return p;
 }
 
+static void free_scratch(pipeline *p)
+{
+    arena_free(&p->scratch);
+    buf_free(&p->rendered);
+    buf_free(&p->redacted);
+}
+
+void pipeline_rest(pipeline *p)
+{
+    if (!p->scratch_ticks)
+        return;
+    if (--p->scratch_ticks == 0)
+        free_scratch(p);
+}
+
 void pipeline_free(pipeline *p)
 {
     if (!p)
         return;
-    arena_free(&p->scratch);
+    free_scratch(p);
     record_keys_release(p->keys);
     record_keys_release(p->spring_keys);
     record_keys_release(p->logfmt_keys);
-    buf_free(&p->rendered);
-    buf_free(&p->redacted);
     free(p->merge_buf);
     free(p->edit_buf);
     edit_work_free(&p->edit_work);
@@ -1359,6 +1373,7 @@ uint64_t pipeline_preview(pipeline *p, const entry *e, parsed_line *out)
 bool pipeline_emit(void *ud, const entry *e)
 {
     pipeline *p = ud;
+    p->scratch_ticks = 3;
 
     parsed_line pl;
     parse_status status;

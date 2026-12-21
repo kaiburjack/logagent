@@ -52,25 +52,25 @@ typedef struct {
     uint64_t birth;
     uint64_t offset;
     char    *path;
-    bool     skip;
-    bool     retry_copy;
     uint64_t until;
     uint64_t resume;
     uint64_t seen;
-    uint8_t  voice[2];
     uint64_t voice_at[2];
     cp_join *join;
-    bool     end_owed;
     uint64_t guard_at;
     uint64_t guard_hash;
-    uint8_t  guard_len;
-    uint32_t guard_cuts;
     uint64_t guard_by;
-    bool     prior;
     uint64_t prior_at;
     uint64_t prior_hash;
     uint64_t prior_by;
+    uint32_t guard_cuts;
+    uint8_t  voice[2];
+    uint8_t  guard_len;
     uint8_t  prior_len;
+    bool     skip;
+    bool     retry_copy;
+    bool     end_owed;
+    bool     prior;
 } cp_entry;
 
 static constexpr unsigned WRITE_FAILED_UNREAD = FILE_ERR_CAUSES;
@@ -1524,6 +1524,16 @@ void checkpoint_gc(checkpoint *cp, const char *root)
         cp->entries[i] = cp->entries[cp->count - 1];
         cp->count--;
         removed++;
+    }
+    if (cp->cap > 64 && cp->count <= cp->cap / 4) {
+        uint32_t cap = cp->cap / 2;
+        while (cap > 64 && cp->count <= cap / 4)
+            cap /= 2;
+        cp_entry *entries = realloc(cp->entries, (size_t)cap * sizeof(*entries));
+        if (entries) {
+            cp->entries = entries;
+            cp->cap     = cap;
+        }
     }
     if (removed || moved) {
         cp->dirty = true;

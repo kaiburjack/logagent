@@ -1786,6 +1786,56 @@ static void test_spring_delimiters(void)
     }
 }
 
+static void test_spring_changing_headers(void)
+{
+    static const char FIRST[] =
+        "2026-08-24T10:11:33Z  INFO 17 --- [ svc ] [main] "
+        "dev.example.RequestHandler              : one";
+    static const char NEXT[] =
+        "2026-08-24T10:11:34Z ERROR 17 --- [ svc ] [  worker-8 ] "
+        "dev.example.RequestHandler              :two";
+    for (unsigned i = 0; i < 32; i++)
+        CHECK(run(TEXT_SPRING, FIRST).matched);
+    parsed_line pl = run(TEXT_SPRING, NEXT);
+    CHECK(pl.matched && pl.severity == LOG_SEV_ERROR && pl.field_count == 4);
+    CHECK(field_is(&pl, "pid", "17"));
+    CHECK(field_is(&pl, "application", "svc"));
+    CHECK(field_is(&pl, "thread", "worker-8"));
+    CHECK(field_is(&pl, "logger", "dev.example.RequestHandler"));
+    CHECK_MEM(pl.msg, pl.msg_len, "two");
+    CHECK(pl.fields[0].val == strstr(NEXT, "17"));
+    CHECK(pl.fields[1].val == strstr(NEXT, "svc"));
+    CHECK(pl.fields[3].val == strstr(NEXT, "dev."));
+
+    json_parse_config cfg = limits();
+    const char *colon = strrchr(NEXT, ':');
+    for (size_t n = 0; n <= (size_t)(colon - NEXT); n++) {
+        parsed_line_reset(&pl);
+        CHECK(!text_parse(TEXT_SPRING, scratch_arena(), &cfg, NEXT, n, &pl));
+        CHECK(!pl.matched && !pl.field_count && !pl.has_ts);
+    }
+
+    char changed[sizeof(NEXT)];
+    memcpy(changed, NEXT, sizeof(changed));
+    *strstr(changed, "worker") = '\n';
+    CHECK(!run(TEXT_SPRING, changed).matched);
+    memcpy(changed, NEXT, sizeof(changed));
+    *strstr(changed, "Handler") = ' ';
+    CHECK(!run(TEXT_SPRING, changed).matched);
+
+    pl = run(TEXT_SPRING, "2026-08-24T10:11:35Z  WARN 17 --- [ svc ] "
+                          "dev.example.RequestHandler              : ");
+    CHECK(pl.matched && pl.field_count == 3 && !pl.msg_len);
+    CHECK(field_is(&pl, "thread", "svc"));
+    pl = run(TEXT_SPRING, "2026-08-24T10:11:36Z  INFO 71 --- [ job ] [] "
+                          "dev.example.AnotherHandler              :  ok");
+    CHECK(pl.matched && field_is(&pl, "pid", "71"));
+    CHECK(field_is(&pl, "application", "job"));
+    CHECK(field_is(&pl, "thread", ""));
+    CHECK(field_is(&pl, "logger", "dev.example.AnotherHandler"));
+    CHECK_MEM(pl.msg, pl.msg_len, " ok");
+}
+
 static void test_spring_levels(void)
 {
     static const struct {
@@ -3839,6 +3889,7 @@ void suite_text(void)
     test_run("text/console-near-misses", test_console_near_misses);
     test_run("text/spring-default-layout", test_spring_default_layout);
     test_run("text/spring-delimiters", test_spring_delimiters);
+    test_run("text/spring-changing-headers", test_spring_changing_headers);
     test_run("text/spring-levels", test_spring_levels);
     test_run("text/spring-repeated-timestamp", test_spring_repeated_timestamp);
     test_run("text/literal-names-are-plain", test_literal_names_are_plain);

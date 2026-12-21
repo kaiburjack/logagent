@@ -12,6 +12,7 @@ typedef struct pipeline pipeline;
 pipeline *pipeline_new(void);
 
 void pipeline_set_clock(pipeline *p, const evloop *loop);
+void      pipeline_rest(pipeline *p);
 void      pipeline_free(pipeline *p);
 
 void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned sink_count);

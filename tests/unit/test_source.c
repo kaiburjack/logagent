@@ -212,6 +212,55 @@ static void test_ring_decays_after_a_burst(void)
     source_release(s);
 }
 
+static void test_ring_delta_fallback(void)
+{
+    static constexpr uint64_t limit = UINT16_MAX >> 1;
+    for (unsigned scenario = 0; scenario < 6; scenario++) {
+        uint64_t base = scenario % 2 ? UINT64_C(1) << 42 : 0;
+        source *s = make_source(16);
+        source_seek(s, base);
+        s->ring_head = s->ring_tail = (UINT64_C(1) << 34) + 5;
+        uint64_t seq[11];
+        for (unsigned i = 0; i < 10; i++) {
+            CHECK(source_track(s, base + i * (limit - 1), &seq[i]));
+            if (i < 2 || i % 2)
+                source_ack(s, seq[i]);
+        }
+        CHECK_U64(s->safe_offset, base + limit - 1);
+        CHECK_U64(s->ring_cap, 8);
+        CHECK(s->ring_kind == RING_DELTA16);
+        for (unsigned i = 0; i < 9; i++)
+            CHECK_U64(source_pending_end(s, i), base + (9 - i) * (limit - 1));
+
+        uint64_t last = base + 9 * (limit - 1);
+        uint64_t next = last + limit;
+        if (scenario >= 4) {
+            source_settle_dropped(s, last + 1);
+            source_settle_dropped(s, last + 2);
+            last += 2;
+            next = last + 1;
+        } else if (scenario >= 2) {
+            next = last - 1;
+        }
+        CHECK_U64(source_pending_end(s, 0), last);
+        CHECK_U64(source_pending_end(s, 1), base + 8 * (limit - 1));
+        CHECK(s->ring_kind == RING_DELTA16);
+        CHECK(source_track(s, next, &seq[10]));
+        CHECK(s->ring_kind == (base ? RING_OFFSET64 : RING_OFFSET32));
+        CHECK_U64(s->ring_cap, 16);
+        CHECK_U64(source_pending_end(s, 0), next);
+        CHECK_U64(source_pending_end(s, 1), last);
+        for (unsigned i = 2; i < 10; i += 2) {
+            source_ack(s, seq[i]);
+            CHECK_U64(s->safe_offset, i == 8 ? last : base + (i + 1) * (limit - 1));
+        }
+        source_ack(s, seq[10]);
+        CHECK_U64(s->safe_offset, next < last ? last : next);
+        CHECK_U64(source_inflight(s), 0);
+        source_release(s);
+    }
+}
+
 static void test_ring_crosses_offset_limit(void)
 {
     static constexpr uint64_t limit = UINT32_MAX >> 1;
@@ -224,7 +273,7 @@ static void test_ring_crosses_offset_limit(void)
             CHECK_U64(source_pending_end(s, 0), 0);
             for (unsigned i = 0; i < _Countof(seq); i++) {
                 CHECK(source_track(s, start + i, &seq[i]));
-                CHECK(s->ring_wide == (i >= pivot));
+                CHECK(s->ring_kind == (i >= pivot ? RING_OFFSET64 : RING_OFFSET32));
                 CHECK_U64(source_pending_end(s, 0), start + i);
                 CHECK_U64(source_pending_end(s, 1), i ? start + i - 1 : 0);
                 if (i % 2)
@@ -245,20 +294,22 @@ static void test_ring_crosses_offset_limit(void)
 static void test_ring_dropped_tail_crosses_offset_limit(void)
 {
     static constexpr uint64_t large = UINT64_C(1) << 44;
-    for (unsigned scenario = 0; scenario < 4; scenario++) {
+    for (unsigned scenario = 0; scenario < 8; scenario++) {
         source *s = make_source(8);
         uint64_t a, b, c;
-        CHECK(source_track(s, 10, &a));
-        CHECK(source_track(s, 20, &b));
+        uint64_t first = scenario & 4u ? 65536 : 10;
+        source_ring_kind kind = scenario & 4u ? RING_OFFSET32 : RING_DELTA16;
+        CHECK(source_track(s, first, &a));
+        CHECK(source_track(s, first + 10, &b));
         if (scenario & 1u)
             source_ack(s, b);
         source_settle_dropped(s, UINT32_MAX >> 1);
         CHECK_U64(source_pending_end(s, 0), UINT32_MAX >> 1);
         source_settle_dropped(s, large);
         source_settle_dropped(s, 100);
-        CHECK(!s->ring_wide);
+        CHECK(s->ring_kind == kind);
         CHECK_U64(source_pending_end(s, 0), large);
-        CHECK_U64(source_pending_end(s, 1), 10);
+        CHECK_U64(source_pending_end(s, 1), first);
         CHECK_U64(source_pending_end(s, 2), 0);
         if (!(scenario & 1u))
             source_ack(s, b);
@@ -266,7 +317,7 @@ static void test_ring_dropped_tail_crosses_offset_limit(void)
         if (scenario & 2u) {
             // A smaller offset can follow a pinned partial record.
             CHECK(source_track(s, 30, &c));
-            CHECK(s->ring_wide);
+            CHECK(s->ring_kind == RING_OFFSET64);
             CHECK_U64(source_pending_end(s, 1), large);
             source_ack(s, a);
             CHECK_U64(s->safe_offset, large);
@@ -276,18 +327,18 @@ static void test_ring_dropped_tail_crosses_offset_limit(void)
         } else {
             source_ack(s, a);
             CHECK_U64(s->safe_offset, large);
-            CHECK(!s->ring_wide);
+            CHECK(s->ring_kind == kind);
         }
         CHECK_U64(source_inflight(s), 0);
         source_rest(s);
         source_rest(s);
-        CHECK(!s->ring_wide);
+        CHECK(s->ring_kind == RING_DELTA16);
         source_seek(s, 0);
         CHECK(source_track(s, 5, &a));
         source_settle_dropped(s, large);
         source_seek(s, 1);
         CHECK(source_track(s, 7, &b));
-        CHECK(!s->ring_wide);
+        CHECK(s->ring_kind == RING_DELTA16);
         source_ack(s, a);
         CHECK_U64(s->safe_offset, 1);
         source_ack(s, b);
@@ -608,6 +659,10 @@ static void test_record_sequence_base(void)
     CHECK(source_track(s, 1, &spec.seq));
     record *old = record_new(&spec);
     CHECK(old && old->seq == 0);
+    if (!old) {
+        source_release(s);
+        return;
+    }
     record_ref(old);
     record_release(old);
     CHECK_U64(s->seq_users, 1);
@@ -616,6 +671,11 @@ static void test_record_sequence_base(void)
     CHECK(source_track(s, 2, &spec.seq));
     record *wide = record_new(&spec);
     CHECK(wide && wide->seq == RECORD_WIDE_SEQ);
+    if (!wide) {
+        record_abandon(old);
+        source_release(s);
+        return;
+    }
     char first[RECORD_ID_SUFFIX_MAX + 1] = { 0 }, retry[sizeof(first)] = { 0 };
     record_write_id_suffix(first, wide);
     record_abandon(old);
@@ -625,6 +685,8 @@ static void test_record_sequence_base(void)
         CHECK(source_track(s, 3 + i, &spec.seq));
         record *r = record_new(&spec);
         CHECK(r && r->seq == i);
+        if (!r)
+            break;
         CHECK_U64(record_footprint(r), sizeof(record));
         char id[sizeof(first)] = { 0 }, end[32];
         record_write_id_suffix(id, r);
@@ -3604,6 +3666,7 @@ void suite_source(void)
     test_run("source/ring-wraps", test_ring_wraps);
     test_run("source/ring-grows-with-out-of-order-acks", test_ring_grows_with_out_of_order_acks);
     test_run("source/ring-decays-after-a-burst", test_ring_decays_after_a_burst);
+    test_run("source/ring-delta-fallback", test_ring_delta_fallback);
     test_run("source/ring-crosses-offset-limit", test_ring_crosses_offset_limit);
     test_run("source/dropped-tail-crosses-offset-limit", test_ring_dropped_tail_crosses_offset_limit);
     test_run("source/series-remembered-per-file", test_series_are_remembered_per_file);

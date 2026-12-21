@@ -118,9 +118,13 @@ static void test_label_escaping(void)
     metric_family *f = metrics_define("logagent_escape_test", METRIC_COUNTER, "Quotes \" and \\.",
                                       "reason");
     metric_inc(metrics_series(f, "a\"b\\c"));
+    metric_inc(metrics_series(f, "0123456789abcdef\n\"\\\r\t\xc3\xa9\xff" "end"));
+    metric_inc(metrics_series(f, ""));
 
     const char *text = render();
     CHECK(contains(text, "logagent_escape_test{reason=\"a\\\"b\\\\c\"} 1\n"));
+    CHECK(contains(text, "reason=\"0123456789abcdef\\n\\\"\\\\\r\t\xc3\xa9\xef\xbf\xbd" "end\"} 1\n"));
+    CHECK(contains(text, "logagent_escape_test{reason=\"\"} 1\n"));
     CHECK(contains(text, "# HELP logagent_escape_test Quotes \" and \\\\.\n"));
 
     metrics_reset();
@@ -208,6 +212,8 @@ static void test_counter_folds_for_float64(void)
 
     metric_set(g, METRIC_COUNTER_WRAP + 7);
     CHECK(contains(render(), "test_fold_gauge 4503599627370503"));
+    metric_set(g, UINT64_MAX);
+    CHECK(contains(render(), "test_fold_gauge 18446744073709551615\n"));
 }
 
 static void test_global_label(void)

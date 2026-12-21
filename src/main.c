@@ -2321,6 +2321,7 @@ static void on_checkpoint_timer(void *ud)
     podcache *pc = podsrc_cache(a);
     if (pc)
         podcache_reap(pc);
+    pipeline_rest(a->pipe);
 
     if (++a->checkpoint_ticks * a->cfg->checkpoint.interval_ms >= a->housekeeping_ms) {
         a->checkpoint_ticks = 0;
