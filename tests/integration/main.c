@@ -5860,7 +5860,8 @@ static void scenario_es_http_request(void)
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    es_config(&e, port, ES_DEFAULTS "    label_fields: [response_code]\n");
+    es_config(&e, port, "    index: logs-k8s\n    label_fields: [response_code]\n"
+                        BATCH_OF(4) "parse: { json: { lift_nulls: true } }\n");
     env_start_config(&e);
 
     it_append_cri(log, TS, "stdout", "F",
@@ -5869,8 +5870,14 @@ static void scenario_es_http_request(void)
                   "\"bytes_received\":\"0\",\"bytes_sent\":\"1234\",\"duration_ms\":\"42\","
                   "\"user_agent\":\"curl/8.4.0\",\"remote_addr\":\"10.244.2.7\","
                   "\"referer\":\"http://example.test/\"}");
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"limit\",\"method\":\"GET\",\"path\":null,\"duration\":9223372036854}");
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"over\",\"status\":200,\"user_agent\":null,\"duration\":9223372036855}");
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"large\",\"status\":200,\"duration_ms\":99999999999999}");
 
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 4, 10000));
 
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
@@ -5886,10 +5893,18 @@ static void scenario_es_http_request(void)
     CHECK(strstr(body, "\"http.request.body.bytes\":0") != nullptr);
     CHECK(strstr(body, "\"http.response.body.bytes\":1234") != nullptr);
     CHECK(strstr(body, "\"event.duration\":42000000") != nullptr);
+    CHECK(strstr(body, "\"event.duration\":9223372036854000000") != nullptr);
+    CHECK(strstr(body, "\"event.duration\":9223372036855000000") == nullptr);
+    CHECK(strstr(body, "\"labels.duration\":\"9223372036855\"") != nullptr);
+    CHECK(strstr(body, "\"labels.duration_ms\":\"99999999999999\"") != nullptr);
 
     CHECK(strstr(body, "\"labels.method\"") == nullptr);
-    CHECK(strstr(body, "\"labels.user_agent\"") == nullptr);
-    CHECK(strstr(body, "\"labels.duration_ms\"") == nullptr);
+    CHECK(strstr(body, "\"labels.user_agent\":\"curl/8.4.0\"") == nullptr);
+    CHECK(strstr(body, "\"labels.duration_ms\":\"42\"") == nullptr);
+    CHECK(strstr(body, "\"labels.path\":null") != nullptr);
+    CHECK(strstr(body, "\"labels.user_agent\":null") != nullptr);
+    CHECK(strstr(body, "\"url.original\":\"null\"") == nullptr);
+    CHECK(strstr(body, "\"user_agent.original\":\"null\"") == nullptr);
     CHECK(strstr(body, "\"response_code\":\"503\"") != nullptr);
 
     CHECK(strstr(body, "\"message\":\"served\"") != nullptr);
@@ -5943,7 +5958,7 @@ static void scenario_es_client_address(void)
     es_stub_start(&stub, port, &e, 200);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    es_config(&e, port, "    index: logs-k8s\n    batch_entries: 3\n    batch_timeout: 30s\n");
+    es_config(&e, port, "    index: logs-k8s\n" BATCH_OF(4));
     env_start_config(&e);
 
     it_append_cri(log, TS, "stdout", "F",
@@ -5952,14 +5967,18 @@ static void scenario_es_client_address(void)
                   "{\"msg\":\"b\",\"status\":\"200\",\"remote_addr\":\"gateway.internal\"}");
     it_append_cri(log, TS, "stdout", "F",
                   "{\"msg\":\"c\",\"status\":\"200\",\"remote_addr\":\"2001:db8::1\"}");
+    it_append_cri(log, TS, "stdout", "F",
+                  "{\"msg\":\"d\",\"status\":\"200\",\"remote_addr\":\"127.0.0.1\\u0000suffix\"}");
 
-    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 3, 10000));
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 4, 10000));
 
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&stub, body, sizeof(body)) > 0);
 
     CHECK(strstr(body, "\"client.address\":\"10.0.0.1:53124\"") != nullptr);
     CHECK(strstr(body, "\"client.address\":\"gateway.internal\"") != nullptr);
+    CHECK(strstr(body, "\"client.address\":\"127.0.0.1\\u0000suffix\"") != nullptr);
+    CHECK(strstr(body, "\"client.ip\":\"127.0.0.1") == nullptr);
     CHECK(strstr(body, "\"client.ip\":\"2001:db8::1\"") != nullptr);
     CHECK(strstr(body, "\"client.ip\":\"10.0.0.1:53124\"") == nullptr);
     CHECK(strstr(body, "\"client.ip\":\"gateway.internal\"") == nullptr);
@@ -7374,6 +7393,7 @@ static void scenario_gcp_lift_nulls(void)
                "sinks:\n"
                "  - name: gcp\n"
                "    type: cloud_logging\n"
+               "    label_fields: [tier]\n"
                "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
                "    metadata_endpoint: \"127.0.0.1:%d\"\n"
                "    batch_timeout: 100ms\n"
@@ -7383,7 +7403,9 @@ static void scenario_gcp_lift_nulls(void)
     env_start_config(&e);
 
     it_append_cri(log, TS, "stdout", "F",
-                  "{\"msg\":\"m\",\"absent\":null,\"kept\":\"x\"}");
+                  "{\"msg\":\"m\",\"absent\":null,\"kept\":\"x\",\"method\":\"GET\","
+                  "\"path\":null,\"referer\":null,\"tier\":null,"
+                  "\"logging.googleapis.com/trace\":null,\"logging.googleapis.com/spanId\":null}");
 
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
 
@@ -7393,6 +7415,15 @@ static void scenario_gcp_lift_nulls(void)
     CHECK(strstr(body, "\"absent\":null") != nullptr);
     CHECK(strstr(body, "\"absent\":\"null\"") == nullptr);
     CHECK(strstr(body, "\"kept\":\"x\"") != nullptr);
+    CHECK(strstr(body, "\"requestMethod\":\"GET\"") != nullptr);
+    CHECK(strstr(body, "\"requestUrl\"") == nullptr);
+    CHECK(strstr(body, "\"path\":null") != nullptr);
+    CHECK(strstr(body, "\"referer\":null") != nullptr);
+    CHECK(strstr(body, "\"tier\":null") != nullptr);
+    CHECK(strstr(body, "\"logging.googleapis.com/trace\":null") != nullptr);
+    CHECK(strstr(body, "\"logging.googleapis.com/spanId\":null") != nullptr);
+    CHECK(strstr(body, "\"trace\":") == nullptr);
+    CHECK(strstr(body, "\"spanId\":") == nullptr);
 
     unsigned long long dropped = 0;
     it_metric(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}", &dropped);

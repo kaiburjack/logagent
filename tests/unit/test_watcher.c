@@ -393,7 +393,7 @@ static void env_crash_and_start(env *v)
     CHECK(v->w != nullptr);
 }
 
-static void compress_away(const char *path)
+static void compress_member(const char *path, bool append)
 {
     char gz[512];
     CHECK(snprintf(gz, sizeof(gz), "%s.gz", path) < (int)sizeof(gz));
@@ -411,7 +411,7 @@ static void compress_away(const char *path)
     CHECK(ctx != nullptr);
     if (ctx && gzip_stream_begin(ctx, &out, len) == 0 &&
         gzip_stream_feed(ctx, &out, text, len) == 0 && gzip_stream_end(ctx, &out) == 0) {
-        FILE *f = fopen(gz, "we");
+        FILE *f = fopen(gz, append ? "ae" : "we");
         CHECK(f != nullptr);
         if (f) {
             CHECK(fwrite(out.p, 1, out.len, f) == out.len);
@@ -423,6 +423,11 @@ static void compress_away(const char *path)
     buf_free(&out);
     gzip_free(ctx);
     CHECK(unlink(path) == 0);
+}
+
+static void compress_away(const char *path)
+{
+    compress_member(path, false);
 }
 
 static bool make_with_number(const char *path, ino_t want)
@@ -3174,6 +3179,54 @@ static void test_a_closed_copy_keeps_its_last_line_in_order(void)
     env_done(&v);
 }
 
+static void test_a_closed_copy_waits_for_a_new_selector(void)
+{
+    env v;
+    env_init(&v);
+    v.track      = true;
+    v.filtered   = true;
+    v.room       = 1;
+    g_verdict    = FILTER_ACCEPT;
+    g_unroutable = false;
+
+    char rotated[400], gz[420];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    snprintf(gz, sizeof(gz), "%s.gz", rotated);
+    append_raw(rotated, TS " stdout F first\n" TS " stdout F last");
+    compress_away(rotated);
+    record_position(&v, gz, 0);
+    env_open(&v, false);
+    pass(&v);
+    CHECK_U64((uint64_t)v.n, 1);
+    CHECK_STR(v.msg[0], "first");
+
+    g_verdict = FILTER_UNKNOWN;
+    watcher_scan(v.w);
+    v.room = 0;
+    pump(&v);
+    CHECK_U64(watcher_deferred_count(v.w), 1);
+    CHECK_U64((uint64_t)v.n, 1);
+    CHECK(checkpoint_names_compressed(v.cp));
+
+    v.hold    = true;
+    g_verdict = FILTER_ACCEPT;
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64(watcher_deferred_count(v.w), 0);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK_STR(v.msg[1], "last");
+    CHECK(v.nheld && v.held[0].src->fd < 0);
+
+    g_verdict = FILTER_UNKNOWN;
+    watcher_scan(v.w);
+    CHECK_U64(watcher_deferred_count(v.w), 0);
+    ack_held(&v);
+    pump(&v);
+    CHECK(!checkpoint_names_compressed(v.cp));
+    g_verdict = FILTER_ACCEPT;
+    env_done(&v);
+}
+
 static void start_on_a_long_copy(env *v)
 {
     append_lines(v->log, "old", 1, 5);
@@ -3489,6 +3542,124 @@ static void test_copies_decompressed_at_a_start_stay_within_the_budget(void)
         snprintf(want, sizeof(want), "copy-%d", k + 1);
         CHECK_STR(v.msg[k], want);
     }
+    env_done(&v);
+}
+
+static void test_all_members_of_a_copy_count_against_the_budget(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    char rotated[400], gz[420];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    snprintf(gz, sizeof(gz), "%s.gz", rotated);
+    v.max_deleted_bytes = append_lines(rotated, "first", 1, 1);
+    compress_away(rotated);
+    record_position(&v, gz, 0);
+
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120100", v.log);
+    snprintf(gz, sizeof(gz), "%s.gz", rotated);
+    v.max_deleted_bytes += append_lines(rotated, "second", 1, 16);
+    compress_away(rotated);
+    append_lines(rotated, "second", 17, 18);
+    compress_member(rotated, true);
+    record_position(&v, gz, 0);
+
+    env_open(&v, false);
+    CHECK_U64(watcher_source_count(v.w), 1);
+    watcher_sample_gauges(v.w);
+    CHECK_U64(rendered_total("logagent_files_unreadable"), 0);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 1);
+    CHECK_STR(v.msg[0], "first-1");
+    CHECK(checkpoint_names_compressed(v.cp));
+
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 19);
+    CHECK_STR(v.msg[1], "second-1");
+    CHECK_STR(v.msg[18], "second-18");
+    CHECK(!checkpoint_names_compressed(v.cp));
+    env_done(&v);
+}
+
+static void test_a_scan_waits_for_a_copy_it_cannot_match(void)
+{
+    if (!memstat_can_fail())
+        return;
+    env v;
+    env_init(&v);
+    v.track = true;
+    char rotated[400];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    record_position(&v, rotated, append_lines(rotated, "copy", 1, 1));
+    compress_away(rotated);
+    append_lines(rotated, "copy", 2, 2);
+    compress_member(rotated, true);
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120100", v.log);
+    append_lines(rotated, "copy", 3, 3);
+    compress_away(rotated);
+
+    v.cp = checkpoint_open(v.positions);
+    CHECK(v.cp != nullptr);
+    uint64_t before = memstat_failed();
+    memstat_fail_size(64 * 1024);
+    checkpoint_gc(v.cp, v.pods);
+    memstat_fail_size(0);
+    CHECK_U64(memstat_failed() - before, 1);
+    checkpoint_owe_later_copies(v.cp);
+
+    watcher_config cfg = env_cfg(&v, false);
+    memstat_fail_size(64 * 1024);
+    v.w = watcher_new(v.loop, &cfg, v.cp, collect, &v);
+    memstat_fail_size(0);
+    CHECK(v.w != nullptr);
+    CHECK_U64(memstat_failed() - before, 2);
+    CHECK_U64(watcher_source_count(v.w), 0);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+    CHECK_STR(v.msg[0], "copy-2");
+    CHECK_STR(v.msg[1], "copy-3");
+    env_done(&v);
+}
+
+static void test_a_copy_keeps_its_position_when_the_decoder_runs_out_of_memory(void)
+{
+    if (!memstat_can_fail())
+        return;
+    env v;
+    env_init(&v);
+    v.track = true;
+    env_open(&v, false);
+
+    char rotated[400], gz[420];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", v.log);
+    snprintf(gz, sizeof(gz), "%s.gz", rotated);
+    uint64_t offset = append_lines(rotated, "copy", 1, 1);
+    append_lines(rotated, "copy", 2, 2);
+    compress_away(rotated);
+    struct stat st;
+    CHECK(stat(gz, &st) == 0);
+    checkpoint_place(v.cp, st.st_dev, st.st_ino, path_birth_ns(gz), offset, gz);
+
+    uint64_t before = memstat_failed();
+    memstat_fail_size(64 * 1024);
+    watcher_scan(v.w);
+    memstat_fail_size(0);
+    CHECK_U64(memstat_failed() - before, 1);
+    CHECK(checkpoint_names_compressed(v.cp));
+    watcher_scan(v.w);
+    CHECK_U64(watcher_source_count(v.w), 0);
+    CHECK_U64(rendered_total("logagent_files_unreadable{cause=\"memory\"}"), 1);
+
+    mono_advance(60000);
+    watcher_scan(v.w);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 1);
+    CHECK_STR(v.msg[0], "copy-2");
+    CHECK(!checkpoint_names_compressed(v.cp));
+    CHECK_U64(rendered_total("logagent_files_unreadable{cause=\"memory\"}"), 0);
     env_done(&v);
 }
 
@@ -6879,6 +7050,8 @@ void suite_watcher(void)
              test_a_compressed_copys_position_stays_while_it_is_read);
     test_run("watcher/a-closed-copy-keeps-its-last-line-in-order",
              test_a_closed_copy_keeps_its_last_line_in_order);
+    test_run("watcher/a-closed-copy-waits-for-a-new-selector",
+             test_a_closed_copy_waits_for_a_new_selector);
     test_run("watcher/a-copy-is-not-a-deleted-log", test_a_copy_is_not_a_deleted_log);
     test_run("watcher/a-copy-that-cannot-be-read-is-read-again",
              test_a_copy_that_cannot_be_read_is_read_again);
@@ -6900,6 +7073,12 @@ void suite_watcher(void)
              test_a_deleted_rotation_let_go_is_read_from_its_copy);
     test_run("watcher/copies-decompressed-at-a-start-stay-within-the-budget",
              test_copies_decompressed_at_a_start_stay_within_the_budget);
+    test_run("watcher/all-members-of-a-copy-count-against-the-budget",
+             test_all_members_of_a_copy_count_against_the_budget);
+    test_run("watcher/a-scan-waits-for-a-copy-it-cannot-match",
+             test_a_scan_waits_for_a_copy_it_cannot_match);
+    test_run("watcher/a-copy-keeps-its-position-when-the-decoder-runs-out-of-memory",
+             test_a_copy_keeps_its_position_when_the_decoder_runs_out_of_memory);
     test_run("watcher/a-copy-that-cannot-be-decompressed-waits-a-minute",
              test_a_copy_that_cannot_be_decompressed_waits_a_minute);
     test_run("watcher/a-rotated-files-position-takes-its-guard",

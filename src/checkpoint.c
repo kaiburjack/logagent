@@ -53,6 +53,7 @@ typedef struct {
     uint64_t offset;
     char    *path;
     bool     skip;
+    bool     retry_copy;
     uint64_t until;
     uint64_t resume;
     uint64_t seen;
@@ -106,6 +107,7 @@ struct checkpoint {
     void               *held_ud;
     bool      records_drained;
     bool      records_copies;
+    bool      retry_copies;
 };
 
 static bool same_birth(uint64_t a, uint64_t b)
@@ -968,11 +970,12 @@ static bool was_owed(const cp_entry *e)
 typedef struct {
     const cp_entry *e;
     uint64_t        at;
-    uint64_t        need;
+    uint64_t        past;
     unsigned char   guard[256];
     unsigned char   head[40];
     uint8_t         head_len;
     bool            head_full;
+    bool            matched;
 } copy_look;
 
 static void look_at_heads(copy_look *l, const unsigned char *p, uint64_t start, uint64_t end)
@@ -1004,17 +1007,24 @@ static void look_at_heads(copy_look *l, const unsigned char *p, uint64_t start, 
 static bool look_at(void *ud, const unsigned char *p, size_t n)
 {
     copy_look *l     = ud;
-    uint64_t   from  = l->e->guard_at - l->e->guard_len;
     uint64_t   start = l->at, end = l->at + n;
-    if (l->e->guard_len && end > from && start < l->e->guard_at) {
+    l->at = end;
+    if (!l->e)
+        return end <= l->past;
+    uint64_t from = l->e->guard_at - l->e->guard_len;
+    if (end > from && start < l->e->guard_at) {
         uint64_t a = start > from ? start : from;
         uint64_t b = end < l->e->guard_at ? end : l->e->guard_at;
         memcpy(l->guard + (a - from), p + (a - start), (size_t)(b - a));
+        if (end >= l->e->guard_at) {
+            if (guard_hash(l->guard, l->e->guard_len) != l->e->guard_hash)
+                return false;
+            l->matched = true;
+        }
     }
     if ((l->e->guard_by || l->e->birth) && start < l->e->guard_at)
         look_at_heads(l, p, start, end);
-    l->at = end;
-    return l->at < l->need;
+    return end < l->e->guard_at || end <= l->past;
 }
 
 static constexpr uint64_t GUARD_BY_SLACK_NS = 1000000000ull;
@@ -1031,7 +1041,7 @@ static bool written_apart_from_guard(const copy_look *l)
            (l->e->birth && t + GUARD_BY_SLACK_NS < l->e->birth);
 }
 
-static bool copy_length(int fd, struct stat *st, uint64_t *len)
+static bool last_member_size(int fd, struct stat *st, uint64_t *len)
 {
     unsigned char tail[4];
     if (fstat(fd, st) != 0 || !S_ISREG(st->st_mode) || st->st_size < 18 ||
@@ -1042,7 +1052,31 @@ static bool copy_length(int fd, struct stat *st, uint64_t *len)
     return true;
 }
 
-typedef enum { COPY_NOT, COPY_MORE, COPY_READ } copy_is;
+typedef enum { COPY_NOT, COPY_MORE, COPY_READ, COPY_RETRY } copy_is;
+
+static copy_is probe_copy(int fd, struct stat *st, uint64_t past, const cp_entry *guard, bool exact)
+{
+    uint64_t last;
+    if (!last_member_size(fd, st, &last))
+        return COPY_NOT;
+    if (!guard && last > past)
+        return COPY_MORE;
+
+    void *map = mmap(nullptr, (size_t)st->st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED)
+        return errno == ENOMEM ? COPY_RETRY : COPY_NOT;
+    (void)madvise(map, (size_t)st->st_size, MADV_SEQUENTIAL);
+    copy_look l = { .e = guard, .past = last > past ? 0 : past };
+    gunzip_status status = gunzip(map, (size_t)st->st_size, look_at, &l, nullptr);
+    munmap(map, (size_t)st->st_size);
+    if (status == GUNZIP_NOMEM)
+        return COPY_RETRY;
+    if (guard && (!l.matched || (!exact && written_apart_from_guard(&l))))
+        return COPY_NOT;
+    if (last > past || l.at > past)
+        return COPY_MORE;
+    return l.at == past ? COPY_READ : COPY_NOT;
+}
 
 static copy_is is_copy_of(const cp_entry *e, const char *path, bool exact, struct stat *st)
 {
@@ -1051,26 +1085,13 @@ static copy_is is_copy_of(const cp_entry *e, const char *path, bool exact, struc
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0)
         return COPY_NOT;
-    uint64_t len  = 0;
     uint64_t past = e->skip ? e->until : e->offset;
-    bool     is   = copy_length(fd, st, &len) && len >= past;
-    if (is && e->guard_len) {
-        is        = false;
-        void *map = mmap(nullptr, (size_t)st->st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (map != MAP_FAILED) {
-            (void)madvise(map, (size_t)st->st_size, MADV_SEQUENTIAL);
-            copy_look l = { .e = e, .need = e->guard_at };
-            gunzip(map, (size_t)st->st_size, look_at, &l, nullptr);
-            is = l.at >= e->guard_at && guard_hash(l.guard, e->guard_len) == e->guard_hash &&
-                 (exact || !written_apart_from_guard(&l));
-            munmap(map, (size_t)st->st_size);
-        }
-    }
+    copy_is is = probe_copy(fd, st, past, e->guard_len ? e : nullptr, exact);
     close(fd);
-    return !is ? COPY_NOT : len > past || owes(e) ? COPY_MORE : COPY_READ;
+    return is == COPY_READ && owes(e) ? COPY_MORE : is;
 }
 
-typedef enum { FOLLOW_NOT, FOLLOW_MOVED, FOLLOW_GIVEN } followed;
+typedef enum { FOLLOW_NOT, FOLLOW_MOVED, FOLLOW_GIVEN, FOLLOW_RETRY } followed;
 
 static followed follow(checkpoint *cp, cp_entry *e, const char *found, const struct stat *st,
                        bool read);
@@ -1089,26 +1110,25 @@ static bool copy_named_by_another(const checkpoint *cp, const cp_entry *e, const
 typedef struct {
     char        path[PATH_MAX];
     struct stat st;
-    bool        read;
 } its_copy;
 
-static bool find_its_copy(const checkpoint *cp, uint32_t i, its_copy *c)
+static copy_is find_its_copy(const checkpoint *cp, uint32_t i, its_copy *c)
 {
     const cp_entry *e     = &cp->entries[i];
     const char *slash = strrchr(e->path, '/');
     if (!slash || slash == e->path)
-        return false;
+        return COPY_NOT;
     bool mark = !was_owed(e);
     const char *name = slash + 1;
     const char *dot  = strstr(name, ".log.");
     size_t      stem = dot ? (size_t)(dot - name) + 4 : strlen(name);
     if (stem < 4 || strncmp(name + stem - 4, ".log", 4) != 0)
-        return false;
+        return COPY_NOT;
 
     char   dir[PATH_MAX];
     size_t dir_len = (size_t)(slash - e->path);
     if (dir_len >= sizeof(dir))
-        return false;
+        return COPY_NOT;
     memcpy(dir, e->path, dir_len);
     dir[dir_len] = '\0';
 
@@ -1116,23 +1136,19 @@ static bool find_its_copy(const checkpoint *cp, uint32_t i, its_copy *c)
     found[0]    = '\0';
     if (dot) {
         if (snprintf(found, sizeof(c->path), "%s.gz", e->path) >= (int)sizeof(c->path))
-            return false;
+            return COPY_NOT;
         if (access(found, F_OK) == 0) {
-            if (mark) {
-                c->read = true;
-                return stat(found, &c->st) == 0 && S_ISREG(c->st.st_mode);
-            }
-            copy_is is = is_copy_of(e, found, true, &c->st);
-            c->read    = is == COPY_READ;
-            return is != COPY_NOT;
+            if (mark)
+                return stat(found, &c->st) == 0 && S_ISREG(c->st.st_mode) ? COPY_READ : COPY_NOT;
+            return is_copy_of(e, found, true, &c->st);
         }
         found[0] = '\0';
     }
     if (mark)
-        return false;
+        return COPY_NOT;
     dirread d;
     if (!dirread_open(&d, dir))
-        return false;
+        return COPY_NOT;
     copy_is     best = COPY_NOT;
     const char *n;
     while (best != COPY_READ && (n = dirread_next(&d, nullptr)) != nullptr) {
@@ -1147,6 +1163,10 @@ static bool find_its_copy(const checkpoint *cp, uint32_t i, its_copy *c)
             continue;
         struct stat its;
         copy_is     is = is_copy_of(e, candidate, false, &its);
+        if (is == COPY_RETRY) {
+            best = COPY_RETRY;
+            break;
+        }
         if (is == COPY_NOT || (is == COPY_MORE && best != COPY_NOT))
             continue;
         memcpy(found, candidate, sizeof(c->path));
@@ -1154,23 +1174,25 @@ static bool find_its_copy(const checkpoint *cp, uint32_t i, its_copy *c)
         best  = is;
     }
     dirread_close(&d);
-    c->read = best == COPY_READ;
-    return best != COPY_NOT;
+    return best;
 }
 
 static followed followed_to_its_copy(checkpoint *cp, uint32_t i)
 {
     its_copy c;
-    if (!find_its_copy(cp, i, &c))
+    copy_is is = find_its_copy(cp, i, &c);
+    if (is == COPY_NOT)
         return FOLLOW_NOT;
-    return follow(cp, &cp->entries[i], c.path, &c.st, c.read);
+    if (is == COPY_RETRY)
+        return FOLLOW_RETRY;
+    return follow(cp, &cp->entries[i], c.path, &c.st, is == COPY_READ);
 }
 
 bool checkpoint_copy_holds_rest(const checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
 {
     const cp_entry *e = find(cp, dev, ino, birth);
     its_copy        c;
-    return e && was_owed(e) && find_its_copy(cp, (uint32_t)(e - cp->entries), &c) && !c.read;
+    return e && was_owed(e) && find_its_copy(cp, (uint32_t)(e - cp->entries), &c) == COPY_MORE;
 }
 
 bool checkpoint_leave_to_copy(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth)
@@ -1179,6 +1201,8 @@ bool checkpoint_leave_to_copy(checkpoint *cp, dev_t dev, ino_t ino, uint64_t bir
     if (!e)
         return false;
     followed how = followed_to_its_copy(cp, (uint32_t)(e - cp->entries));
+    if (how == FOLLOW_RETRY)
+        return false;
     if (how == FOLLOW_MOVED) {
         cp->dirty = true;
         return true;
@@ -1237,7 +1261,7 @@ static followed follow(checkpoint *cp, cp_entry *e, const char *found, const str
     }
     char *path = strdup(found);
     if (!path)
-        return FOLLOW_NOT;
+        return FOLLOW_RETRY;
     if (!read)
         log_info("checkpoint: %s is gone; what was not delivered of it is read from the "
                  "kubelet's compressed copy, %s",
@@ -1321,52 +1345,84 @@ static void owe_copies_after(checkpoint *cp, const char *path)
     dirread_close(&d);
 }
 
+static bool check_later_copies(checkpoint *cp, const cp_entry *e)
+{
+    if (e->skip || !is_copy_name(e->path))
+        return true;
+    int fd = open(e->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0)
+        return true;
+    struct stat st;
+    copy_is is = probe_copy(fd, &st, e->offset, nullptr, true);
+    close(fd);
+    if (is == COPY_MORE)
+        owe_copies_after(cp, e->path);
+    return is != COPY_RETRY;
+}
+
 void checkpoint_owe_later_copies(checkpoint *cp)
 {
     uint32_t count = cp->count;
     for (uint32_t i = 0; i < count; i++) {
-        const cp_entry *e = &cp->entries[i];
-        if (e->skip || !is_copy_name(e->path))
-            continue;
-        int fd = open(e->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-        if (fd < 0)
-            continue;
-        struct stat st;
-        uint64_t    len   = 0;
-        bool        owing = copy_length(fd, &st, &len) && len > e->offset;
-        close(fd);
-        if (!owing)
-            continue;
-        char *path = strdup(e->path);
-        if (path)
-            owe_copies_after(cp, path);
-        free(path);
+        if (!check_later_copies(cp, &cp->entries[i])) {
+            cp->entries[i].retry_copy = true;
+            cp->retry_copies = true;
+        }
     }
 }
 
-void checkpoint_copy_found(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+static bool retry_copies_in(checkpoint *cp, const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    size_t dir = slash ? (size_t)(slash + 1 - path) : 0;
+    uint32_t count = cp->count;
+    bool pending = false;
+    for (uint32_t i = 0; i < count; i++) {
+        cp_entry *e = &cp->entries[i];
+        if (!e->retry_copy)
+            continue;
+        if (strncmp(e->path, path, dir) != 0 || strchr(e->path + dir, '/')) {
+            pending = true;
+            continue;
+        }
+        if (!is_copy_name(e->path) && followed_to_its_copy(cp, i) == FOLLOW_RETRY)
+            return false;
+        if (!check_later_copies(cp, e))
+            return false;
+        cp->entries[i].retry_copy = false;
+    }
+    cp->retry_copies = pending;
+    return true;
+}
+
+bool checkpoint_copy_found(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
                            const char *path)
 {
+    if (cp->retry_copies && !retry_copies_in(cp, path))
+        return false;
     size_t len = strlen(path);
     if (!is_copy_name(path) || len >= PATH_MAX || find(cp, dev, ino, birth))
-        return;
+        return true;
     if (plain_file_there(path))
-        return;
+        return true;
     char plain[PATH_MAX];
     memcpy(plain, path, len - 3);
     plain[len - 3] = '\0';
     for (uint32_t i = 0; i < cp->count; i++) {
         if (strcmp(cp->entries[i].path, plain) != 0)
             continue;
-        if (followed_to_its_copy(cp, i) != FOLLOW_NOT) {
+        followed how = followed_to_its_copy(cp, i);
+        if (how == FOLLOW_RETRY)
+            return false;
+        if (how != FOLLOW_NOT) {
             cp->dirty = true;
-            return;
+            return true;
         }
         break;
     }
     bool unread = cp->unknown || cp->records_copies;
     if (!insert(cp, dev, ino, birth, 0, path, !unread))
-        return;
+        return false;
     cp->dirty = true;
     if (unread)
         log_info("checkpoint: %s was never read -- written, rotated and compressed while "
@@ -1376,6 +1432,7 @@ void checkpoint_copy_found(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
         log_debug("checkpoint: %s was on the node before its positions could say whether it "
                   "was read; it is not read",
                   path);
+    return true;
 }
 
 void checkpoint_gc(checkpoint *cp, const char *root)
@@ -1438,6 +1495,12 @@ void checkpoint_gc(checkpoint *cp, const char *root)
             continue;
         }
         followed how = followed_to_its_copy(cp, i);
+        if (how == FOLLOW_RETRY) {
+            cp->entries[i].retry_copy = true;
+            cp->retry_copies = true;
+            i++;
+            continue;
+        }
         if (how == FOLLOW_MOVED) {
             moved++;
             i++;

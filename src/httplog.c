@@ -30,14 +30,17 @@ static void http_fields_index(void)
     ready = true;
 }
 
-static bool all_digits(const char *s, uint32_t n)
+static bool decimal_fits(const char *s, uint32_t n, uint64_t limit)
 {
     if (n == 0 || n > 18)
         return false;
-    for (uint32_t i = 0; i < n; i++)
+    uint64_t value = 0;
+    for (uint32_t i = 0; i < n; i++) {
         if (s[i] < '0' || s[i] > '9')
             return false;
-    return true;
+        value = value * 10 + (uint64_t)(s[i] - '0');
+    }
+    return value <= limit;
 }
 
 static bool looks_like_method(const char *s, uint32_t n)
@@ -50,7 +53,8 @@ static bool looks_like_method(const char *s, uint32_t n)
     return true;
 }
 
-field_mask httplog_slots(const record *r, httplog_val *slot)
+field_mask httplog_slots(const record *r, httplog_val *slot, bool lift_nulls,
+                         uint64_t max_latency_ms)
 {
     record_field_iter it;
     log_field         f;
@@ -70,18 +74,20 @@ field_mask httplog_slots(const record *r, httplog_val *slot)
             if (f.key_len != HTTP_FIELDS[k].len || !mem_eq(f.key, HTTP_FIELDS[k].name, f.key_len))
                 continue;
             unsigned s = HTTP_FIELDS[k].slot;
-            if (slot[s].v || f.val_len == 0)
+            if (slot[s].v || f.val_len == 0 || (lift_nulls && log_field_is_null(f.val, f.val_len)))
                 break;
 
             bool ok = true;
             switch (s) {
             case HTTPLOG_METHOD:   ok = looks_like_method(f.val, f.val_len); break;
-            case HTTPLOG_STATUS:   ok = f.val_len == 3 && all_digits(f.val, 3) &&
-                                   f.val[0] >= '1' && f.val[0] <= '5';
-                              break;
+            case HTTPLOG_STATUS:
+                ok = f.val_len == 3 && f.val[0] >= '1' && decimal_fits(f.val, 3, 599);
+                break;
             case HTTPLOG_REQ_SIZE:
-            case HTTPLOG_RESP_SIZE: ok = all_digits(f.val, f.val_len); break;
-            case HTTPLOG_LATENCY_MS: ok = f.val_len <= 14 && all_digits(f.val, f.val_len); break;
+            case HTTPLOG_RESP_SIZE: ok = decimal_fits(f.val, f.val_len, UINT64_MAX); break;
+            case HTTPLOG_LATENCY_MS:
+                ok = f.val_len <= 14 && decimal_fits(f.val, f.val_len, max_latency_ms);
+                break;
             default: break;
             }
             if (!ok)

@@ -12,6 +12,7 @@
 #include "checkpoint.h"
 #include "cp_query.h"
 #include "deflate.h"
+#include "memstat.h"
 #include "metrics.h"
 #include "mono.h"
 #include "source.h"
@@ -768,7 +769,7 @@ static void test_a_renumbered_device_keeps_its_positions(void)
     scratch_done(path);
 }
 
-static void write_gz(const char *path, const char *text)
+static void write_gz_member(const char *path, const char *text, bool append)
 {
     gzip_ctx *ctx = gzip_new();
     buf       gz  = BUF_INIT;
@@ -776,7 +777,7 @@ static void write_gz(const char *path, const char *text)
     CHECK(ctx != nullptr);
     if (ctx && gzip_stream_begin(ctx, &gz, n) == 0 && gzip_stream_feed(ctx, &gz, text, n) == 0 &&
         gzip_stream_end(ctx, &gz) == 0) {
-        FILE *f = fopen(path, "we");
+        FILE *f = fopen(path, append ? "ae" : "we");
         CHECK(f != nullptr);
         if (f) {
             CHECK(fwrite(gz.p, 1, gz.len, f) == gz.len);
@@ -785,6 +786,11 @@ static void write_gz(const char *path, const char *text)
     }
     buf_free(&gz);
     gzip_free(ctx);
+}
+
+static void write_gz(const char *path, const char *text)
+{
+    write_gz_member(path, text, false);
 }
 
 static bool held_always(void *ud, dev_t dev, ino_t ino, uint64_t birth)
@@ -937,6 +943,75 @@ static void fresh_copy_texts(void)
     snprintf(stamp + n, sizeof(stamp) - n, ".%08ld", now.tv_nsec / 10);
     stamp_lines(COPY_TEXT, stamp);
     stamp_lines(COPY_LONGER, stamp);
+}
+
+static void test_a_copy_with_multiple_members(void)
+{
+    enum { EQUAL, RENAMED, UNGUARDED, EMPTY_END, SPLIT_GUARD };
+    size_t len = sizeof(COPY_TEXT) - 1;
+    for (int i = EQUAL; i <= SPLIT_GUARD; i++) {
+        fresh_copy_texts();
+        bool done = i == EMPTY_END || i == SPLIT_GUARD;
+        char dir[] = "/tmp/logagent-test-cp-members-XXXXXX";
+        CHECK(mkdtemp(dir) != nullptr);
+        char log[600], gz[600], later[600], path[512];
+        snprintf(log, sizeof(log), i == RENAMED ? "%s/5.log" : "%s/5.log.20261212-160116", dir);
+        snprintf(gz, sizeof(gz), "%s/5.log.20261212-160116.gz", dir);
+        snprintf(later, sizeof(later), "%s/5.log.20261212-162000.gz", dir);
+        write_file(log, COPY_TEXT);
+        struct stat st;
+        CHECK(stat(log, &st) == 0);
+        scratch_path(path, sizeof(path));
+        checkpoint *cp = checkpoint_open(path);
+        CHECK(cp != nullptr);
+        if (!cp)
+            return;
+        if (i == UNGUARDED)
+            checkpoint_place(cp, st.st_dev, st.st_ino, path_birth_ns(log), len, log);
+        else
+            read_as_far_as(cp, log, &st, COPY_TEXT, len);
+        if (i == SPLIT_GUARD) {
+            char first[sizeof(COPY_TEXT)];
+            memcpy(first, COPY_TEXT, len - 8);
+            first[len - 8] = '\0';
+            write_gz(gz, first);
+            write_gz_member(gz, COPY_TEXT + len - 8, true);
+        } else {
+            write_gz(gz, COPY_TEXT);
+            const char *last = i == EQUAL ? COPY_TEXT : COPY_LONGER + len;
+            write_gz_member(gz, done ? "" : last, true);
+        }
+        CHECK(unlink(log) == 0);
+        CHECK(checkpoint_copy_holds_rest(cp, st.st_dev, st.st_ino, 0) == !done);
+        if (i == RENAMED && memstat_can_fail()) {
+            memstat_fail_size(64 * 1024);
+            checkpoint_gc(cp, nullptr);
+            memstat_fail_size(0);
+            CHECK_U64(owed_from(cp, gz), UINT64_MAX);
+            CHECK(stat(gz, &st) == 0);
+            CHECK(checkpoint_copy_found(cp, st.st_dev, st.st_ino, path_birth_ns(gz), gz));
+        }
+        checkpoint_gc(cp, nullptr);
+        CHECK(has_mark(cp, gz) == done);
+        CHECK_U64(owed_from(cp, gz), done ? UINT64_MAX : len);
+        write_gz(later, COPY_TEXT);
+        if (i == EQUAL && memstat_can_fail()) {
+            memstat_fail_size(64 * 1024);
+            checkpoint_owe_later_copies(cp);
+            memstat_fail_size(0);
+            CHECK_U64(owed_from(cp, later), UINT64_MAX);
+            CHECK(stat(later, &st) == 0);
+            CHECK(checkpoint_copy_found(cp, st.st_dev, st.st_ino, path_birth_ns(later), later));
+            CHECK_U64(owed_from(cp, later), 0);
+        }
+        checkpoint_owe_later_copies(cp);
+        CHECK_U64(owed_from(cp, later), done ? UINT64_MAX : 0);
+        checkpoint_close(cp);
+        scratch_done(path);
+        unlink(later);
+        unlink(gz);
+        rmdir(dir);
+    }
 }
 
 static void test_a_file_read_to_its_end_marks_its_copy(void)
@@ -3485,6 +3560,7 @@ void suite_checkpoint(void)
              test_gc_drops_the_file_whose_number_a_new_one_has);
     test_run("checkpoint/a-file-read-to-its-end-marks-its-copy",
              test_a_file_read_to_its_end_marks_its_copy);
+    test_run("checkpoint/a-copy-with-multiple-members", test_a_copy_with_multiple_members);
     test_run("checkpoint/a-mark-follows-its-file-into-the-copy",
              test_a_mark_follows_its_file_into_the_copy);
     test_run("checkpoint/a-copy-no-entry-names-is-judged-at-a-start",

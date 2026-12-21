@@ -26,7 +26,8 @@ typedef struct {
     uint32_t    len;
 } httplog_val;
 
-field_mask httplog_slots(const record *r, httplog_val *slot);
+field_mask httplog_slots(const record *r, httplog_val *slot, bool lift_nulls,
+                         uint64_t max_latency_ms);
 
 uint64_t httplog_number(const httplog_val *v);
 

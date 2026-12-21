@@ -96,7 +96,7 @@ bool checkpoint_names_compressed(const checkpoint *cp);
 
 bool checkpoint_records_copies(const checkpoint *cp);
 
-void checkpoint_copy_found(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
+bool checkpoint_copy_found(checkpoint *cp, dev_t dev, ino_t ino, uint64_t birth,
                            const char *path);
 
 const char *checkpoint_dir(const checkpoint *cp);

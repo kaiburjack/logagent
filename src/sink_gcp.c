@@ -374,7 +374,7 @@ static field_mask label_field_mask(const gcp_sink *gs, const record *r)
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
         if (idx >= PARSE_MAX_FIELDS)
             break;
-        if (f.val_len == 0)
+        if (f.val_len == 0 || (gs->lift_nulls && log_field_is_null(f.val, f.val_len)))
             continue;
         if (f.key_len == 0)
             continue;
@@ -442,7 +442,7 @@ typedef struct {
 
 static bool special_shape(gcp_sink *gs, gcp_special_kind k, const char *v, uint32_t n)
 {
-    if (n == 0)
+    if (n == 0 || (gs->lift_nulls && log_field_is_null(v, n)))
         return false;
     switch (k) {
     case SP_TRACE:
@@ -1166,7 +1166,7 @@ static int encode_entry_pb(gcp_sink *gs, buf *b, const record *r, record_text ms
         return -1;
 
     httplog_val   slot[HTTPLOG_COUNT] = { { 0 } };
-    field_mask consumed = httplog_slots(r, slot);
+    field_mask consumed = httplog_slots(r, slot, gs->lift_nulls, UINT64_MAX);
     if (field_mask_any(consumed) && encode_http_request_pb(b, slot) != 0)
         return -1;
 
@@ -1331,7 +1331,7 @@ static int encode_entry(gcp_sink *gs, buf *b, const record *r, record_text msg)
         return -1;
 
     httplog_val   slot[HTTPLOG_COUNT] = { { 0 } };
-    field_mask consumed = httplog_slots(r, slot);
+    field_mask consumed = httplog_slots(r, slot, gs->lift_nulls, UINT64_MAX);
     if (field_mask_any(consumed) &&
         (buf_puts_lit(b, ",") != 0 || encode_http_request(b, slot) != 0))
         return -1;

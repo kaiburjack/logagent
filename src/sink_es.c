@@ -340,7 +340,7 @@ static int put_u64(buf *b, uint64_t v)
 static bool is_ip_literal(const char *s, uint32_t len)
 {
     char tmp[INET6_ADDRSTRLEN];
-    if (len == 0 || len >= sizeof(tmp))
+    if (len == 0 || len >= sizeof(tmp) || memchr(s, '\0', len))
         return false;
     memcpy(tmp, s, len);
     tmp[len] = '\0';
@@ -392,8 +392,7 @@ static int encode_http(buf *b, const httplog_val *slot)
 
     if (slot[HTTPLOG_LATENCY_MS].v) {
         uint64_t ms = httplog_number(&slot[HTTPLOG_LATENCY_MS]);
-        if (ms <= UINT64_MAX / 1000000u &&
-            PUT_NUMBER(b, "event.duration", ms * 1000000u) != 0)
+        if (PUT_NUMBER(b, "event.duration", ms * 1000000u) != 0)
             return -1;
     }
     return 0;
@@ -437,7 +436,7 @@ static int encode_entry(es_sink *es, buf *b, const record *r, record_text msg)
     }
 
     httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
-    field_mask  consumed            = httplog_slots(r, slot);
+    field_mask  consumed = httplog_slots(r, slot, es->lift_nulls, INT64_MAX / 1000000u);
     if (field_mask_any(consumed) && encode_http(b, slot) != 0)
         return -1;
 

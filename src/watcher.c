@@ -1420,12 +1420,18 @@ static constexpr uint64_t DECOMPRESSED_MAX = 4ull << 30;
 typedef struct {
     int      fd;
     uint64_t at;
+    uint64_t budget;
     int      err;
+    bool     waiting;
 } decompressing;
 
 static bool write_decompressed(void *ud, const unsigned char *p, size_t n)
 {
     decompressing *d = ud;
+    if (n > d->budget - d->at) {
+        d->waiting = true;
+        return false;
+    }
     while (n) {
         ssize_t put = pwrite(d->fd, p, n, (off_t)d->at);
         if (put < 0) {
@@ -1442,7 +1448,7 @@ static bool write_decompressed(void *ud, const unsigned char *p, size_t n)
 }
 
 static int decompressed_copy(watcher *w, int gz, const struct stat *st, const char *path,
-                             int *err)
+                             uint64_t budget, int *err)
 {
     *err            = 0;
     const char *dir = w->cp ? checkpoint_dir(w->cp) : nullptr;
@@ -1473,9 +1479,16 @@ static int decompressed_copy(watcher *w, int gz, const struct stat *st, const ch
         return -1;
     }
     (void)madvise(map, (size_t)st->st_size, MADV_SEQUENTIAL);
-    decompressing d   = { .fd = fd };
+    decompressing d   = { .fd = fd, .budget = budget };
     gunzip_status st_ = gunzip(map, (size_t)st->st_size, write_decompressed, &d, nullptr);
     munmap(map, (size_t)st->st_size);
+    if (d.waiting) {
+        close(fd);
+        w->scan.copies_waiting++;
+        return -1;
+    }
+    if (st_ == GUNZIP_NOMEM)
+        d.err = ENOMEM;
     if (d.err) {
         *err = d.err;
         log_warn("watcher: cannot decompress %s into %s: %s; trying again in a minute", path, dir,
@@ -1490,7 +1503,7 @@ static int decompressed_copy(watcher *w, int gz, const struct stat *st, const ch
     return fd;
 }
 
-static uint64_t decoded_length(int gz, const struct stat *st)
+static uint64_t estimated_length(int gz, const struct stat *st)
 {
     unsigned char tail[4];
     uint64_t      len = 0;
@@ -1501,8 +1514,11 @@ static uint64_t decoded_length(int gz, const struct stat *st)
     return len > (uint64_t)st->st_size ? len : (uint64_t)st->st_size;
 }
 
-static uint64_t decoded_held(const watcher *w)
+static uint64_t copy_budget(const watcher *w)
 {
+    uint64_t limit = w->cfg.max_deleted_bytes;
+    if (!limit)
+        return UINT64_MAX;
     uint64_t    held = 0;
     struct stat st;
     for (uint32_t i = 0; i < w->count; i++) {
@@ -1510,7 +1526,10 @@ static uint64_t decoded_held(const watcher *w)
         if (src->compressed && src->fd >= 0 && fstat(src->fd, &st) == 0)
             held += (uint64_t)st.st_size;
     }
-    return held;
+    if (!held)
+        return UINT64_MAX;
+    held += deleted_held(w);
+    return held < limit ? limit - held : 0;
 }
 
 static copy_failure *copy_failure_of(watcher *w, const struct stat *st)
@@ -1546,13 +1565,8 @@ static void copy_decompressed(watcher *w, const struct stat *st)
         *f = w->copy_failed[--w->copy_failed_count];
 }
 
-static void adopt_compressed(watcher *w, const char *path, const struct stat *st)
+static void adopt_compressed(watcher *w, const char *path, const struct stat *st, uint64_t birth)
 {
-    if (find_source(w, st, path, nullptr))
-        return;
-    uint64_t birth = path_birth_ns(path);
-    if (w->scan_first_look)
-        checkpoint_copy_found(w->cp, st->st_dev, st->st_ino, birth, path);
     checkpoint_owed owed;
     checkpoint_kind kind = checkpoint_find(w->cp, st->st_dev, st->st_ino, birth, path, true, &owed);
     bool            stopped = kind == CHECKPOINT_OWES;
@@ -1586,16 +1600,15 @@ static void adopt_compressed(watcher *w, const char *path, const struct stat *st
     int         gz = open_found(w, path, st, &opened, false, &open_failed);
     if (gz < 0)
         return;
-    uint64_t in_use = decoded_held(w);
-    if (w->cfg.max_deleted_bytes && in_use &&
-        in_use + deleted_held(w) + decoded_length(gz, &opened) > w->cfg.max_deleted_bytes) {
+    uint64_t budget = copy_budget(w);
+    if (budget != UINT64_MAX && estimated_length(gz, &opened) > budget) {
         close(gz);
         w->scan.copies_waiting++;
         return;
     }
     uint64_t born = file_birth_ns(gz);
     int      err;
-    int      fd = decompressed_copy(w, gz, &opened, path, &err);
+    int      fd = decompressed_copy(w, gz, &opened, path, budget, &err);
     close(gz);
     if (fd < 0 && err) {
         copy_failed(w, st, err);
@@ -1952,23 +1965,30 @@ static bool grow_scan_files(watcher *w)
     return true;
 }
 
-static void adopt_named(watcher *w, const char *dir, const char *name, bool current)
+static bool adopt_named(watcher *w, const char *dir, const char *name, bool current)
 {
     bool compressed = !current && is_compressed_rotation(name);
     char path[PATH_MAX];
     if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path))
-        return;
+        return true;
 
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
-        return;
+        return true;
     unread_seen(w, &st);
-    if (current)
+    if (current) {
         adopt_file(w, path, &st);
-    else if (compressed)
-        adopt_compressed(w, path, &st);
-    else
+    } else if (compressed) {
+        if (find_source(w, &st, path, nullptr))
+            return true;
+        uint64_t birth = path_birth_ns(path);
+        if (w->scan_first_look && !checkpoint_copy_found(w->cp, st.st_dev, st.st_ino, birth, path))
+            return false;
+        adopt_compressed(w, path, &st, birth);
+    } else {
         adopt_rotated(w, path, &st);
+    }
+    return true;
 }
 
 static void scan_read_out(watcher *w, const char *dir, const dirread *d)
@@ -2025,8 +2045,14 @@ static void scan_container_dir(watcher *w, const char *dir)
     if (sorted) {
         if (count > 1)
             qsort(w->scan_files, count, sizeof(*w->scan_files), by_written);
-        for (uint32_t i = 0; i < count; i++)
-            adopt_named(w, dir, w->scan_names.p + w->scan_files[i].at, w->scan_files[i].current);
+        for (uint32_t i = 0; i < count; i++) {
+            const dir_file *f = &w->scan_files[i];
+            if (!adopt_named(w, dir, w->scan_names.p + f->at, f->current)) {
+                errno = ENOMEM;
+                scan_failed(w, dir);
+                break;
+            }
+        }
     } else {
         errno = ENOMEM;
         scan_failed(w, dir);
@@ -2131,9 +2157,14 @@ void watcher_scan(watcher *w)
     if (w->cfg.accept || w->cfg.routes_nowhere) {
         for (uint32_t i = 0; i < w->count; i++) {
             source *src = w->sources[i];
-            if (src->excluded || src->forget_position ||
-                (!src->awaiting_rules && (src->fd < 0 || (!src->seen && !src->retired))))
+            if (src->excluded || src->forget_position)
                 continue;
+            if (!src->awaiting_rules) {
+                if (!src->seen && !src->retired)
+                    continue;
+                if (src->fd < 0 && !(src->compressed && tailer_has_buffered(src)))
+                    continue;
+            }
 
             bool          unroutable;
             filter_result v = verdict_of(w, &src->pod, &unroutable);
@@ -2146,7 +2177,7 @@ void watcher_scan(watcher *w)
             }
             if (src->awaiting_rules) {
                 src->awaiting_rules = false;
-                src->maybe_more     = true;
+                src->maybe_more     = src->fd >= 0;
             }
             if (v == FILTER_SELF) {
                 stop_by_rule(w, src);

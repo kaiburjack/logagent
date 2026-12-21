@@ -69,7 +69,7 @@ static void test_recognises_an_access_log(void)
         return;
 
     httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
-    field_mask  consumed            = httplog_slots(r, slot);
+    field_mask  consumed            = httplog_slots(r, slot, false, UINT64_MAX);
 
     CHECK_U64(low64(consumed), 0x3ff);
 
@@ -100,7 +100,7 @@ static void test_the_gate(void)
     if (!r)
         return;
     httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
-    CHECK(!field_mask_any(httplog_slots(r, slot)));
+    CHECK(!field_mask_any(httplog_slots(r, slot, false, UINT64_MAX)));
     for (int i = 0; i < HTTPLOG_COUNT; i++)
         check_slot(slot, i, nullptr);
     record_release(r);
@@ -110,7 +110,7 @@ static void test_the_gate(void)
     CHECK(r != nullptr);
     if (r) {
         httplog_val s2[HTTPLOG_COUNT] = { { nullptr, 0 } };
-        CHECK(field_mask_any(httplog_slots(r, s2)));
+        CHECK(field_mask_any(httplog_slots(r, s2, false, UINT64_MAX)));
         check_slot(s2, HTTPLOG_STATUS, "200");
         record_release(r);
     }
@@ -120,7 +120,7 @@ static void test_the_gate(void)
     CHECK(r != nullptr);
     if (r) {
         httplog_val s3[HTTPLOG_COUNT] = { { nullptr, 0 } };
-        CHECK(field_mask_any(httplog_slots(r, s3)));
+        CHECK(field_mask_any(httplog_slots(r, s3, false, UINT64_MAX)));
         check_slot(s3, HTTPLOG_METHOD, "POST");
         record_release(r);
     }
@@ -142,7 +142,7 @@ static void test_values_are_checked(void)
         return;
 
     httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
-    CHECK(!field_mask_any(httplog_slots(r, slot)));
+    CHECK(!field_mask_any(httplog_slots(r, slot, false, UINT64_MAX)));
     check_slot(slot, HTTPLOG_METHOD, nullptr);
     check_slot(slot, HTTPLOG_STATUS, nullptr);
     check_slot(slot, HTTPLOG_RESP_SIZE, nullptr);
@@ -156,7 +156,7 @@ static void test_values_are_checked(void)
     CHECK(r != nullptr);
     if (r) {
         httplog_val s2[HTTPLOG_COUNT] = { { nullptr, 0 } };
-        field_mask  consumed          = httplog_slots(r, s2);
+        field_mask  consumed          = httplog_slots(r, s2, false, UINT64_MAX);
         CHECK_U64(low64(consumed), 1);
         check_slot(s2, HTTPLOG_RESP_SIZE, nullptr);
         check_slot(s2, HTTPLOG_LATENCY_MS, nullptr);
@@ -168,7 +168,7 @@ static void test_values_are_checked(void)
     CHECK(r != nullptr);
     if (r) {
         httplog_val s3[HTTPLOG_COUNT] = { { nullptr, 0 } };
-        CHECK_U64(low64(httplog_slots(r, s3)), 3);
+        CHECK_U64(low64(httplog_slots(r, s3, false, UINT64_MAX)), 3);
         check_slot(s3, HTTPLOG_LATENCY_MS, "99999999999999");
         record_release(r);
     }
@@ -177,7 +177,7 @@ static void test_values_are_checked(void)
     CHECK(r != nullptr);
     if (r) {
         httplog_val s4[HTTPLOG_COUNT] = { { nullptr, 0 } };
-        CHECK_U64(low64(httplog_slots(r, s4)), 1);
+        CHECK_U64(low64(httplog_slots(r, s4, false, UINT64_MAX)), 1);
         check_slot(s4, HTTPLOG_LATENCY_MS, nullptr);
         record_release(r);
     }
@@ -193,9 +193,32 @@ static void test_first_spelling_wins(void)
     if (!r)
         return;
     httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
-    field_mask  consumed            = httplog_slots(r, slot);
+    field_mask  consumed            = httplog_slots(r, slot, false, UINT64_MAX);
     check_slot(slot, HTTPLOG_RESP_SIZE, "10");
     CHECK_U64(low64(consumed) & 4u, 0);
+    record_release(r);
+}
+
+static void test_unmapped_values_stay_in_payload(void)
+{
+    const log_field fields[] = {
+        F("status", "200"), F("path", "null"), F("duration", "9223372036855"),
+        F("duration_ms", "42"),
+    };
+    record *r = rec_with(fields, _Countof(fields));
+    CHECK(r != nullptr);
+    if (!r)
+        return;
+
+    httplog_val raw[HTTPLOG_COUNT] = { 0 };
+    CHECK_U64(low64(httplog_slots(r, raw, false, UINT64_MAX)), 7);
+    check_slot(raw, HTTPLOG_URL, "null");
+    check_slot(raw, HTTPLOG_LATENCY_MS, "9223372036855");
+
+    httplog_val ecs[HTTPLOG_COUNT] = { 0 };
+    CHECK_U64(low64(httplog_slots(r, ecs, true, INT64_MAX / 1000000u)), 9);
+    check_slot(ecs, HTTPLOG_URL, nullptr);
+    check_slot(ecs, HTTPLOG_LATENCY_MS, "42");
     record_release(r);
 }
 
@@ -206,7 +229,7 @@ static void test_empty_and_absent(void)
     CHECK(r != nullptr);
     if (r) {
         httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
-        CHECK(field_mask_any(httplog_slots(r, slot)));
+        CHECK(field_mask_any(httplog_slots(r, slot, false, UINT64_MAX)));
         check_slot(slot, HTTPLOG_METHOD, nullptr);
         record_release(r);
     }
@@ -215,7 +238,7 @@ static void test_empty_and_absent(void)
     CHECK(r != nullptr);
     if (r) {
         httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
-        CHECK(!field_mask_any(httplog_slots(r, slot)));
+        CHECK(!field_mask_any(httplog_slots(r, slot, false, UINT64_MAX)));
         record_release(r);
     }
 }
@@ -250,7 +273,7 @@ static void test_beyond_the_mask(void)
     if (!r)
         return;
     httplog_val slot[HTTPLOG_COUNT] = { { nullptr, 0 } };
-    field_mask  consumed            = httplog_slots(r, slot);
+    field_mask  consumed            = httplog_slots(r, slot, false, UINT64_MAX);
 
     check_slot(slot, HTTPLOG_STATUS, "200");
     check_slot(slot, HTTPLOG_METHOD, "GET");
@@ -268,6 +291,7 @@ void suite_httplog(void)
     test_run("httplog/the-gate", test_the_gate);
     test_run("httplog/values-are-checked", test_values_are_checked);
     test_run("httplog/first-spelling-wins", test_first_spelling_wins);
+    test_run("httplog/unmapped-values-stay-in-payload", test_unmapped_values_stay_in_payload);
     test_run("httplog/empty-and-absent", test_empty_and_absent);
     test_run("httplog/beyond-the-mask", test_beyond_the_mask);
 }

@@ -494,6 +494,10 @@ A copy whose rotated name another position has belongs to that file only. The ag
 rest from the copy. A file it still has open, or has lines of that a sink has not confirmed, is
 read through what it holds. Its copy is left alone until a start needs it.
 
+The agent reads a gzip file with several members as one continuous log. The saved position
+and the disk budget count uncompressed bytes across all members. If the agent runs out of
+memory while matching a copy to a position, it keeps the position and retries on a later scan.
+
 The copy is decompressed into a file in the positions' directory (`checkpoint.path`), unlinked
 at once. It takes the plain file's disk space while read, and none after. No writer can append
 to this private file, so the agent closes it at EOF without waiting for `input.rotated_linger`.
@@ -1648,8 +1652,10 @@ application's own `duration=` from becoming a latency it never meant.
 
 ECS types `client.ip` as an `ip`, and Elasticsearch refuses the whole *document* if
 such a field is not an address. Proxies often log `10.0.0.1:53124` or a hostname. So
-the sink checks the value and sends a non-address to `client.address`, ECS's field
-for this.
+the sink checks the entire value and sends a non-address to `client.address`.
+
+If a duration in milliseconds would exceed the signed 64-bit range in nanoseconds,
+the sink keeps the original field under `labels.` and omits `event.duration`.
 
 Fields mapped into the request are not repeated under `labels.`, unless
 `label_fields` names one; then it also goes where you asked.
@@ -3467,8 +3473,10 @@ have seen. On one line from a live mesh, fifty-three of eighty-nine fields were 
 entry's bytes on sinks billed by the byte.
 
 Turn it on when a fixed downstream schema needs every entry in the same shape, whatever headers a
-request carried. Cloud Logging and Elasticsearch write a real `null`. Loki and OTLP omit the
-field. With `body: message`, OTLP keeps the original line if no message was selected.
+request carried. Cloud Logging and Elasticsearch write a real `null`. Null request fields
+stay in the payload as ordinary fields. Cloud Logging also keeps null labels, trace IDs
+and span IDs in the payload. Loki and OTLP omit the field. With `body: message`, OTLP
+keeps the original line if no message was selected.
 
 The decision is made at the lift, the last place the *type* is known: after it, a null and the
 string `"null"` are the same four bytes. So the setting is passed to the sinks, not guessed there.

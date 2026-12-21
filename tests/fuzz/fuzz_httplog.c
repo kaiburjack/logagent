@@ -64,8 +64,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (!r)
         return 0;
 
+    bool        lift_nulls          = (size & 1) != 0;
+    uint64_t    limit               = (size & 2) ? INT64_MAX / 1000000u : UINT64_MAX;
     httplog_val slot[HTTPLOG_COUNT] = { 0 };
-    field_mask  mask                = httplog_slots(r, slot);
+    field_mask  mask                = httplog_slots(r, slot, lift_nulls, limit);
 
     const char *blob     = record_blob(r);
     const char *blob_end = blob + record_blob_len(r);
@@ -79,6 +81,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         taken++;
         FUZZ_ASSERT(slot[i].v >= blob && slot[i].v + slot[i].len <= blob_end,
                     "a slot pointing outside the record it came from");
+        FUZZ_ASSERT(!lift_nulls || !log_field_is_null(slot[i].v, slot[i].len),
+                    "a null promoted to a request field");
+        if (i == HTTPLOG_LATENCY_MS)
+            FUZZ_ASSERT(httplog_number(&slot[i]) <= limit, "latency exceeds the sink's range");
         sink_bytes(slot[i].v, slot[i].len);
         sink_u64(httplog_number(&slot[i]));
     }
@@ -90,7 +96,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
 
     httplog_val again[HTTPLOG_COUNT] = { 0 };
-    field_mask  mask2 = httplog_slots(r, again);
+    field_mask  mask2 = httplog_slots(r, again, lift_nulls, limit);
     FUZZ_ASSERT(memcmp(&mask2, &mask, sizeof(mask)) == 0,
                 "two different answers about one record");
     FUZZ_ASSERT(memcmp(again, slot, sizeof(slot)) == 0, "two different slot sets");
