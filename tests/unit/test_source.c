@@ -478,7 +478,7 @@ static void test_record_accounting(void)
     CHECK_U64(record_live_bytes(), sizeof(record) + 10);
     CHECK_U64(record_footprint(r), sizeof(record) + 10);
     CHECK(record_footprint(r) <= 32 + spec.msg_len);
-    CHECK(!r->has_origin);
+    CHECK(r->origin == ORIGIN_NONE);
     CHECK_U64(record_origin_of(r).line_count, 1);
     CHECK_U64(record_origin_of(r).stamp, record_stamp(spec.ts_ns));
 
@@ -489,7 +489,7 @@ static void test_record_accounting(void)
     r = record_new(&spec);
     CHECK(r != nullptr);
     if (r) {
-        CHECK(r->has_origin);
+        CHECK(r->origin == ORIGIN_FULL);
         CHECK_U64(record_origin_of(r).line_count, 3);
         CHECK_U64(record_footprint(r), sizeof(record) + 10 + sizeof(record_origin));
         CHECK_U64(record_live_bytes(), record_footprint(r));
@@ -529,11 +529,10 @@ static void test_record_without_fields(void)
         CHECK(r && !keys && !s->field_keys && !s->key_users);
         if (!r)
             continue;
-        static const size_t origins[] = { 0, sizeof(uint32_t), sizeof(record_origin),
+        static const size_t origins[] = { 0, sizeof(uint32_t), 2 * sizeof(uint32_t),
                                          sizeof(record_origin) };
         size_t extra = origins[i % 4];
-        if (spec.seq >= RECORD_WIDE_SEQ)
-            extra += sizeof(spec.seq);
+        CHECK(r->seq != RECORD_WIDE_SEQ);
         CHECK_U64(record_footprint(r), sizeof(*r) + n + extra);
         CHECK_U64(record_live_bytes(), before + record_footprint(r));
         CHECK_U64(record_blob_len(r), 0);
@@ -601,6 +600,47 @@ static void test_record_ids_during_handoff(void)
     source_release(s);
 }
 
+static void test_record_sequence_base(void)
+{
+    source *s = make_source(8);
+    s->ring_head = s->ring_tail = (UINT64_C(1) << 42) + 99;
+    record_spec spec = { .src = s, .read_ms = 9 };
+    CHECK(source_track(s, 1, &spec.seq));
+    record *old = record_new(&spec);
+    CHECK(old && old->seq == 0);
+    record_ref(old);
+    record_release(old);
+    CHECK_U64(s->seq_users, 1);
+    source_seek(s, 0);
+    s->ring_head = s->ring_tail = spec.seq + RECORD_WIDE_SEQ;
+    CHECK(source_track(s, 2, &spec.seq));
+    record *wide = record_new(&spec);
+    CHECK(wide && wide->seq == RECORD_WIDE_SEQ);
+    char first[RECORD_ID_SUFFIX_MAX + 1] = { 0 }, retry[sizeof(first)] = { 0 };
+    record_write_id_suffix(first, wide);
+    record_abandon(old);
+    CHECK_U64(s->seq_users, 0);
+
+    for (unsigned i = 0; i < 2; i++) {
+        CHECK(source_track(s, 3 + i, &spec.seq));
+        record *r = record_new(&spec);
+        CHECK(r && r->seq == i);
+        CHECK_U64(record_footprint(r), sizeof(record));
+        char id[sizeof(first)] = { 0 }, end[32];
+        record_write_id_suffix(id, r);
+        snprintf(end, sizeof(end), "-%llu", (unsigned long long)spec.seq);
+        CHECK(strstr(id, end) && strcmp(id, first));
+        record_release(r);
+        CHECK_U64(s->safe_offset, 0);
+    }
+    record_write_id_suffix(retry, wide);
+    CHECK_STR(retry, first);
+    record_release(wide);
+    CHECK_U64(s->safe_offset, 4);
+    CHECK_U64(s->seq_users, 0);
+    source_release(s);
+}
+
 static void test_record_extended_sizes_and_sequences(void)
 {
     uint64_t before = record_live_bytes();
@@ -616,9 +656,8 @@ static void test_record_extended_sizes_and_sequences(void)
         spec.end_offset = 100 + i;
         spec.stamp_ns = i % 2;
         CHECK(source_track(s, spec.end_offset, &spec.seq));
-        // Cross the size escape with a wide sequence and both origin sizes.
         size_t tail = 253 + i;
-        size_t origin = spec.stamp_ns ? sizeof(record_origin) : sizeof(uint32_t);
+        size_t origin = (spec.stamp_ns ? 2u : 1u) * sizeof(uint32_t);
         size_t blob = tail - origin - (i ? sizeof(uint64_t) : 0);
         field.val_len = (uint32_t)blob - 3;
         record *r = rows[i] = record_new(&spec);
@@ -706,14 +745,10 @@ static void test_record_page_handoff(void)
     for (size_t i = 0; i < N; i++) {
         record *r = rqueue_peek(&q);
         record_ref(r);
-        CHECK(rqueue_pop_for_handoff(&q) == nullptr);
-        CHECK(rqueue_peek(&q) == r);
-        record_release(r);
         queued -= record_footprint(r);
         rows[i] = i % 3 ? rqueue_pop_for_handoff(&q) : rqueue_pop(&q);
-        CHECK(rows[i] && record_prefix_len(rows[i]) == (i % 3 ? 0 : RECORD_PREFIX));
-        if (i % 3 && rows[i])
-            CHECK(!rows[i]->paged);
+        CHECK(rows[i] == r && record_prefix_len(r) == RECORD_PREFIX);
+        record_release(r);
         CHECK_U64(rqueue_bytes(&q), queued);
     }
     rqueue_free(&q);
@@ -1588,6 +1623,12 @@ static void test_a_record_is_told_apart_by_its_stamp(void)
         return;
     }
     CHECK_U64(record_origin_of(before).end_offset, 42);
+    CHECK(before->origin == ORIGIN_STAMPED);
+    CHECK_U64(record_footprint(before), sizeof(record) + spec.msg_len + 2 * sizeof(uint32_t));
+    char expected[RECORD_ID_SUFFIX_MAX + 1], suffix[sizeof(expected)] = { 0 };
+    snprintf(expected, sizeof(expected), "%x-42", record_stamp(spec.stamp_ns));
+    CHECK_U64(record_write_id_suffix(suffix, before), strlen(expected));
+    CHECK_STR(suffix, expected);
 
     source_seek(s, 0);
 
@@ -1629,7 +1670,7 @@ static void test_a_record_is_told_apart_by_its_stamp(void)
     source_release(s);
 }
 
-static void test_record_keeps_its_own_offset(void)
+static void check_record_offset_limit(uint64_t stamp)
 {
     source  *s = make_source(8);
     uint64_t a, b;
@@ -1639,9 +1680,9 @@ static void test_record_keeps_its_own_offset(void)
     CHECK(source_track(s, limit + 1, &b));
 
     record_spec sa = { .src = s, .seq = a, .end_offset = limit, .ts_ns = 1, .msg = "a",
-                       .msg_len = 1 };
+                       .msg_len = 1, .stamp_ns = stamp };
     record_spec sb = { .src = s, .seq = b, .end_offset = limit + 1, .ts_ns = 2, .msg = "b",
-                       .msg_len = 1 };
+                       .msg_len = 1, .stamp_ns = stamp };
     record     *ra = record_new(&sa);
     record     *rb = record_new(&sb);
     CHECK(ra != nullptr);
@@ -1649,16 +1690,24 @@ static void test_record_keeps_its_own_offset(void)
 
     if (ra && rb) {
         source_seek(s, 0);
-        CHECK_U64(record_footprint(ra), sizeof(record) + 1 + sizeof(uint32_t));
+        CHECK_U64(record_footprint(ra), sizeof(record) + 1 + (stamp ? 2u : 1u) * sizeof(uint32_t));
         CHECK_U64(record_footprint(rb), sizeof(record) + 1 + sizeof(record_origin));
         CHECK_U64(record_origin_of(ra).end_offset, limit);
         CHECK_U64(record_origin_of(rb).end_offset, limit + 1);
+        CHECK_U64(record_origin_of(ra).stamp, record_stamp(stamp ? stamp : sa.ts_ns));
+        CHECK_U64(record_origin_of(rb).stamp, record_stamp(stamp ? stamp : sb.ts_ns));
     }
     if (ra)
         record_release(ra);
     if (rb)
         record_release(rb);
     source_release(s);
+}
+
+static void test_record_keeps_its_own_offset(void)
+{
+    check_record_offset_limit(0);
+    check_record_offset_limit(UINT64_MAX);
 }
 
 static void test_record_field_blob_round_trip(void)
@@ -1925,7 +1974,7 @@ static void test_logfmt_longest_line(void)
     source *s = make_source(8);
     record_keys *keys = nullptr;
     log_field fields[RECORD_LOGFMT_FIELDS];
-    char line[RECORD_LOGFMT_MAX];
+    char line[RECORD_LINE_CACHE_BYTES];
     // At the limit all 32 pairs are quoted, with no trailing space.
     for (unsigned i = 0; i < _Countof(fields); i++) {
         char *key = line + i * 127;
@@ -2029,7 +2078,7 @@ static void test_logfmt_repeated_values(void)
         record_text msg = record_message_view(r, &cache);
         CHECK_MEM(msg.p, msg.len, expected[j]);
         CHECK_U64(record_field_data_bytes(r), sizes[j]);
-        CHECK_U64(r->seq, RECORD_WIDE_SEQ);
+        CHECK_U64(r->seq, j);
         CHECK_U64(record_origin_of(r).end_offset, 100 + j);
         CHECK_U64(record_origin_of(r).stamp, record_stamp(42));
         record_field_iter it;
@@ -2211,7 +2260,7 @@ static void test_logfmt_tagged_layouts(void)
         CHECK_U64(record_origin_of(r).end_offset, 100 + j);
         CHECK_U64(record_origin_of(r).line_count, 3);
         CHECK_U64(record_origin_of(r).stamp, record_stamp(17));
-        CHECK_U64(r->seq, RECORD_WIDE_SEQ);
+        CHECK_U64(r->seq, j);
         record_field_iter it;
         record_fields_begin(r, &it);
         logfmt_summary info;
@@ -2845,13 +2894,10 @@ static void test_record_shared_value_rows(void)
             record_write_message(full, r);
             CHECK_MEM(full, sizeof(full), message);
             if (i == 3) {
-                // The table may be detached. The wide sequence and origin must
-                // survive moving the message back into the record on reload.
-                record *next = record_for_handoff(r);
-                CHECK(next != nullptr);
-                if (next)
-                    r = next;
-                CHECK_MEM(r->msg, r->msg_len, message);
+                CHECK(record_for_handoff(r) == r);
+                record_line_cache cache = { 0 };
+                record_text view = record_message_view(r, &cache);
+                CHECK_MEM(view.p, view.len, message);
             }
             CHECK_U64(record_blob_len(r), indexed ? 1 : len + 3);
             CHECK_U64(record_field_data_bytes(r), len + 33);
@@ -2990,18 +3036,15 @@ static void test_record_variable_prefix(void)
             record_write_message(out, r);
             CHECK(!memcmp(out, msg, spec.msg_len));
             uint64_t live = record_live_bytes();
-            record *full = record_for_handoff(r);
-            CHECK(full != nullptr);
-            if (full) {
-                CHECK_U64(record_live_bytes(), live + saved);
-                CHECK_U64(record_prefix_len(full), 0);
-                CHECK_U64(record_value_index(full), record_value_index(first));
-                CHECK_U64(full->msg_len, spec.msg_len);
-                CHECK(!memcmp(full->msg, msg, spec.msg_len));
-                CHECK_U64(record_origin_of(full).end_offset, spec.end_offset);
-                CHECK_U64(record_origin_of(full).line_count, 2);
-            }
-            record_release(full ? full : r);
+            CHECK(record_for_handoff(r) == r);
+            CHECK_U64(record_live_bytes(), live);
+            record_line_cache cache = { .layout = msg };
+            record_text view = record_message_view(r, &cache);
+            CHECK(view.len == spec.msg_len && !memcmp(view.p, msg, spec.msg_len));
+            CHECK(!saved || cache.layout == nullptr);
+            CHECK_U64(record_origin_of(r).end_offset, spec.end_offset);
+            CHECK_U64(record_origin_of(r).line_count, 2);
+            record_release(r);
             if (!cut && i < sizeof(msg))
                 msg[i] ^= 1;
         }
@@ -3093,14 +3136,12 @@ static void test_record_interleaved_prefixes(void)
             char id[RECORD_ID_SUFFIX_MAX + 1] = { 0 };
             record_write_id_suffix(id, r);
             record_ref(r);
-            CHECK(record_for_handoff(r) == nullptr);
+            CHECK(record_for_handoff(r) == r);
             record_release(r);
-            record *full = record_for_handoff(r);
-            CHECK(full != nullptr);
-            if (full)
-                r = full;
-            CHECK_U64(r->msg_len, len);
-            CHECK(r->msg_len == len && !memcmp(r->msg, want[i], len));
+            CHECK(record_for_handoff(r) == r);
+            record_line_cache cache = { 0 };
+            record_text view = record_message_view(r, &cache);
+            CHECK(view.len == len && !memcmp(view.p, want[i], len));
             CHECK_U64(record_origin_of(r).end_offset, offset - _Countof(rows) + j);
             CHECK_U64(record_origin_of(r).line_count, 1 + i % 3);
             char after[RECORD_ID_SUFFIX_MAX + 1] = { 0 };
@@ -3274,6 +3315,7 @@ static void test_record_copy_message(void)
 
 static void test_record_header_limits(void)
 {
+    CHECK(record_new(&(record_spec){ 0 }) == nullptr);
     source *s = make_source(8);
     log_field fields[UINT8_MAX + 1u];
     for (size_t i = 0; i < _Countof(fields); i++)
@@ -3291,7 +3333,7 @@ static void test_record_header_limits(void)
     record_keys_release(keys);
     CHECK(r != nullptr);
     if (r) {
-        CHECK(r->has_origin);
+        CHECK(r->origin == ORIGIN_FULL);
         CHECK_U64(record_footprint(r), sizeof(record) + sizeof(uint32_t) + record_blob_len(r) +
                                            sizeof(record_origin));
         CHECK_U64(r->ts_ns, spec.ts_ns);
@@ -3576,6 +3618,7 @@ void suite_source(void)
     test_run("record/without-fields", test_record_without_fields);
     test_run("record/extended-sizes-and-sequences", test_record_extended_sizes_and_sequences);
     test_run("record/ids-during-handoff", test_record_ids_during_handoff);
+    test_run("record/sequence-base", test_record_sequence_base);
     test_run("record/cache", test_record_cache_keeps_blocks_for_the_next);
     test_run("record/page-handoff", test_record_page_handoff);
     test_run("record/page-plain", test_record_page_plain);

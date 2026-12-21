@@ -199,6 +199,8 @@ struct source {
     uint32_t ml_doc_gen;
     uint32_t ml_meta_gen;
 
+    uint32_t       seq_users;
+    uint64_t       seq_base;
     void          *ring;
     uint32_t       ring_cap;
     uint32_t       ring_max;

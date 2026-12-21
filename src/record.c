@@ -449,7 +449,7 @@ static void store_message_fields(char *p, const record_spec *spec, uint32_t byte
 
 // Both the key/value bytes and the complete line (including '=', quotes
 // and spaces) fit in one 16-bit length each.
-static_assert(RECORD_LOGFMT_FIELDS <= 32 && RECORD_LOGFMT_MAX <= UINT16_MAX);
+static_assert(RECORD_LOGFMT_FIELDS <= 32 && RECORD_LINE_CACHE_BYTES <= UINT16_MAX);
 
 // The line can be assembled at encode time by any destination.
 // Check every byte outside the spans, including the final delimiter.
@@ -522,7 +522,7 @@ static record_keys *size_fields(const record_spec *spec, record_keys **cache,
                                 record_width *width, size_t *blob, uint32_t *quotes)
 {
     if (spec->layout == RECORD_KEYS_LOGFMT && cache && spec->msg &&
-        spec->msg_len >= 128 && spec->msg_len <= RECORD_LOGFMT_MAX &&
+        spec->msg_len >= 128 && spec->msg_len <= RECORD_LINE_CACHE_BYTES &&
         spec->field_count >= 2 && spec->field_count <= RECORD_LOGFMT_FIELDS) {
         record_keys *compact = logfmt_values(spec, cache, quotes, blob);
         if (compact) {
@@ -899,10 +899,10 @@ record *record_new(const record_spec *spec)
 [[gnu::always_inline]] static inline record *build_record(const record_spec *spec,
                                                         record_keys **cache, uint32_t count)
 {
-    if (count > UINT8_MAX || spec->msg_len > UINT32_MAX)
-        return nullptr;
     source *src = spec->src;
-    if (cache && (!src || (src->field_keys && src->field_keys != *cache)))
+    if (!src || count > UINT8_MAX || spec->msg_len > UINT32_MAX)
+        return nullptr;
+    if (cache && src->field_keys && src->field_keys != *cache)
         cache = nullptr;
     size_t       blob         = 0;
     record_width width        = FIELD_WIDTH_8;
@@ -971,11 +971,20 @@ record *record_new(const record_spec *spec)
         }
     }
 
-    bool origin = spec->end_offset || spec->stamp_ns || spec->line_count > 1;
-    bool short_origin = origin && spec->end_offset <= UINT32_MAX && spec->line_count <= 1 &&
-                        (!spec->stamp_ns || spec->stamp_ns == spec->ts_ns);
-    bool wide_seq = spec->seq >= RECORD_WIDE_SEQ;
-    size_t extra = blob + record_origin_bytes(origin, short_origin) +
+    record_origin_kind origin = ORIGIN_NONE;
+    if (spec->end_offset > UINT32_MAX || spec->line_count > 1)
+        origin = ORIGIN_FULL;
+    else if (spec->stamp_ns && spec->stamp_ns != spec->ts_ns)
+        origin = ORIGIN_STAMPED;
+    else if (spec->end_offset || spec->stamp_ns)
+        origin = ORIGIN_OFFSET;
+    uint64_t delta = spec->seq - src->seq_base;
+    if (delta >= RECORD_WIDE_SEQ && !src->seq_users) {
+        src->seq_base = spec->seq;
+        delta = 0;
+    }
+    bool wide_seq = delta >= RECORD_WIDE_SEQ;
+    size_t extra = blob + record_origin_bytes(origin) +
                    (wide_seq ? sizeof(uint64_t) : 0);
     if (extra >= UINT8_MAX)
         extra += sizeof(uint32_t);
@@ -989,13 +998,12 @@ record *record_new(const record_spec *spec)
         return nullptr;
 
     r->ts_ns           = spec->ts_ns;
-    r->seq             = (wide_seq ? RECORD_WIDE_SEQ : (uint32_t)spec->seq) & RECORD_WIDE_SEQ;
+    r->seq             = (wide_seq ? RECORD_WIDE_SEQ : (uint32_t)delta) & RECORD_WIDE_SEQ;
     r->extra           = extra >= UINT8_MAX ? UINT8_MAX : (uint8_t)extra;
     r->src             = src;
     r->read_ms         = spec->read_ms;
     r->msg_len         = (uint32_t)inline_len;
-    r->has_origin      = origin;
-    r->short_origin    = short_origin;
+    r->origin          = origin;
     r->refs            = 1;
     r->paged           = paged;
     r->field_count     = (uint8_t)count;
@@ -1043,10 +1051,14 @@ record *record_new(const record_spec *spec)
         store_columns(fields, spec, columns, saved, shared_tail);
     else if (count)
         store_fields(fields, spec->fields, count, width, keys != nullptr, shared_tail);
-    if (short_origin) {
+    if (origin == ORIGIN_OFFSET || origin == ORIGIN_STAMPED) {
         uint32_t end = (uint32_t)spec->end_offset;
         memcpy(fields + blob, &end, sizeof(end));
-    } else if (origin) {
+        if (origin == ORIGIN_STAMPED) {
+            uint32_t stamp = record_stamp(spec->stamp_ns);
+            memcpy(fields + blob + sizeof(end), &stamp, sizeof(stamp));
+        }
+    } else if (origin == ORIGIN_FULL) {
         record_origin data = {
             .end_offset = spec->end_offset,
             .stamp      = record_stamp(spec->stamp_ns ? spec->stamp_ns : spec->ts_ns),
@@ -1056,6 +1068,8 @@ record *record_new(const record_spec *spec)
     }
     if (wide_seq)
         memcpy((char *)r + footprint - sizeof(spec->seq), &spec->seq, sizeof(spec->seq));
+    else
+        src->seq_users++;
 
     source_ref(src);
     g_live_bytes += footprint;
@@ -1189,11 +1203,9 @@ void record_write_message(char *out, const record *r)
     record_copy_message(out, r->msg, r->msg_len);
 }
 
-// All sinks accept packed logfmt, even when other queues still hold it.
-// Only a single-owner message with a shared prefix needs expansion.
 record *record_for_handoff(record *r)
 {
-    if (r->field_width != FIELD_VALUES_PREFIXED)
+    if (r->field_width != FIELD_VALUES_PREFIXED || record_message_len(r) <= RECORD_LINE_CACHE_BYTES)
         return r;
     if (r->refs != 1)
         return nullptr;
@@ -1245,7 +1257,7 @@ uint16_t record_key_lengths(const record *r)
 static uint64_t record_sequence(const record *r)
 {
     if (r->seq != RECORD_WIDE_SEQ)
-        return r->seq;
+        return r->src->seq_base + r->seq;
     return load_u64((const char *)r + record_footprint(r) - sizeof(uint64_t));
 }
 
@@ -1273,6 +1285,8 @@ static void record_drop(record *r, bool settle)
     size_t footprint = record_footprint(r);
     if (settle)
         source_ack(r->src, record_sequence(r));
+    if (r->seq != RECORD_WIDE_SEQ)
+        r->src->seq_users--;
     if (r->shared_keys && --r->src->key_users == 0) {
         record_keys *keys = r->src->field_keys;
         r->src->field_keys = nullptr;

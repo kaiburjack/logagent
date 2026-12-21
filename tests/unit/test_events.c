@@ -123,7 +123,9 @@ static void replay_config(const char *parse, const char *container, const expect
         CHECK(rec != nullptr);
         if (!rec)
             break;
-        CHECK_MEM(rec->msg, rec->msg_len, e->message ? e->message : e->input);
+        record_line_cache cache = { 0 };
+        record_text msg = record_message_view(rec, &cache);
+        CHECK_MEM(msg.p, msg.len, e->message ? e->message : e->input);
         CHECK_U64(rec->severity, e->severity);
         CHECK_U64(rec->ts_ns, stamp);
         CHECK(rec->stream == LOG_STREAM_STDOUT && !rec->truncated);

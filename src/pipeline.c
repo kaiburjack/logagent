@@ -1489,8 +1489,8 @@ bool pipeline_emit(void *ud, const entry *e)
         .msg_parsed  = status.message,
         .lift_incomplete = pl.lift_incomplete,
         .keys_plain  = pl.keys_plain,
-        // Only a single owner can expand a shared prefix on sink replacement.
-        .allow_compact = (sinks & p->compact_sinks) && !(sinks & (sinks - 1)),
+        .allow_compact = pl.msg_len <= RECORD_LINE_CACHE_BYTES ||
+                         ((sinks & p->compact_sinks) && !(sinks & (sinks - 1))),
         .layout      = pl.layout,
         .json_value_bytes = pl.json_value_bytes,
         .layout_id   = masked || pl.lift_incomplete ? 0 : pl.layout_id,

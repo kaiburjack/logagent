@@ -1272,6 +1272,51 @@ leaves eviction to Linux. Agent CPU time through shutdown was essentially
 unchanged at 299 and 298 ms. These measurements cover a cold restart
 with stdout as the only sink.
 
+### Long-running inputs and Spring messages across destinations
+
+These are isolated Linux ARM64 replays against `922ba78`. To cross the
+24-bit sequence limit, start the agent with the Spring configuration
+from `drills/loki-cpu.py`, one input file, `inflight_per_file: 65536`
+and `queue_records: 100000`. Deliver 16,800,000 plain CRI lines to a
+local Loki receiver. Pause its responses, append 65,536 lines from
+`spring_log` to the same file and sample `logagent_records_live_bytes`
+and RSS in `smaps_rollup` once the entire backlog is live.
+
+| Loki after 16.8 million lines | Before | After |
+|---|---:|---:|
+| Live record bytes | 3,338,081 | 2,813,793 |
+| Static musl RSS (KiB) | 7,498 | 6,808 |
+| glibc RSS (KiB) | 9,004 | 8,634 |
+
+These are medians of two runs per build, reversing the order on the
+second pair. Resuming the receiver confirmed all 16,865,536 records
+in every run. Reusing the 24-bit field saves eight bytes per queued
+record once records using the previous sequence base have drained.
+Before the limit, the single-Loki control with `queued.py --loggen`
+held 2,814,496 live record bytes in both builds.
+On a fresh file with 1.2 million Spring lines and no stall,
+`drills/loki-cpu.py --loggen LOGGEN --lines 1200000 --rounds 3 --verify-output`
+measured median CPU times of 283.9 and 285.3 ms for the static builds.
+Peak RSS was 2,864 and 2,818 KiB. Both sent 29,642,545 compressed bytes.
+
+With `drills/queued.py BEFORE AFTER --spring-fanout LOGGEN --rounds 3`,
+16 files each contribute 4,096 Spring lines while Loki, Elasticsearch
+and OTLP are stalled. Each line provides four fields. Sharing message
+prefixes saved 3,669,856 bytes. Storing only the offset and original
+timestamp hash saved another 524,160 bytes. The table shows medians.
+
+| Three destinations | Before | After |
+|---|---:|---:|
+| Live record bytes | 7,532,736 | 3,338,720 |
+| Static musl RSS (KiB) | 12,904 | 8,360 |
+| glibc RSS (KiB) | 14,004 | 9,700 |
+
+For a single 750-record Spring batch, all three compressed requests
+matched byte for byte, including 750 distinct Elasticsearch IDs.
+During delivery of 100,000 lines to the three local receivers, median
+agent CPU time went from 86.3 to 88.1 ms in six runs per static build.
+The ranges overlapped. Peak RSS went from 2,380 to 2,252 KiB.
+
 ## experiments/
 
 Changes measured but not taken, each with what it is waiting on.

@@ -87,6 +87,13 @@ typedef struct {
     uint32_t line_count;
 } record_origin;
 
+typedef enum : uint8_t {
+    ORIGIN_NONE = 0,
+    ORIGIN_OFFSET = 1,
+    ORIGIN_STAMPED = 2,
+    ORIGIN_FULL = 3,
+} record_origin_kind;
+
 static_assert(LOG_SEV_FATAL < 8, "record severity fits in three bits");
 
 static constexpr uint32_t RECORD_WIDE_SEQ = (1u << 24) - 1;
@@ -110,20 +117,19 @@ typedef struct {
     uint32_t     msg_len; // Inline bytes only. Use record_message_len for the complete line.
     uint8_t      refs : 6;
     bool         paged : 1;
-    bool         short_origin : 1;
+    bool         shared_tail : 1;
     uint8_t      field_count;
     log_stream   stream : 1;
     log_severity severity : 3;
     record_width field_width : 3;
-    bool         has_origin : 1;
+    bool         shared_keys : 1;
     bool         truncated : 1;
     bool         reassembled : 1;
     bool         joined : 1;
     bool         msg_parsed : 1;
     bool         lift_incomplete : 1;
     bool         keys_plain : 1;
-    bool         shared_keys : 1;
-    bool         shared_tail : 1;
+    record_origin_kind origin : 2;
     char         msg[];
 } record;
 
@@ -145,7 +151,7 @@ typedef struct {
     bool         msg_parsed;
     bool         lift_incomplete;
     bool         keys_plain;
-    bool         allow_compact; // Single owner that can decode shared message prefixes.
+    bool         allow_compact;
 
     record_layout    layout;
     uint32_t         line_count;
@@ -252,7 +258,7 @@ void record_write_message(char *out, const record *r);
 
 // Each pair contributes at most '=', two quotes and a separator.
 static constexpr unsigned RECORD_LOGFMT_FIELDS = 32;
-static constexpr size_t RECORD_LOGFMT_MAX = RECORD_LOGFMT_FIELDS * (RECORD_SHORT_PAIR_MAX + 4);
+static constexpr size_t RECORD_LINE_CACHE_BYTES = RECORD_LOGFMT_FIELDS * (RECORD_SHORT_PAIR_MAX + 4);
 typedef struct {
     const char *p;
     size_t      len;
@@ -266,18 +272,21 @@ typedef struct {
     struct {
         uint16_t at, len;
     } values[RECORD_LOGFMT_FIELDS];
-    char line[RECORD_LOGFMT_MAX];
+    char line[RECORD_LINE_CACHE_BYTES];
 } record_line_cache;
 
 void record_restore_logfmt(const record *r, record_line_cache *cache);
 
 // The view borrows the record or cache until the next decode or release.
-// A shared prefix is expanded on handoff before reaching these encoders.
 static inline record_text record_message_view(const record *r, record_line_cache *cache)
 {
-    if (!record_compact_logfmt(r))
+    if (r->field_width == FIELD_VALUES_PREFIXED) {
+        cache->layout = nullptr;
+        record_write_message(cache->line, r);
+    } else if (record_compact_logfmt(r))
+        record_restore_logfmt(r, cache);
+    else
         return (record_text){ r->msg, r->msg_len };
-    record_restore_logfmt(r, cache);
     return (record_text){ cache->line, record_message_len(r) };
 }
 
@@ -286,10 +295,9 @@ size_t record_write_id_suffix(char *out, const record *r);
 // Consumes the original on success. A null result leaves it untouched.
 record *record_for_handoff(record *r);
 
-// Single lines retaining the input timestamp need only the offset for IDs.
-static inline size_t record_origin_bytes(bool present, bool short_origin)
+static inline size_t record_origin_bytes(record_origin_kind kind)
 {
-    return present ? (short_origin ? sizeof(uint32_t) : sizeof(record_origin)) : 0;
+    return kind == ORIGIN_FULL ? sizeof(record_origin) : kind * sizeof(uint32_t);
 }
 
 static inline size_t record_blob_len(const record *r)
@@ -297,7 +305,7 @@ static inline size_t record_blob_len(const record *r)
     if (record_indexed(r))
         return 1;
     return record_extra(r) - (r->extra == UINT8_MAX ? sizeof(uint32_t) : 0) -
-           record_origin_bytes(r->has_origin, r->short_origin) -
+           record_origin_bytes(r->origin) -
            (r->seq == RECORD_WIDE_SEQ ? sizeof(uint64_t) : 0);
 }
 
@@ -313,13 +321,16 @@ static inline uint8_t record_value_index(const record *r)
 
 static inline record_origin record_origin_of(const record *r)
 {
-    if (!r->has_origin || r->short_origin) {
-        uint32_t end = r->short_origin ? load_u32(record_blob(r) + record_blob_len(r)) : 0;
-        return (record_origin){ .end_offset = end, .stamp = record_stamp(r->ts_ns),
-                                .line_count = 1 };
+    if (r->origin == ORIGIN_NONE)
+        return (record_origin){ .stamp = record_stamp(r->ts_ns), .line_count = 1 };
+    const char *p = record_blob(r) + record_blob_len(r);
+    if (r->origin != ORIGIN_FULL) {
+        uint32_t stamp = r->origin == ORIGIN_STAMPED ? load_u32(p + sizeof(uint32_t))
+                                                    : record_stamp(r->ts_ns);
+        return (record_origin){ .end_offset = load_u32(p), .stamp = stamp, .line_count = 1 };
     }
     record_origin origin;
-    memcpy(&origin, record_blob(r) + record_blob_len(r), sizeof(origin));
+    memcpy(&origin, p, sizeof(origin));
     return origin;
 }
 

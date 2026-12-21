@@ -354,8 +354,8 @@ static void test_only_routes_needing_ids_keep_the_offset(void)
         CHECK(emit_line(r.pipe, src, 20, "both"));
         record *small = rqueue_pop(&a.q);
         record *full  = rqueue_pop(&a.q);
-        CHECK(small && !small->has_origin);
-        CHECK(full && full->has_origin && full == rqueue_peek(&b.q));
+        CHECK(small && small->origin == ORIGIN_NONE);
+        CHECK(full && full->origin == ORIGIN_OFFSET && full == rqueue_peek(&b.q));
         if (small && full) {
             CHECK_U64(record_footprint(full), record_footprint(small) + sizeof(uint32_t));
             CHECK_U64(record_origin_of(full).end_offset, 20);
@@ -372,7 +372,7 @@ static void test_only_routes_needing_ids_keep_the_offset(void)
         record_release(old);
         CHECK_U64(src->safe_offset, 20);
         record *next = rqueue_pop(&a.q);
-        CHECK(next && !next->has_origin && next == rqueue_peek(&b.q));
+        CHECK(next && next->origin == ORIGIN_NONE && next == rqueue_peek(&b.q));
         record_release(next);
         record_release(rqueue_pop(&b.q));
         CHECK_U64(src->safe_offset, 30);
@@ -392,7 +392,7 @@ static void test_loki_prefix_survives_sink_replacement(void)
                     "  - { name: a, type: loki, url: 'http://loki:3100/loki/api/v1/push' }\n"
                     "  - { name: b, type: stdout, path: /dev/null }\n"
                     "routes:\n"
-                    "  - { match: { message: '" PREFIX "both' }, sinks: [a, b] }\n"
+                    "  - { match: { message: '" PREFIX "both*' }, sinks: [a, b] }\n"
                     "  - { match: {}, sinks: [a] }\n", nullptr))
         return;
     uint64_t before = record_live_bytes();
@@ -405,10 +405,15 @@ static void test_loki_prefix_survives_sink_replacement(void)
     CHECK(src != nullptr);
     if (src) {
         CHECK(emit_line(r.pipe, src, 10, LINE("both")));
-        record *both = rqueue_pop(&a.q);
-        CHECK(both && both == rqueue_peek(&b.q) && both->msg_len == strlen(PREFIX "both") &&
-              !memcmp(both->msg, PREFIX "both", both->msg_len));
+        record_line_cache cache = { 0 };
+        record *both = rqueue_pop_for_handoff(&a.q);
+        CHECK(both && both == rqueue_peek(&b.q));
+        if (both) {
+            record_text msg = record_message_view(both, &cache);
+            CHECK_MEM(msg.p, msg.len, PREFIX "both");
+        }
         record_release(both);
+        CHECK_U64(src->safe_offset, 0);
         record_release(rqueue_pop(&b.q));
         CHECK(emit_line(r.pipe, src, 20, LINE("sent")));
         CHECK(emit_line(r.pipe, src, 30, LINE("next")));
@@ -423,12 +428,44 @@ static void test_loki_prefix_survives_sink_replacement(void)
         const char *want[] = { PREFIX "next", PREFIX "sent" };
         for (size_t i = 0; i < _Countof(want); i++) {
             record *rec = rqueue_pop(&b.q);
-            CHECK(rec && rec->field_width == FIELD_VALUES_INDEXED &&
-                  rec->msg_len == strlen(want[i]) && !memcmp(rec->msg, want[i], rec->msg_len));
+            CHECK(rec && rec->field_width == FIELD_VALUES_PREFIXED);
+            if (rec) {
+                record_text msg = record_message_view(rec, &cache);
+                CHECK(msg.len == strlen(want[i]) && !memcmp(msg.p, want[i], msg.len));
+            }
             record_release(rec);
             CHECK_U64(src->safe_offset, i ? 30 : 10);
         }
         CHECK_U64(rqueue_bytes(&b.q), 0);
+        char line[RECORD_LINE_CACHE_BYTES + 128];
+        char fill[RECORD_LINE_CACHE_BYTES];
+        memset(fill, 'x', sizeof(fill));
+        for (unsigned i = 0; i < 3; i++) {
+            size_t len = RECORD_LINE_CACHE_BYTES + (i != 0);
+            snprintf(line, sizeof(line), LINE("%s%.*s"), i == 2 ? "only" : "both",
+                     (int)(len - strlen(PREFIX "both")), fill);
+            CHECK(emit_line(r.pipe, src, 40 + 10 * i, line));
+            record *rec = rqueue_peek(&a.q);
+            CHECK(rec && (record_prefix_len(rec) != 0) == (i != 1));
+            if (i != 2)
+                CHECK(rec == rqueue_peek(&b.q));
+            else if (rec) {
+                record_ref(rec);
+                CHECK(record_for_handoff(rec) == nullptr);
+                record_release(rec);
+            }
+            rec = rqueue_pop_for_handoff(&a.q);
+            CHECK(rec && (record_prefix_len(rec) != 0) == (i == 0));
+            if (rec) {
+                CHECK_U64(netsink_batch_cost(rec), record_footprint(rec) + record_prefix_len(rec));
+                record_text msg = record_message_view(rec, &cache);
+                CHECK(msg.len == len && !memcmp(msg.p, line + strlen("{\"msg\":\""), len));
+            }
+            record_release(rec);
+            if (i != 2)
+                record_release(rqueue_pop(&b.q));
+            CHECK_U64(src->safe_offset, 40 + 10 * i);
+        }
         source_release(src);
     }
     sink_destroy(&a);

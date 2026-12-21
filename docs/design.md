@@ -252,7 +252,8 @@ Cloud Logging and Elasticsearch with document IDs need the original end offset a
 of the input timestamp to distinguish entries across restarts. The pipeline checks the selected
 destinations on each record. If any needs an ID, a single line retaining its input timestamp
 stores just the four-byte offset when it fits. The encoder derives the hash from the record
-timestamp. Larger offsets, changed timestamps and multiline records use a 16-byte block
+timestamp. If parsing or restamping changed the timestamp, a second four-byte word holds
+the original hash. Larger offsets and multiline records use a 16-byte block
 after the fields for the offset, hash and line count. Multiline records keep this block
 even when the offset is absent. Loki and OTLP estimate request sizes independently of it.
 
@@ -262,16 +263,18 @@ for several records. Instead, the replacement uses the full source sequence and 
 process-local timestamp mixed with the record's read time. A leading `q` distinguishes
 these IDs from file positions. They survive retries within the process.
 
-The header reserves 24 bits for the source sequence number. From sequence 16,777,215
-onwards, the record stores the full 64-bit number at the end. Acknowledgements use the
-original sequence even if the source has since been repositioned. The remaining byte
+The header reserves 24 bits for the difference between the source sequence number
+and a per-source base. At a difference of 16,777,215 or more, the next record starts
+a new base if no live record still uses the old one. Otherwise it stores the full
+64-bit sequence at the end. These full sequences stay valid as the base moves.
+Seeking the file leaves the base and its reference count intact, so an older record
+can never acknowledge a new entry with the same low bits. The remaining byte
 stores the size of everything after the message. At 255 bytes or more, a four-byte
 size immediately after the message includes its own length. The queue can therefore
 account for a record without walking its fields or consulting the current routes.
 
-**Small records from busy files can share an allocation.** Records routed to
-a single Loki sink and packed logfmt records on any route can share 2,024-byte
-pages when each record fits in 240 bytes. A source may open a
+**Small records from busy files can share an allocation.** On any route,
+records that fit in 240 bytes can share 2,024-byte pages. A source may open a
 page at 32 references. If the last burst grew the acknowledgement ring to at
 least 128 slots, four references suffice until the ring shrinks again. A page
 with space left can accept more records even as the queue drains.
@@ -324,8 +327,8 @@ After eight consecutive collisions where no slot fits, the agent stores the next
 unique request IDs. Four-field combinations up to 32 bytes with a shared last value
 use a separate fast path and keep checking the table during this pause.
 
-Combinations up to 79 bytes leave at least 16 bytes free in the slot. For a record
-routed to a single Loki sink, this space can hold 16 to 56 bytes of the message
+Combinations up to 79 bytes leave at least 16 bytes free in the slot.
+This space can hold 16 to 56 bytes of the message
 in eight-byte increments. When at least 48 bytes are available, the agent waits
 for a message at least that long before setting the prefix. This keeps a short
 first message from limiting the saving for every subsequent record.
@@ -334,10 +337,16 @@ Each later record can reuse as many complete blocks as match, with a minimum
 of two. The low five bits of the index select the slot. The high three bits count
 the blocks this record shares. A count of one selects an alternate 56-byte prefix,
 kept in spare space after the names and last value. The table stores the available prefix length
-once per slot. The prefix can end inside a UTF-8 character since the encoder copies
-both parts into the same protobuf string. It uses the complete length when sizing
-the push. If a replacement sink takes over queued or in-flight records on reload,
-it gets contiguous messages again.
+once per slot. The prefix can end inside a UTF-8 character since the encoder
+reassembles the two parts before interpreting them.
+
+All destinations can share prefixes on messages up to 4,064 bytes, including
+across a sink replacement. Loki writes directly into the push. Other encoders
+reuse their logfmt buffer and clear its cached layout before restoring a prefix.
+Elasticsearch, Cloud Logging and OTLP count the restored prefix against the
+batch limit. Longer messages can share a prefix only with a single Loki sink.
+On reload, the agent expands those messages before handing them to any other
+type of sink.
 
 A logfmt line of at least 128 bytes with 2 to 32 pairs can store just the
 values, their lengths, the line length and a quote mask. All destinations can
