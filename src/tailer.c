@@ -268,6 +268,12 @@ static void arm_group_timer(source *src)
         touch_group(src, src->ml_rule);
 }
 
+static bool python_header(const entry *e)
+{
+    return e->msg_len && (e->msg[0] == 'T' || e->msg[0] == ' ') &&
+           multiline_python_header(e->msg, e->msg_len);
+}
+
 static bool group_open(source *src, const entry *e)
 {
     buf_reset(&src->joined);
@@ -287,7 +293,7 @@ static bool group_open(source *src, const entry *e)
     src->join_pattern_hash = src->ml_rule->pattern_hash;
     src->join_named       = src->ml_rule->program != nullptr;
     src->join_malformed   = e->malformed;
-    src->join_python      = src->join_mode == ML_AUTO && multiline_python_header(e->msg, e->msg_len);
+    src->join_python      = src->join_mode == ML_AUTO && python_header(e);
     src->join_active      = true;
     src->join_deadline_ms = JOIN_DEADLINE_PENDING;
     return true;
@@ -462,8 +468,7 @@ static bool deliver(tailer *t, source *src, entry *e)
                 src->ml_auto_at[e->stream == LOG_STREAM_STDERR ? 1 : 0] = e->start_offset;
         }
         mode = multiline_detected_mode(*lock);
-        if (mode == ML_NONE && !e->malformed && e->msg_len &&
-            (e->msg[0] == 'T' || e->msg[0] == ' ') && multiline_python_header(e->msg, e->msg_len))
+        if (mode == ML_NONE && !e->malformed && python_header(e))
             mode = ML_PYTHON;
         // A Go process can log through klog until the runtime takes over.
         // Follow this dump without changing how we group later messages.
@@ -538,7 +543,7 @@ static bool continue_group(tailer *t, source *src, entry *e, const multiline_rul
         bool at_limit = group_at_caps(t, src, r);
         if (act != ML_END && !at_limit) {
             if (r->mode == ML_AUTO && !src->join_python)
-                src->join_python = multiline_python_header(e->msg, e->msg_len);
+                src->join_python = python_header(e);
             return true;
         }
         if (flush_group(t, src)) {
@@ -941,7 +946,7 @@ static bool read_to(source *src, uint64_t end, size_t *want)
     return false;
 }
 
-size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
+static size_t pump(tailer *t, source *src, size_t budget, bool *blocked)
 {
     size_t consumed     = 0;
     bool   went_through = false;
@@ -1089,6 +1094,27 @@ size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
             return consumed;
         }
     }
+}
+
+size_t tailer_pump(tailer *t, source *src, size_t budget, bool *blocked)
+{
+    buf *window = stream_window();
+    if (!window->p || window->len || window->cap < t->read_chunk ||
+        window->cap > STREAM_WINDOW_KEEP)
+        return pump(t, src, budget, blocked);
+
+    buf borrowed = *window;
+    *window = BUF_INIT;
+    if (t->chunk)
+        free(t->chunk);
+    t->chunk = borrowed.p;
+    size_t consumed = pump(t, src, budget, blocked);
+    t->chunk = nullptr;
+    if (window->p)
+        buf_free(&borrowed);
+    else
+        *window = borrowed;
+    return consumed;
 }
 
 static bool going_away(const source *src)

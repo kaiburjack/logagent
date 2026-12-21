@@ -4,7 +4,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "deflate.h"
 #include "log.h"
+#include "lz4.h"
 #include "multiline.h"
 #include "source.h"
 #include "suites.h"
@@ -358,6 +360,89 @@ static void test_read_buffer_rests_and_comes_back(void)
     CHECK(t.chunk != nullptr);
 
     unlink(path);
+    source_release(src);
+    tailer_free(&t);
+}
+
+static bool collect_using_window(void *ud, const entry *e)
+{
+    buf *w = stream_window();
+    CHECK(buf_putc(w, 'x') == 0);
+    return collect(ud, e);
+}
+
+static void test_finished_streams_release_the_read_window(void)
+{
+    buf packed = BUF_INIT;
+    for (unsigned i = 0; i < 2; i++) {
+        buf_reset(&packed);
+        if (i == 0) {
+            gzip_ctx *g = gzip_shared();
+            CHECK(g && gzip_stream_begin(g, &packed, 3) == 0);
+            CHECK(g && gzip_stream_feed(g, &packed, "abc", 3) == 0);
+            CHECK(g && gzip_stream_end(g, &packed) == 0);
+        } else {
+            lz4_ctx *z = lz4_shared();
+            CHECK(z && lz4_stream_begin(z, &packed, 3) == 0);
+            CHECK(z && lz4_stream_feed(z, &packed, "abc", 3) == 0);
+            CHECK(z && lz4_stream_end(z, &packed) == 0);
+        }
+        buf *w = stream_window();
+        CHECK(!w->len && w->cap >= 65536 && w->cap <= STREAM_WINDOW_KEEP);
+        tailer t;
+        sink   s;
+        tailer_for(&t, &s, nullptr);
+        t.read_chunk = 65536;
+        source *src = feed(&t, TS " stdout F next\n");
+        CHECK(!t.chunk);
+        CHECK_STR(s.msg[0], "next");
+        source_release(src);
+        tailer_free(&t);
+    }
+    buf_free(&packed);
+    stream_window_free();
+}
+
+static void test_read_borrows_an_empty_compression_window(void)
+{
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, nullptr);
+    stream_window_free();
+    buf *w = stream_window();
+    CHECK(buf_reserve(w, t.read_chunk) == 0);
+    CHECK(buf_puts_lit(w, "in use") == 0);
+    char    path[sizeof(FEED_PATH)];
+    source *src = feed_file(&t, TS " stdout F one\n", path);
+    CHECK(t.chunk != nullptr);
+    CHECK_MEM(w->p, w->len, "in use");
+    CHECK_STR(s.msg[0], "one");
+
+    int fd = open(path, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    unlink(path);
+    const char *more = TS " stdout F two\n" TS " stdout F three\n";
+    CHECK(write(fd, more, strlen(more)) == (ssize_t)strlen(more));
+    buf_reset(w);
+    char *storage = w->p;
+    s.refuse = 1;
+    bool blocked;
+    CHECK_U64(tailer_pump(&t, src, 4096, &blocked), strlen(more));
+    CHECK(blocked && !t.chunk && w->p == storage && !w->len);
+    memset(w->p, '!', w->cap);
+    pump_dry(&t, src);
+    CHECK_STR(s.msg[1], "two");
+    CHECK_STR(s.msg[2], "three");
+
+    t.emit = collect_using_window;
+    CHECK(write(fd, more, strlen(more)) == (ssize_t)strlen(more));
+    close(fd);
+    CHECK_U64(tailer_pump(&t, src, 4096, &blocked), strlen(more));
+    CHECK(!blocked && !t.chunk);
+    CHECK_MEM(w->p, w->len, "xx");
+    CHECK_STR(s.msg[3], "two");
+    CHECK_STR(s.msg[4], "three");
+    stream_window_free();
     source_release(src);
     tailer_free(&t);
 }
@@ -2803,6 +2888,10 @@ void suite_tailer(void)
     test_run("tailer/reload-timeout-uses-the-last-fragment",
              test_reload_timeout_uses_the_last_fragment);
     test_run("tailer/read-buffer-rests-and-comes-back", test_read_buffer_rests_and_comes_back);
+    test_run("tailer/finished-streams-release-the-read-window",
+             test_finished_streams_release_the_read_window);
+    test_run("tailer/read-borrows-an-empty-compression-window",
+             test_read_borrows_an_empty_compression_window);
     test_run("tailer/resume-that-cannot-read-back-says-so",
              test_resume_that_cannot_read_back_says_so);
     test_run("tailer/a-short-read-is-the-end", test_a_short_read_is_the_end);

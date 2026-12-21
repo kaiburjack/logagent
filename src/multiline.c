@@ -43,12 +43,19 @@ static bool looks_like_timestamp(const char *s, size_t len)
         off = 1;
 
     if (off + 10 <= len && (s[off + 4] == '-' || s[off + 4] == '/') &&
-        s[off + 7] == s[off + 4] && digits(s, len, off, 4) && digits(s, len, off + 5, 2) &&
-        digits(s, len, off + 8, 2) && (off + 10 == len || !is_digit(s[off + 10]))) {
-        int month = two(s + off + 5), day = two(s + off + 8);
-        if (month < 1 || month > 12 || day < 1 || day > 31)
-            return false;
-        return day <= 28 || day <= days_in_month(two(s + off) * 100 + two(s + off + 2), month);
+        (off + 10 == len || !is_digit(s[off + 10]))) {
+        static char date[10];
+        if (memcmp(date, s + off, sizeof(date)) == 0)
+            return true;
+        if (s[off + 7] == s[off + 4] && digits(s, len, off, 4) && digits(s, len, off + 5, 2) &&
+            digits(s, len, off + 8, 2)) {
+            int month = two(s + off + 5), day = two(s + off + 8);
+            if (month < 1 || month > 12 || day < 1 || day > 31 ||
+                (day > 28 && day > days_in_month(two(s + off) * 100 + two(s + off + 2), month)))
+                return false;
+            memcpy(date, s + off, sizeof(date));
+            return true;
+        }
     }
 
     if (digits(s, len, off, 2) && off + 8 <= len && s[off + 2] == ':' &&

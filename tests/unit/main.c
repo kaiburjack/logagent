@@ -111,10 +111,10 @@ int main(int argc, char **argv)
             test_run_program(suites[i].name, args);
         }
     } else {
-        if (!stop_the_clock())
-            return 2;
         for (size_t i = 0; i < _Countof(suites); i++) {
             printf("%s\n", suites[i].name);
+            if (!stop_the_clock())
+                return 2;
             suites[i].fn();
         }
     }

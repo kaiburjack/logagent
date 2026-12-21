@@ -794,6 +794,7 @@ typedef struct {
     union {
         struct {
             const record_keys *tables[RECORD_ROWS];
+            uint8_t            lengths[RECORD_ROWS];
             char               encoded[RECORD_ROWS][128];
         };
         logfmt_template logfmt;
@@ -929,27 +930,28 @@ static char *write_logfmt_entry(char *line, char *p, const record *r, push_metad
 }
 
 static void write_short_entry(char *line, size_t msg_len, const record *r, const buf *id,
-                              const buf *sev, push_metadata *memo, size_t len)
+                              const buf *sev, push_metadata *memo, size_t len, const char *cached)
 {
     char *p = line + msg_len;
-    if (record_compact_logfmt(r)) {
-        p = write_logfmt_entry(line, p, r, memo, msg_len + len);
-    } else if (record_indexed(r) && len <= sizeof(memo->encoded[0])) {
+    if (cached) {
         record_write_message(line, r);
-        if (memo->layout) {
-            memo->layout = nullptr;
-            memset(memo->tables, 0, sizeof(memo->tables));
-        }
-        size_t slot = record_value_index(r);
-        if (memo->tables[slot] != r->src->field_keys) {
-            memo->tables[slot] = r->src->field_keys;
-            write_short_fields(memo->encoded[slot], r);
-        }
-        memcpy(p, memo->encoded[slot], len);
+        memcpy(p, cached, len);
         p += len;
+    } else if (record_compact_logfmt(r)) {
+        p = write_logfmt_entry(line, p, r, memo, msg_len + len);
     } else {
         record_write_message(line, r);
         p = write_short_fields(p, r);
+        if (record_indexed(r) && len <= sizeof(memo->encoded[0])) {
+            if (memo->layout) {
+                memo->layout = nullptr;
+                memset(memo->tables, 0, sizeof(memo->tables));
+            }
+            size_t slot         = record_value_index(r);
+            memo->tables[slot]  = r->src->field_keys;
+            memo->lengths[slot] = (uint8_t)len;
+            memcpy(memo->encoded[slot], p - len, len);
+        }
     }
     if (id->len)
         memcpy(p, id->p, id->len);
@@ -1015,21 +1017,31 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r, push_metadata *
     size_t msg_len = record_message_len(r);
     size_t head    = memo->stamp_len + 1 + pb_varint_size(msg_len) + msg_len;
 
-    const buf *id     = &ls->id_memo;
-    const buf *sev    = &ls->sev_memo[r->severity];
-    size_t     pairs  = 0;
-    size_t     body   = head;
-    bool       exact  = !ls->structured_metadata;
+    const buf  *id     = &ls->id_memo;
+    const buf  *sev    = &ls->sev_memo[r->severity];
+    const char *cached = nullptr;
+    size_t      pairs  = 0;
+    size_t      body   = head;
+    bool        exact  = !ls->structured_metadata;
     if (ls->structured_metadata) {
-        size_t bytes = record_field_data_bytes(r);
-        pairs = bytes + 6u * r->field_count;
+        bool plain = r->keys_plain && !ls->lift_nulls;
+        if (plain && record_indexed(r) && !memo->layout) {
+            size_t slot = record_value_index(r);
+            if (memo->tables[slot] == r->src->field_keys) {
+                cached = memo->encoded[slot];
+                pairs  = memo->lengths[slot];
+            }
+        }
+        bool simple = cached || !r->field_count;
+        if (!simple) {
+            size_t bytes = record_field_data_bytes(r);
+            pairs = bytes + 6u * r->field_count;
+            simple = plain && (bytes <= SHORT_PAIR_MAX || r->field_width == FIELD_IN_MESSAGE_SHORT ||
+                               r->field_width == FIELD_IN_MESSAGE_DELTA || record_compact_logfmt(r));
+        }
         body += pairs + sev->len;
         if (sink_memo_holds(&ls->id, r)) {
             body += id->len;
-            bool simple = !r->field_count ||
-                          (r->keys_plain && !ls->lift_nulls &&
-                           (bytes <= SHORT_PAIR_MAX || r->field_width == FIELD_IN_MESSAGE_SHORT ||
-                            r->field_width == FIELD_IN_MESSAGE_DELTA || record_compact_logfmt(r)));
             exact = simple && (r->severity == LOG_SEV_UNKNOWN || sev->len) &&
                     !r->truncated && !r->reassembled && !r->joined;
         }
@@ -1064,7 +1076,7 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r, push_metadata *
     *p++ = (char)((PB_ENTRY_LINE << 3) | PB_WIRE_LEN);
     p += pb_varint_put(p, msg_len);
     if (exact && ls->structured_metadata) {
-        write_short_entry(p, msg_len, r, id, sev, memo, pairs);
+        write_short_entry(p, msg_len, r, id, sev, memo, pairs, cached);
         return true;
     }
     record_write_message(p, r);

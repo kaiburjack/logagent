@@ -84,6 +84,12 @@ so just one contiguous part of the old ring moves into the upper half. The slots
 offsets and acknowledgement flags. The tailer sizes reads against the file's allowance,
 independently of how many slots it has allocated so far.
 
+Between pushes, the tailer can borrow the empty compression window used by
+Snappy, gzip and LZ4. It must fit a full read and be at most 256 KiB. The
+tailer detaches it during the read so an emitter can allocate its own window.
+It copies any pending input before returning the buffer. If an emitter has
+installed a replacement, the tailer frees the borrowed buffer instead.
+
 **Backpressure is a refusal, not a buffer.** When a sink queue or the in-flight ring is full, the
 pipeline refuses the record. The tailer stops mid-file and keeps its read offset. The kubelet's
 log files become the buffer: already sized, already rotated, and not the agent's memory.
@@ -105,6 +111,10 @@ line, the tailer applies the selected [join program](join.md). It can start
 or extend a group, close it on the current line, or send an independent
 event. A local `single` glob takes priority over the join program and its
 mode selection. Built-in modes run their native classifiers directly.
+
+The multiline timestamp classifier remembers the last valid ten-byte date.
+Even on an exact match it checks the next byte so an identifier such as
+`2024-02-2900` cannot start a new event on the strength of the date alone.
 
 At emission the pipeline selects a [format](format.md) independently of
 the join program. The default order tries whole-event JSON lifting first,
@@ -407,7 +417,9 @@ can reserve the entire entry once and write the final length up front. It can do
 structured metadata is off. Other entries still have their length filled in after encoding.
 
 Within one push, Loki can reuse up to 128 bytes of encoded metadata for each indexed set of
-values on the short path. The general encoder also keeps one set of up to 256 encoded bytes
+values on the short path. It saves the encoded length with each set so the next matching
+entry can reserve space without counting the fields again.
+The general encoder also keeps one set of up to 256 encoded bytes
 for an indexed row whose field names need no changes. Both check the table address and row
 index so different tables can use the same index. Identity, severity and record markers still
 come from the individual record. Loki uses the running size estimate for a whole batch and

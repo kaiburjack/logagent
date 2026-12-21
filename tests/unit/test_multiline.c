@@ -446,6 +446,13 @@ static void test_timestamp_mode(void)
         "[2026/12/18 00:00:00] valid", "Jul  3 12:34:56 system log",
     };
     CHECK_SHAPE(&r, DATES, "[++++++++[++[[");
+
+    static const char *const REPEATED[] = {
+        "2024-02-29", "[2024-02-29 12:00:00]", "2024-02-2900 id", "2024-02-30",
+        "2024-02-29T12:01:00Z", "2024/02/29", "<2024/02/29>", "2024/02/290",
+        "2023/02/29", "2024/02-29", "2024/02/2", "2024/02/29 again",
+    };
+    CHECK_SHAPE(&r, REPEATED, "[[++[[[++++[");
 }
 
 static void test_pattern_start(void)

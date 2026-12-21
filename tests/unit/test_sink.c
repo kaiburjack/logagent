@@ -1136,6 +1136,8 @@ static void test_loki_switch_metadata_cache(void)
                 bool proxy = j % 8 >= 3;
                 char line[256];
                 log_field fields[12] = { { "pid", 3, "42", 2 }, { "thread", 6, "main", 4 } };
+                if (j >= 8 && j < 16)
+                    fields[1] = (log_field){ "thread", 6, "http-worker-3", 13 };
                 record_spec spec = { .src = proxy ? other : g_src, .msg = "application", .msg_len = 11,
                                      .fields = fields, .field_count = 2, .keys_plain = true,
                                      .ts_ns = 1000000000 + j, .severity = j & 1 ? LOG_SEV_WARN : LOG_SEV_INFO };

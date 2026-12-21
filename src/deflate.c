@@ -709,6 +709,8 @@ int gzip_stream_end(gzip_ctx *ctx, buf *out)
     for (int i = 0; i < 4; i++)
         *w.out++ = (unsigned char)(isize >> (8 * i));
     out->len = (size_t)(w.out - (unsigned char *)out->p);
+    if (ctx == g_gzip_shared)
+        buf_reset(ctx->win);
     return 0;
 }
 

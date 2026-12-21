@@ -296,6 +296,8 @@ int lz4_stream_end(lz4_ctx *ctx, buf *out)
         return -1;
     put32le(out->p + out->len, 0);
     out->len += 4;
+    if (ctx == g_lz4_shared)
+        buf_reset(ctx->win);
     return 0;
 }
 
