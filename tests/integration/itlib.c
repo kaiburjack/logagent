@@ -1659,6 +1659,7 @@ typedef struct {
     size_t   head;
     size_t   need;
     bool     held;
+    uint64_t takes_ms;
     uint64_t answer_ms;
 } par_conn;
 
@@ -1766,8 +1767,9 @@ static void stub_serve_parallel(const it_stub *s, int lfd)
     par_conn conn[PAR_MAX];
     for (int i = 0; i < PAR_MAX; i++)
         conn[i] = (par_conn){ .fd = -1 };
-    unsigned most = 0;
-    unsigned seen = 0;
+    unsigned      most   = 0;
+    unsigned      seen   = 0;
+    unsigned long gather = 0;
 
     for (;;) {
         struct pollfd pfd[PAR_MAX + 1];
@@ -1775,7 +1777,6 @@ static void stub_serve_parallel(const it_stub *s, int lfd)
         int           n    = 0;
         uint64_t      now  = par_now_ms();
         int           wait = 1000;
-        unsigned      held = 0;
 
         pfd[n]   = (struct pollfd){ .fd = lfd, .events = POLLIN };
         who[n++] = -1;
@@ -1783,20 +1784,13 @@ static void stub_serve_parallel(const it_stub *s, int lfd)
             par_conn *c = &conn[i];
             if (c->fd < 0)
                 continue;
-            if (c->held) {
-                held++;
-                if (c->answer_ms != UINT64_MAX) {
-                    uint64_t left = c->answer_ms > now ? c->answer_ms - now : 0;
-                    if (left < (uint64_t)wait)
-                        wait = (int)left;
-                }
+            if (c->held && c->answer_ms != UINT64_MAX) {
+                uint64_t left = c->answer_ms > now ? c->answer_ms - now : 0;
+                if (left < (uint64_t)wait)
+                    wait = (int)left;
             }
             pfd[n]   = (struct pollfd){ .fd = c->fd, .events = POLLIN };
             who[n++] = i;
-        }
-        if (held > most) {
-            most = held;
-            stub_write_u64(s, "atonce", most);
         }
 
         if (poll(pfd, (nfds_t)n, wait) < 0 && errno != EINTR)
@@ -1841,18 +1835,31 @@ static void stub_serve_parallel(const it_stub *s, int lfd)
             c->have += (size_t)r;
         }
 
+        unsigned held = 0;
         for (int i = 0; i < PAR_MAX; i++) {
             par_conn *c = &conn[i];
             if (c->fd < 0)
                 continue;
             if (!c->held && par_whole(c)) {
                 unsigned long first = seen++ ? 0 : stub_read_count(s, "firstms");
+                gather              = stub_read_count(s, "gather");
                 c->held             = true;
-                c->answer_ms        = now + (first ? first : stub_read_count(s, "delay"));
+                c->takes_ms         = first ? first : stub_read_count(s, "delay");
+                c->answer_ms        = most < gather ? UINT64_MAX : now + c->takes_ms;
             }
-            if (c->held && c->answer_ms <= now)
-                par_answer(s, c);
+            held += c->held;
         }
+        if (held > most) {
+            if (most < gather && held >= gather)
+                for (int i = 0; i < PAR_MAX; i++)
+                    if (conn[i].fd >= 0 && conn[i].held)
+                        conn[i].answer_ms = now + conn[i].takes_ms;
+            most = held;
+            stub_write_u64(s, "atonce", most);
+        }
+        for (int i = 0; i < PAR_MAX; i++)
+            if (conn[i].fd >= 0 && conn[i].held && conn[i].answer_ms <= now)
+                par_answer(s, &conn[i]);
     }
 }
 
@@ -2516,6 +2523,7 @@ static const struct {
     { "keep", FAMILY | MODE(IT_STUB_PARALLEL) },
     { "delay", MODE(IT_STUB_PARALLEL) },
     { "firstms", MODE(IT_STUB_PARALLEL) },
+    { "gather", MODE(IT_STUB_PARALLEL) },
     { "needle", MODE(IT_STUB_PARALLEL) },
     { "grpc", MODE(IT_STUB_GRPC) },
     { "pushback", MODE(IT_STUB_GRPC) },
@@ -3183,6 +3191,12 @@ void it_stub_answer_after(const it_stub *s, int ms)
 {
     stub_reads(s, "delay");
     stub_write_u64(s, "delay", (unsigned long)ms);
+}
+
+void it_stub_gather(const it_stub *s, unsigned at_once)
+{
+    stub_reads(s, "gather");
+    stub_write_u64(s, "gather", at_once);
 }
 
 void it_stub_first_takes(const it_stub *s, int ms)

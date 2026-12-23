@@ -208,6 +208,7 @@ unsigned it_stub_client_closed(const it_stub *s);
 unsigned it_stub_server_closed(const it_stub *s);
 
 void it_stub_answer_after(const it_stub *s, int ms);
+void it_stub_gather(const it_stub *s, unsigned at_once);
 unsigned it_stub_most_at_once(const it_stub *s);
 void          it_stub_count(const it_stub *s, const char *needle);
 unsigned long it_stub_counted(const it_stub *s);

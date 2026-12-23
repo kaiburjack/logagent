@@ -8192,6 +8192,7 @@ static void scenario_several_batches_in_flight(void)
 
     gcp_stubs g;
     gcp_stubs_start_parallel(&g, &e, 200, 150);
+    it_stub_gather(&g.api, 4);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     write_lines(log, 8000, "one of eight thousand");
@@ -8232,6 +8233,7 @@ static void scenario_batch_larger_than_the_destination_takes(void)
 
     gcp_stubs g;
     gcp_stubs_start_parallel(&g, &e, 200, 100);
+    it_stub_gather(&g.api, 4);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     write_lines(log, 8000, "one of eight thousand");
@@ -9233,7 +9235,7 @@ static void scenario_lanes_opened_after_a_reload(void)
     it_signal(&e.proc, SIGHUP);
     CHECK(it_wait_metric(e.port, "logagent_config_reloads_total{outcome=\"applied\"}", 1, 5000));
 
-    it_stub_answer_after(&g.api, 1000);
+    it_stub_gather(&g.api, 4);
     write_lines_at_once(log, 8000, "after the reload");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 8100, 15000));
     CHECK_U64(it_stub_counted(&g.api), 8100);
@@ -9253,6 +9255,7 @@ static void scenario_batches_in_flight_past_the_allowance(void)
 
     gcp_stubs g;
     gcp_stubs_start_parallel(&g, &e, 200, 150);
+    it_stub_gather(&g.api, 2);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     write_lines(log, 6000, "one of six thousand");
@@ -9784,6 +9787,7 @@ static void scenario_loki_several_batches_in_flight(void)
     it_stub loki;
     CHECK(it_stub_start_mode(&loki, port, stubdir, 204, IT_STUB_PARALLEL));
     it_stub_answer_after(&loki, 100);
+    it_stub_gather(&loki, 3);
 
     char *a = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     char *b = it_make_container_dir(e.root, "prod", "api-1", UID_B, "app", "0.log");
