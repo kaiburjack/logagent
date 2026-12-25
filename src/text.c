@@ -753,48 +753,6 @@ static size_t access_quoted(const char *line, size_t i, size_t len, token *out)
     return next;
 }
 
-static uint32_t tokenize(const char *line, size_t len, token *out, uint32_t cap, bool *unfinished)
-{
-    *unfinished = false;
-    uint32_t n = 0;
-    for (size_t i = 0; i < len && n < cap;) {
-        while (i < len && line[i] == ' ')
-            i++;
-        if (i >= len)
-            break;
-
-        if (line[i] == '"') {
-            i = access_quoted(line, i, len, &out[n]);
-            if (out[n].s + out[n].len == line + len) {
-                *unfinished = true;
-                break;
-            }
-            n++;
-            continue;
-        }
-        if (line[i] == '[') {
-            size_t start = ++i;
-            const char *q = mem_find(line + i, ']', len - i);
-            if (!q) {
-                *unfinished = true;
-                break;
-            }
-            i = (size_t)(q - line);
-            out[n++] = (token){ line + start, i - start };
-            i++;
-            continue;
-        }
-
-        size_t start = i;
-        while (i < len && line[i] != ' ')
-            i++;
-        out[n].s   = line + start;
-        out[n].len = i - start;
-        n++;
-    }
-    return n;
-}
-
 typedef struct {
     const char *name;
     uint8_t     len;
@@ -834,12 +792,67 @@ static const envoy_field ENVOY_FIELDS[] = {
 #undef EF
 #undef EF_SKIP
 
-static void add_envoy_field(arena *scratch, parsed_line *out, const json_parse_config *cfg,
-                            envoy_field field, token value)
+static_assert(_Countof(ENVOY_FIELDS_VANILLA) <= _Countof(ENVOY_FIELDS));
+// Exclude the timestamp and request, which occupy the first two slots.
+static constexpr size_t ENVOY_FIELD_LIMIT =
+    _Countof(ENVOY_REQUEST_FIELDS) + _Countof(ENVOY_FIELDS) - 2;
+static_assert(ENVOY_FIELD_LIMIT <= PARSE_MAX_FIELDS);
+
+static uint32_t tokenize(const char *line, size_t len, token *out, uint32_t cap, bool *unfinished)
 {
-    // Both Envoy formats use only the fixed, plain names listed above.
-    add_field_bit(scratch, out, cfg, field.name, field.len, true, value.s, value.len,
-                  key_bloom_bit(field.name, field.len));
+    *unfinished = false;
+    uint32_t n = 0;
+    for (size_t i = 0; i < len && n < cap;) {
+        while (i < len && line[i] == ' ')
+            i++;
+        if (i >= len)
+            break;
+
+        if (line[i] == '"') {
+            i = access_quoted(line, i, len, &out[n]);
+            if (out[n].s + out[n].len == line + len) {
+                *unfinished = true;
+                break;
+            }
+            n++;
+            continue;
+        }
+        if (line[i] == '[') {
+            size_t start = ++i;
+            const char *q = mem_find(line + i, ']', len - i);
+            if (!q) {
+                *unfinished = true;
+                break;
+            }
+            i = (size_t)(q - line);
+            out[n++] = (token){ line + start, i - start };
+            i++;
+            continue;
+        }
+
+        // Past the last named field a non-placeholder only marks
+        // the projection incomplete. Keep the entire raw message.
+        if (n >= _Countof(ENVOY_FIELDS) && line[i] != '-') {
+            *unfinished = true;
+            break;
+        }
+        size_t start = i;
+        i = pair_stop(line, i, len, ' ', ' ');
+        out[n].s   = line + start;
+        out[n].len = i - start;
+        n++;
+    }
+    return n;
+}
+
+static inline void add_envoy_field(arena *scratch, parsed_line *out, const json_parse_config *cfg,
+                                   envoy_field field, token value, bool direct)
+{
+    uint64_t bit = key_bloom_bit(field.name, field.len);
+    if (direct)
+        put_field(out, field.name, field.len, true, value.s, value.len, bit);
+    else
+        add_field_bit(scratch, out, cfg, field.name, field.len, true, value.s, value.len, bit);
 }
 
 static const char *past_bracket(token t, const char *end)
@@ -917,15 +930,23 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
     out->ts_ns  = ts_ns;
     out->has_ts = true;
 
+    // Both tables contain only distinct plain names. When the entire
+    // header fits, no value needs clipping or duplicate checks.
+    bool direct = !out->field_count && cfg->lift_fields && cfg->max_field_bytes >= end_head &&
+                  cfg->max_fields >= ENVOY_FIELD_LIMIT;
+    if (direct) {
+        out->keys_plain = true;
+        out->key_bloom = 0;
+    }
     const envoy_field *rf = ENVOY_REQUEST_FIELDS;
     token              m, path, proto;
     if (request_parts(tok[1].s, tok[1].len, &m, &path, &proto)) {
         if (!is_dash(m.s, m.len))
-            add_envoy_field(scratch, out, cfg, rf[0], m);
+            add_envoy_field(scratch, out, cfg, rf[0], m, direct);
         if (!is_dash(path.s, path.len))
-            add_envoy_field(scratch, out, cfg, rf[1], path);
+            add_envoy_field(scratch, out, cfg, rf[1], path, direct);
         if (proto.s && !is_dash(proto.s, proto.len))
-            add_envoy_field(scratch, out, cfg, rf[2], proto);
+            add_envoy_field(scratch, out, cfg, rf[2], proto, direct);
     } else if (tok[1].len && !is_dash(tok[1].s, tok[1].len)) {
         out->lift_incomplete = true;
     }
@@ -942,7 +963,7 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
             out->lift_incomplete = true;
             continue;
         }
-        add_envoy_field(scratch, out, cfg, table[i], tok[i]);
+        add_envoy_field(scratch, out, cfg, table[i], tok[i], direct);
     }
 
     sev = tok[2].len == 3 ? http_status_severity(tok[2].s[0]) : LOG_SEV_UNKNOWN;
@@ -3025,8 +3046,11 @@ static bool scan_logfmt(const char *s, size_t len, logfmt_scan *scan, bool stand
 {
     len = without_cr(s, len);
     if (g_pairs.count) {
-        if (len >= g_pairs.min_len && match_pairs(s, len, scan->pairs, nullptr, nullptr, false, nullptr)) {
+        logfmt_summary summary;
+        if (len >= g_pairs.min_len &&
+            match_pairs(s, len, scan->pairs, nullptr, nullptr, false, &summary)) {
             scan->count = g_pairs.count;
+            scan->layout_id = summary.logfmt_layout_id;
             return true;
         }
         pair_miss();
@@ -3061,6 +3085,7 @@ static bool scan_logfmt(const char *s, size_t len, logfmt_scan *scan, bool stand
         pairs++;
     }
     scan->count = reuse ? pairs : 0;
+    scan->layout_id = 0;
     if (scan->count >= PAIR_LAYOUT_MIN && !g_pairs.count)
         remember_pairs(scan->pairs, nullptr, (unsigned)scan->count);
     return pairs >= 2;
@@ -3121,7 +3146,7 @@ unsigned text_scan_fields(const char *s, size_t len, log_field *fields, unsigned
 // be decoded straight into the result. Check roles against the current
 // configuration even on the first record after a reload.
 static bool direct_logfmt(const json_parse_config *cfg, const char *line, size_t len,
-                          parsed_line *out)
+                          parsed_line *out, const logfmt_scan *scan)
 {
     if (!g_pairs.count || !cfg->indexed || !cfg->lift_fields || out->field_count ||
         (g_pairs.tail_shapes[0] & cfg->role_shapes[0]) ||
@@ -3136,28 +3161,47 @@ static bool direct_logfmt(const json_parse_config *cfg, const char *line, size_t
     if (count > cfg->max_fields)
         return false;
     token msg = { line, len };
-    size_t start = 0;
-    if (message) {
-        size_t k = g_pairs.widths[0] - 1u;
-        if (!mem_eq(line, g_pairs.names, k + 1) || !text_message_only(cfg, line, k))
+    uint64_t id;
+    if (scan) {
+        // A multiline probe may already have verified this whole line.
+        // Flushing the preceding group can replace the cached layout.
+        if (!scan->layout_id || scan->layout_id != g_positions.serial ||
+            n != g_positions.pattern.len || scan->count != g_pairs.count ||
+            scan->pairs[0].key.s != line || g_positions.longest > cfg->max_field_bytes)
             return false;
-        bool esc;
-        start = pair_value(line, k + 1, n, true, &msg, &esc);
-        if (esc || start == n || line[start] != ' ')
+        if (message) {
+            if (!text_message_only(cfg, line, scan->pairs[0].key.len))
+                return false;
+            msg = scan->pairs[0].val;
+        }
+        for (unsigned j = 0; j < count; j++)
+            out->fields[j] = position_field(line, g_positions.fields[j + message]);
+        id = scan->layout_id;
+    } else {
+        size_t start = 0;
+        if (message) {
+            size_t k = g_pairs.widths[0] - 1u;
+            if (!mem_eq(line, g_pairs.names, k + 1) || !text_message_only(cfg, line, k))
+                return false;
+            bool esc;
+            start = pair_value(line, k + 1, n, true, &msg, &esc);
+            if (esc || start == n || line[start] != ' ')
+                return false;
+            start++;
+        }
+        logfmt_summary summary;
+        if (!match_pairs(line + start, n - start, nullptr, out->fields, cfg, message, &summary))
             return false;
-        start++;
+        id = summary.logfmt_layout_id;
     }
-    logfmt_summary summary;
-    if (!match_pairs(line + start, n - start, nullptr, out->fields, cfg, message, &summary))
-        return false;
     out->field_count = count;
     out->key_bloom = message ? g_pairs.tail_bloom : g_pairs.unique_bloom;
     out->keys_plain = true;
     if (!message) {
-        out->infer = summary.infer;
+        out->infer = g_pairs.infer;
         out->layout = RECORD_KEYS_LOGFMT;
         if (n == len)
-            out->layout_id = summary.logfmt_layout_id;
+            out->layout_id = id;
     }
     return accept(out, out->severity, msg.s, msg.len);
 }
@@ -3165,13 +3209,13 @@ static bool direct_logfmt(const json_parse_config *cfg, const char *line, size_t
 bool text_parse_logfmt_scan(arena *scratch, const json_parse_config *cfg, const char *line,
                             size_t len, parsed_line *out, const logfmt_scan *scan)
 {
+    if (!g_keyclass_ready)
+        keyclass_init();
+    if (direct_logfmt(cfg, line, len, out, scan))
+        return true;
     if (scan)
         return parse_pairs(scratch, cfg, line, len, out, scan->count ? scan->pairs : nullptr,
                            scan->count);
-    if (!g_keyclass_ready)
-        keyclass_init();
-    if (direct_logfmt(cfg, line, len, out))
-        return true;
     if (g_pairs.count)
         pair_miss();
     bool learn = !g_pairs.count && !out->field_count && cfg->indexed;
@@ -3188,7 +3232,7 @@ bool text_probe_logfmt_single(arena *scratch, const json_parse_config *cfg, cons
 {
     if (!g_keyclass_ready)
         keyclass_init();
-    if (direct_logfmt(cfg, line, len, out))
+    if (direct_logfmt(cfg, line, len, out, nullptr))
         return true;
     logfmt_scan scan;
     return scan_logfmt(line, len, &scan, false) &&
@@ -3301,6 +3345,25 @@ bool text_probe(text_mode mode, bool retry, arena *scratch, const json_parse_con
     }
 }
 
+// Letter-led probes need a colon (diagnostics, timestamps, HAProxy), a
+// hyphen (access logs) or an equals sign (logfmt). Check short prose once
+// before trying each parser. Hinted modes have a broader grammar.
+static inline bool plain_prose(const char *line, size_t len)
+{
+    if (len < sizeof(lanes16) || len > 256 || (unsigned)((line[0] | 32) - 'a') > 'z' - 'a')
+        return false;
+    block16 hit = { 0 };
+    size_t  last = len - sizeof(lanes16);
+    for (size_t i = 0;; i = LA_MIN(i + sizeof(lanes16), last)) {
+        lanes16 v;
+        memcpy(&v, line + i, sizeof(v));
+        hit.v |= (lanes16)(v == ':') | (lanes16)(v == '-') | (lanes16)(v == '=');
+        if (i == last)
+            break;
+    }
+    return !(hit.w[0] | hit.w[1]);
+}
+
 text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *line, size_t len,
                       parsed_line *out, text_mode hint)
 {
@@ -3311,6 +3374,8 @@ text_mode text_detect(arena *scratch, const json_parse_config *cfg, const char *
 
     if (hint != TEXT_NONE && hint != TEXT_AUTO && retry_hint(scratch, cfg, line, len, out, hint))
         return hint;
+    if (plain_prose(line, len))
+        return TEXT_NONE;
 
     char c0     = line[0];
     bool digit0 = is_digit(c0);

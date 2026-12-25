@@ -613,6 +613,7 @@ static void pattern_number(field_pattern *p, const char *s, size_t i, size_t end
     out->severity = severity;
     out->msg      = s + msg.val;
     out->msg_len  = msg.val ? msg.val_len : len;
+    out->json_in_message = !msg.val;
     for (unsigned j = 0; j < layout->infer.count; j++)
         out->fields[j] = position_field(s, pos->fields[j]);
     out->field_count = layout->infer.count;

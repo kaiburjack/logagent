@@ -7,6 +7,7 @@
 #include "deflate.h"
 #include "log.h"
 #include "lz4.h"
+#include "memstat.h"
 #include "multiline.h"
 #include "source.h"
 #include "suites.h"
@@ -282,8 +283,8 @@ static void test_only_finished_fragments_share_storage(void)
     source *a = feed(&t, line);
     CHECK_U64(s.n, 1);
     CHECK_U64(s.msg_len[0], 6004);
-    CHECK(!a->partial[0].p);
-    char *spare = t.fragment_spare.p;
+    CHECK(!a->partial[0]);
+    source_fragment *spare = t.fragment_spare;
     CHECK(spare != nullptr);
 
     // The failed emit must retain both the open fragment and its ownership.
@@ -291,18 +292,19 @@ static void test_only_finished_fragments_share_storage(void)
     snprintf(line, sizeof(line), TS " stderr P %s\n" TS " stderr F end\n", text);
     source *b = feed(&t, line);
     CHECK_U64(s.n, 1);
-    CHECK(b->partial[1].p == spare);
-    CHECK_MEM(b->partial[1].p, b->partial[1].len, text);
-    CHECK(!t.fragment_spare.p);
+    CHECK(b->partial[1] == spare);
+    if (b->partial[1])
+        CHECK_MEM(b->partial[1]->msg.p, b->partial[1]->msg.len, text);
+    CHECK(!t.fragment_spare);
     tailer_rest(&t);
     pump_dry(&t, b);
     CHECK_U64(s.n, 2);
     CHECK_U64(s.msg_len[1], 6003);
     CHECK(s.stream[1] == 'e' && s.reassembled[1]);
-    CHECK(!b->partial[1].p);
-    CHECK(t.fragment_spare.p == spare);
+    CHECK(!b->partial[1]);
+    CHECK(t.fragment_spare == spare);
     tailer_rest(&t);
-    CHECK(!t.fragment_spare.p);
+    CHECK(!t.fragment_spare);
     source_release(a);
     source_release(b);
     tailer_free(&t);
@@ -1469,7 +1471,7 @@ static void test_fragmented_line_scans_only_new_bytes(void)
     bool blocked;
     for (size_t n = 0; n < sizeof(line); n += 1024) {
         CHECK_U64(tailer_pump(&t, src, 1024, &blocked), 1024);
-        CHECK(!blocked && src->pending_open && src->partial_active[0]);
+        CHECK(!blocked && src->pending_open && src->partial[0]);
         CHECK_U64(src->pending.len, n + 1024);
     }
     CHECK_U64(tailer_pump(&t, src, 4096, &blocked), 0);
@@ -1482,9 +1484,9 @@ static void test_fragmented_line_scans_only_new_bytes(void)
     CHECK(write(fd, suffix, sizeof(suffix) - 1) == (ssize_t)sizeof(suffix) - 1);
     close(fd);
     CHECK_U64(tailer_pump(&t, src, 4096, &blocked), sizeof(suffix) - 1);
-    CHECK(blocked && !src->pending_open && src->partial_active[0] && !s.n);
+    CHECK(blocked && !src->pending_open && src->partial[0] && !s.n);
     CHECK_U64(tailer_pump(&t, src, 0, &blocked), 0);
-    CHECK(!blocked && src->pending_open && !src->partial_active[0]);
+    CHECK(!blocked && src->pending_open && !src->partial[0]);
     CHECK_U64((uint64_t)s.n, 2);
     CHECK(s.reassembled[0] && !s.truncated[0] && !strncmp(s.msg[0], "head-xxx", 8));
     CHECK_U64(s.msg_len[0], sizeof(line) - (sizeof(final) - 1) + 5);
@@ -2297,7 +2299,7 @@ static void test_malformed_line_during_partial(void)
     CHECK_U64((uint64_t)s.n, 2);
     CHECK_STR(s.msg[0], "first");
     CHECK_STR(s.msg[1], "second");
-    CHECK(src->partial_active[0]);
+    CHECK(src->partial[0]);
     source_ack(src, src->ring_head);
     pump_dry(&t, src);
     CHECK_U64((uint64_t)s.n, 3);
@@ -2416,6 +2418,39 @@ static void append_tail_input(const char *path, const char *input)
     unlink(path);
     CHECK(write(fd, input, strlen(input)) == (ssize_t)strlen(input));
     close(fd);
+}
+
+static void test_fragment_allocation_retries_both_streams(void)
+{
+    if (!memstat_can_fail())
+        return;
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, nullptr);
+    char path[sizeof(FEED_PATH)];
+    source *src = feed_file(&t, TS " stdout P left\n", path);
+    CHECK(src->partial[0] && !src->partial[1]);
+    static const char rest[] = TS " stderr P right\n" TS " stderr F tail\n" TS " stdout F tail\n";
+    append_tail_input(path, rest);
+    uint64_t before = memstat_failed();
+    bool blocked;
+    memstat_fail_size(sizeof(source_fragment));
+    size_t n = tailer_pump(&t, src, 4096, &blocked);
+    memstat_fail_size(0);
+    CHECK_U64(memstat_failed(), before + 1);
+    CHECK_U64(n, sizeof(rest) - 1);
+    CHECK(blocked && !s.n && src->partial[0] && !src->partial[1]);
+    CHECK_MEM(src->pending.p, src->pending.len, rest);
+
+    pump_dry(&t, src);
+    CHECK_U64(s.n, 2);
+    CHECK_STR(s.msg[0], "righttail");
+    CHECK_STR(s.msg[1], "lefttail");
+    CHECK_U64(s.safe[0], 0);
+    CHECK_U64(s.safe[1], src->read_offset);
+    CHECK(!src->partial[0] && !src->partial[1]);
+    source_release(src);
+    tailer_free(&t);
 }
 
 static void test_go_panic_cache_per_group(void)
@@ -2575,7 +2610,7 @@ static void test_reload_timeout_uses_the_last_fragment(void)
     CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts + 1);
     CHECK_STR(s.msg[0], "head\n  first");
     CHECK_U64(s.safe[0], strlen(head));
-    CHECK(src->partial_active[1]);
+    CHECK(src->partial[1]);
     src->finished = true;
     CHECK(tailer_flush_eof(&t, src));
     CHECK_U64((uint64_t)s.n, 2);
@@ -2616,8 +2651,9 @@ static void test_refused_cap_rolls_back_the_fragment(void)
         CHECK_U64(src->join_end_offset, strlen(head));
         CHECK_U64(src->join_lines, 1);
         CHECK(!src->join_reassembled && !src->join_truncated);
-        CHECK(src->partial_active[0]);
-        CHECK_MEM(src->partial[0].p, src->partial[0].len, "  jo");
+        CHECK(src->partial[0]);
+        if (src->partial[0])
+            CHECK_MEM(src->partial[0]->msg.p, src->partial[0]->msg.len, "  jo");
         CHECK(tailer_flush_expired(&t, src, UINT64_MAX / 2));
         CHECK_U64(metric_get(t.memo[TM_JOIN_LIMIT]), cuts);
         CHECK_U64(metric_get(t.memo[TM_JOINED]), joined);
@@ -2720,8 +2756,9 @@ static void test_full_ring_after_flushing_the_previous_group(void)
     append_tail_input(path, json);
     pump_dry(&t, src);
     CHECK(source_ring_full(src));
-    CHECK(!src->join_active && src->partial_active[0]);
-    CHECK_MEM(src->partial[0].p, src->partial[0].len, "{\"id\":");
+    CHECK(!src->join_active && src->partial[0]);
+    if (src->partial[0])
+        CHECK_MEM(src->partial[0]->msg.p, src->partial[0]->msg.len, "{\"id\":");
     CHECK_U64((uint64_t)s.n, 2);
     CHECK_STR(s.msg[0], "first");
     CHECK_STR(s.msg[1], "second\n  frame");
@@ -2889,7 +2926,7 @@ static void test_truncated_fragment_retries_once_at_the_record_cap(void)
     s.refuse = 1;
     source *src = feed(&t, input);
     CHECK_U64((uint64_t)s.n, 0);
-    CHECK(!src->partial_active[1] && src->join_active);
+    CHECK(!src->partial[1] && src->join_active);
     CHECK_U64(metric_get(t.memo[TM_TRUNCATED]), truncated);
     CHECK(!tailer_flush_expired(&t, src, 0));
     CHECK(tailer_flush_eof(&t, src));
@@ -2938,6 +2975,8 @@ void suite_tailer(void)
     test_run("tailer/partial-reassembly", test_partial_reassembles_across_reads);
     test_run("tailer/only-finished-fragments-share-storage",
              test_only_finished_fragments_share_storage);
+    test_run("tailer/fragment-allocation-retries-both-streams",
+             test_fragment_allocation_retries_both_streams);
     test_run("tailer/partial-streams-apart", test_partial_streams_stay_apart);
     test_run("tailer/empty-partial-position", test_empty_partial_does_not_hold_the_position);
     test_run("tailer/flush-both-partials", test_flush_emits_each_streams_partial);

@@ -134,6 +134,7 @@ typedef struct {
     uint8_t        json_longest;
     severity_range infer;
     uint64_t       layout_id;
+    bool           json_in_message; // Every value is a span of the unmodified line.
     log_field      fields[PARSE_MAX_FIELDS];
 } parsed_line;
 

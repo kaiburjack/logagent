@@ -785,11 +785,11 @@ typedef struct {
     unsigned      count;
     value_offsets values[32];
     char          data[2048];
-} logfmt_template;
+} entry_template;
 
 typedef struct {
     // Both caches are local to one push. A non-null layout selects the
-    // logfmt template and identifies its immutable row of field tags.
+    // packed entry template and identifies its immutable row of field tags.
     const char *layout;
     union {
         struct {
@@ -797,14 +797,15 @@ typedef struct {
             uint8_t            lengths[RECORD_ROWS];
             char               encoded[RECORD_ROWS][128];
         };
-        logfmt_template logfmt;
+        entry_template packed;
     };
     const record_keys *last_table;
     uint8_t            last_row;
     size_t             last_len;
     char               last_fields[256];
     uint64_t           ts_ns;
-    size_t             stamp_len;
+    uint64_t           seconds;
+    uint8_t            nanos_at, stamp_len;
     char               stamp[14];
 } push_metadata;
 
@@ -812,15 +813,23 @@ typedef struct {
 // the outer tag and the one-byte length take another four bytes.
 static void encode_timestamp(push_metadata *memo, uint64_t ns)
 {
-    char *p = memo->stamp;
-    *p++ = (char)((PB_ENTRY_TIMESTAMP << 3) | PB_WIRE_LEN);
-    char *len = p++;
-    *p++ = (char)((PB_TIMESTAMP_SECONDS << 3) | PB_WIRE_VARINT);
-    p += pb_varint_put(p, ns / 1000000000u);
-    *p++ = (char)((PB_TIMESTAMP_NANOS << 3) | PB_WIRE_VARINT);
+    // Adjacent records usually change only the nanoseconds. The length
+    // byte still needs updating when their varint changes width.
+    uint64_t seconds = ns / 1000000000u;
+    if (!memo->stamp_len || memo->seconds != seconds) {
+        char *at = memo->stamp;
+        *at++ = (char)((PB_ENTRY_TIMESTAMP << 3) | PB_WIRE_LEN);
+        at++;
+        *at++ = (char)((PB_TIMESTAMP_SECONDS << 3) | PB_WIRE_VARINT);
+        at += pb_varint_put(at, seconds);
+        *at++ = (char)((PB_TIMESTAMP_NANOS << 3) | PB_WIRE_VARINT);
+        memo->nanos_at = (uint8_t)(at - memo->stamp);
+        memo->seconds = seconds;
+    }
+    char *p = memo->stamp + memo->nanos_at;
     p += pb_varint_put(p, ns % 1000000000u);
-    *len = (char)(p - len - 1);
-    memo->stamp_len = (size_t)(p - memo->stamp);
+    memo->stamp_len = (uint8_t)(p - memo->stamp);
+    memo->stamp[1] = (char)(memo->stamp_len - 2);
     memo->ts_ns = ns;
 }
 
@@ -873,7 +882,7 @@ static inline void write_both(char *restrict a, char *restrict b, const char *sr
 // both while the shared names and packed values are in registers.
 [[gnu::always_inline]] static inline char *write_logfmt_fields(char *line, char *p, uint32_t quotes,
                                                              record_field_iter it,
-                                                             logfmt_template *remember)
+                                                             entry_template *remember)
 {
     char *start = line;
     log_field f;
@@ -903,20 +912,38 @@ static inline void write_both(char *restrict a, char *restrict b, const char *sr
     return p;
 }
 
-static char *write_logfmt_entry(char *line, char *p, const record *r, push_metadata *memo, size_t len)
+static char *write_packed_entry(char *line, char *p, const record *r, push_metadata *memo,
+                                size_t len, const uint16_t *json_offsets)
 {
     record_field_iter it;
     record_fields_begin(r, &it);
-    if (!it.values || len > sizeof(memo->logfmt.data))
+    entry_template *t = &memo->packed;
+    if (!it.values || len > sizeof(t->data)) {
+        if (json_offsets) {
+            record_write_message(line, r);
+            return write_short_fields(p, r);
+        }
         return write_logfmt_fields(line, p, record_logfmt_quotes(r, &it), it, nullptr);
+    }
 
-    // With shared tags the keys, quotes, lengths and shared values are
-    // identical. Replace each inline value in both copies of the event.
-    logfmt_template *t = &memo->logfmt;
+    // Shared tags identify a fixed layout in both the raw line and the
+    // metadata. For JSON the record already knows the original offsets.
     if (it.p != memo->layout) {
         memo->layout = it.p;
         t->count = 0;
-        p = write_logfmt_fields(line, p, record_logfmt_quotes(r, &it), it, t);
+        if (json_offsets) {
+            record_write_message(line, r);
+            log_field f;
+            while (record_shared_next(&it, &f)) {
+                if ((uint8_t)it.p[-1] < RECORD_VALUE_REF)
+                    t->values[t->count++] = (value_offsets){
+                        *json_offsets, (uint16_t)(p + 6 + f.key_len - line), (uint16_t)f.val_len
+                    };
+                p = write_short_pair(p, f.key, f.key_len, f.val, f.val_len);
+                json_offsets++;
+            }
+        } else
+            p = write_logfmt_fields(line, p, record_logfmt_quotes(r, &it), it, t);
         memcpy(t->data, line, len);
         return p;
     }
@@ -930,15 +957,16 @@ static char *write_logfmt_entry(char *line, char *p, const record *r, push_metad
 }
 
 static void write_short_entry(char *line, size_t msg_len, const record *r, const buf *id,
-                              const buf *sev, push_metadata *memo, size_t len, const char *cached)
+                              const buf *sev, push_metadata *memo, size_t len, const char *cached,
+                              const uint16_t *json_offsets)
 {
     char *p = line + msg_len;
     if (cached) {
         record_write_message(line, r);
         memcpy(p, cached, len);
         p += len;
-    } else if (record_compact_logfmt(r)) {
-        p = write_logfmt_entry(line, p, r, memo, msg_len + len);
+    } else if (json_offsets || record_compact_logfmt(r)) {
+        p = write_packed_entry(line, p, r, memo, msg_len + len, json_offsets);
     } else {
         record_write_message(line, r);
         p = write_short_fields(p, r);
@@ -1020,6 +1048,7 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r, push_metadata *
     const buf  *id     = &ls->id_memo;
     const buf  *sev    = &ls->sev_memo[r->severity];
     const char *cached = nullptr;
+    const uint16_t *json_offsets = nullptr;
     size_t      pairs  = 0;
     size_t      body   = head;
     bool        exact  = !ls->structured_metadata;
@@ -1036,7 +1065,10 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r, push_metadata *
         if (!simple) {
             size_t bytes = record_field_data_bytes(r);
             pairs = bytes + 6u * r->field_count;
-            simple = plain && (bytes <= SHORT_PAIR_MAX || r->field_width == FIELD_IN_MESSAGE_SHORT ||
+            if (plain && record_compact_json(r))
+                json_offsets = record_json_short_offsets(r);
+            simple = plain && (json_offsets || bytes <= SHORT_PAIR_MAX ||
+                               r->field_width == FIELD_IN_MESSAGE_SHORT ||
                                r->field_width == FIELD_IN_MESSAGE_DELTA || record_compact_logfmt(r));
         }
         body += pairs + sev->len;
@@ -1076,7 +1108,7 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r, push_metadata *
     *p++ = (char)((PB_ENTRY_LINE << 3) | PB_WIRE_LEN);
     p += pb_varint_put(p, msg_len);
     if (exact && ls->structured_metadata) {
-        write_short_entry(p, msg_len, r, id, sev, memo, pairs, cached);
+        write_short_entry(p, msg_len, r, id, sev, memo, pairs, cached, json_offsets);
         return true;
     }
     record_write_message(p, r);

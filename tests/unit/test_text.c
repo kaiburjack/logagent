@@ -467,6 +467,56 @@ static void test_logfmt_layout_identity(void)
     }
 }
 
+static void test_logfmt_verified_scan(void)
+{
+    static const char line[] = "id=41 path=\"/a b\" status=503 state=warn duration=50 host=api";
+    static const char other[] = "msg=hello id=3 path=/test code=202 size=42 port=80";
+    logfmt_scan scan, newer;
+    for (unsigned i = 0; i < 160; i++)
+        CHECK(text_scan_logfmt(line, sizeof(line) - 1, &scan));
+    CHECK(scan.layout_id != 0);
+
+    arena *a = scratch_arena();
+    json_parse_config cfg = limits();
+    parse_config_index(&cfg);
+    parsed_line pl = { 0 };
+    CHECK(text_parse_logfmt_scan(a, &cfg, line, sizeof(line) - 1, &pl, &scan));
+    CHECK_U64(pl.layout_id, scan.layout_id);
+    CHECK_U64(pl.field_count, 6);
+    CHECK(field_is(&pl, "path", "/a b") && field_is(&pl, "host", "api"));
+    CHECK(pl.infer.first == 2 && pl.infer.end == 3);
+
+    // A verified scan does not freeze the field limits or roles.
+    json_parse_config limited = cfg;
+    limited.max_fields = 2;
+    parsed_line_reset(&pl);
+    CHECK(text_parse_logfmt_scan(a, &limited, line, sizeof(line) - 1, &pl, &scan));
+    CHECK(pl.lift_incomplete && pl.field_count == 2 && !pl.layout_id);
+    limited = cfg;
+    limited.max_field_bytes = 3;
+    parsed_line_reset(&pl);
+    CHECK(text_parse_logfmt_scan(a, &limited, line, sizeof(line) - 1, &pl, &scan));
+    CHECK(pl.lift_incomplete && !pl.layout_id && field_is(&pl, "path", "..."));
+    limited = cfg;
+    limited.severity_keys[0] = "state";
+    parse_config_index(&limited);
+    parsed_line_reset(&pl);
+    CHECK(text_parse_logfmt_scan(a, &limited, line, sizeof(line) - 1, &pl, &scan));
+    CHECK(pl.severity == LOG_SEV_WARN && pl.field_count == 5 && !pl.layout_id);
+
+    // A previous group may be flushed between the probe and projection.
+    for (unsigned i = 0; i < 160; i++)
+        CHECK(text_scan_logfmt(other, sizeof(other) - 1, &newer));
+    CHECK(newer.layout_id && newer.layout_id != scan.layout_id);
+    parsed_line_reset(&pl);
+    CHECK(text_parse_logfmt_scan(a, &cfg, other, sizeof(other) - 1, &pl, &newer));
+    CHECK_MEM(pl.msg, pl.msg_len, "hello");
+    CHECK(pl.field_count == 5 && field_is(&pl, "port", "80") && !pl.layout_id);
+    parsed_line_reset(&pl);
+    CHECK(text_parse_logfmt_scan(a, &cfg, line, sizeof(line) - 1, &pl, &scan));
+    CHECK(pl.field_count == 6 && field_is(&pl, "host", "api") && !pl.layout_id);
+}
+
 static void test_logfmt_fixed_width_boundaries(void)
 {
     // Allocate exactly the input length, including every possible tail of
@@ -1452,6 +1502,45 @@ static void test_envoy_access_log(void)
     CHECK(field(&pl, "response_flags", &len) == nullptr);
 }
 
+static void test_envoy_projection(void)
+{
+    static const char base[] =
+        "[2026-08-22T13:21:06.561Z] \"GET /ok HTTP/1.1\" 200 - via_upstream - \"-\" 0 42 3 - "
+        "\"-\" \"agent\" \"-\" \"host\" \"backend\" cluster";
+    static const char *const tails[] = {
+        "", " - - \"-\" [] [-] \"\"", " extra - -", " - --", " \"value\"", " [extra]", " \"",
+    };
+    for (size_t i = 0; i < _Countof(tails); i++) {
+        char line[256];
+        int n = snprintf(line, sizeof(line), "%s%s", base, tails[i]);
+        CHECK(n > 0 && (size_t)n < sizeof(line));
+        parsed_line pl = run(TEXT_ENVOY, line);
+        CHECK(pl.matched && pl.keys_plain && pl.lift_incomplete == (i >= 2));
+        CHECK_MEM(pl.msg, pl.msg_len, line);
+        CHECK(field_is(&pl, "upstream_cluster", "cluster"));
+
+        // All individual tokens still fit, but the header exceeds the
+        // limit and forces per-field checks.
+        json_parse_config cfg = limits();
+        cfg.max_field_bytes = 32;
+        parsed_line slow = { 0 };
+        CHECK(text_parse(TEXT_ENVOY, scratch_arena(), &cfg, line, (size_t)n, &slow));
+        CHECK(pl.key_bloom == slow.key_bloom && pl.field_count == slow.field_count);
+        for (unsigned j = 0; j < slow.field_count && j < pl.field_count; j++) {
+            const log_field *x = &pl.fields[j], *y = &slow.fields[j];
+            CHECK(x->key == y->key && x->key_len == y->key_len &&
+                  x->val == y->val && x->val_len == y->val_len);
+        }
+    }
+
+    json_parse_config cfg = limits();
+    cfg.max_fields = 3;
+    parsed_line limited = { 0 };
+    CHECK(text_parse(TEXT_ENVOY, scratch_arena(), &cfg, base, sizeof(base) - 1, &limited));
+    CHECK(limited.lift_incomplete && limited.field_count == 3);
+    CHECK(field_is(&limited, "protocol", "HTTP/1.1"));
+}
+
 static void test_envoy_severity_from_status(void)
 {
     CHECK(run(TEXT_ENVOY, ACCESS_500).severity == LOG_SEV_ERROR);
@@ -2043,6 +2132,25 @@ static void test_auto_detection_probe(void)
     memset(&pl, 0, sizeof(pl));
     const char *banner = "  .   ____          _            __ _ _";
     CHECK(text_detect(a, &cfg, banner, strlen(banner), &pl, TEXT_NONE) == TEXT_NONE);
+
+    char line[257];
+    memset(line, 'a', sizeof(line));
+    for (size_t n = 15; n <= sizeof(line); n++) {
+        memset(&pl, 0, sizeof(pl));
+        CHECK(text_detect(a, &cfg, line, n, &pl, TEXT_NONE) == TEXT_NONE);
+        CHECK(!pl.matched);
+        // Move the only punctuation through every alignment in the last block.
+        if (n <= 48) {
+            memcpy(line + n - 6, "Error:", 6);
+            CHECK(text_detect(a, &cfg, line, n, &pl, TEXT_NONE) == TEXT_NEXTJS);
+            CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
+            memset(line + n - 6, 'a', 6);
+        }
+    }
+
+    memset(&pl, 0, sizeof(pl));
+    const char *morgan = "GET /status 200 12 ms - 42";
+    CHECK(text_detect(a, &cfg, morgan, strlen(morgan), &pl, TEXT_NONE) == TEXT_NODE);
 }
 
 static void test_nginx_access_log(void)
@@ -3948,6 +4056,7 @@ void suite_text(void)
     test_run("text/logfmt-changing-layouts", test_logfmt_changing_layouts);
     test_run("text/logfmt-fixed-width-values", test_logfmt_fixed_width_values);
     test_run("text/logfmt-layout-identity", test_logfmt_layout_identity);
+    test_run("text/logfmt-verified-scan", test_logfmt_verified_scan);
     test_run("text/logfmt-fixed-width-boundaries", test_logfmt_fixed_width_boundaries);
     test_run("text/logfmt-fixed-width-message", test_logfmt_fixed_width_message);
     test_run("text/logfmt-cached-key-boundaries", test_logfmt_cached_key_boundaries);
@@ -3979,6 +4088,7 @@ void suite_text(void)
     test_run("text/go-std-auto-detected", test_go_std_auto_detected);
     test_run("text/every-voice-after-every-other", test_every_voice_after_every_other);
     test_run("text/envoy-access-log", test_envoy_access_log);
+    test_run("text/envoy-projection", test_envoy_projection);
     test_run("text/envoy-severity", test_envoy_severity_from_status);
     test_run("text/envoy-crlf-boundaries", test_envoy_crlf_boundaries);
     test_run("text/envoy-access-timestamps", test_envoy_access_timestamps);

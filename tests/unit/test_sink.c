@@ -1114,6 +1114,74 @@ static void test_loki_compact_logfmt(void)
     teardown();
 }
 
+// Compare the complete request with and without a shared JSON line.
+// Change two values, then a normally fixed value, then resume the layout.
+static void test_loki_compact_json(void)
+{
+    setup();
+    evloop *l = loop_new();
+    int listener = listen_loopback();
+    sink *s = l && listener >= 0 ? loki_for_fields(l, listener, false, false) : nullptr;
+    CHECK(s && g_src);
+    if (s && g_src) {
+        for (unsigned i = 0; i < 32; i++)
+            source_ref(g_src);
+        unsigned off = 0;
+        // The largest pair straddles the one-byte protobuf length limit.
+        for (unsigned width = 28; width <= 29; width++) {
+            buf pushes[2] = { 0 };
+            record_keys *keys = nullptr;
+            for (unsigned pass = 0; pass < 2; pass++) {
+                for (unsigned j = 0; j < 9; j++) {
+                    char line[256];
+                    unsigned id = j < 3 ? 0 : j;
+                    int n = snprintf(line, sizeof(line),
+                                     "{\"id\":\"%016u\", \"%.*s\":\"%095u\", \"status\":%u}",
+                                     id, (int)width, "abcdefghijklmnopqrstuvwxyzabc",
+                                     (unsigned)(j == 6), 200 + id);
+                    log_field fields[] = {
+                        { "id", 2, line + 7, 16 },
+                        { line + 27, width, line + 30 + width, 95 },
+                        { "status", 6, line + n - 4, 3 },
+                    };
+                    record_spec spec = { .src = g_src, .msg = line, .msg_len = (size_t)n,
+                                         .fields = fields, .field_count = _Countof(fields),
+                                         .keys_plain = true, .layout = RECORD_KEYS_JSON,
+                                         .layout_id = width, .json_value_bytes = 114,
+                                         .ts_ns = 1000000000 + j, .severity = LOG_SEV_INFO,
+                                         .reassembled = j == 5 };
+                    CHECK(source_track(g_src, ++off, &spec.seq));
+                    record *r = pass ? record_new_raw_json(&spec, &keys) : record_new(&spec);
+                    CHECK(r && record_compact_json(r) == (pass && j != 6));
+                    if (r && record_compact_json(r))
+                        CHECK((record_json_short_offsets(r) != nullptr) == (width == 28));
+                    CHECK(r && sink_submit(s, r));
+                    (void)sink_tick(s, now_mono_ms());
+                }
+                sink_request_flush(s);
+                size_t raw = 0;
+                CHECK(answer_by_size(listener, l, s, FIELDS_LOKI_LIMIT, &raw, &pushes[pass]) == 1);
+                CHECK(raw && pushes[pass].len == raw);
+            }
+            CHECK(pushes[0].len && pushes[0].len == pushes[1].len &&
+                  !memcmp(pushes[0].p, pushes[1].p, pushes[0].len));
+            buf_free(&pushes[0]);
+            buf_free(&pushes[1]);
+            record_keys_release(keys);
+        }
+        CHECK_U64(g_src->safe_offset, off);
+        for (unsigned i = 0; i < 32; i++)
+            source_release(g_src);
+    }
+    if (s)
+        sink_destroy(s);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
 // Indexed metadata and compact logfmt share scratch storage for one
 // push. Alternate two sources on the same stream, including consecutive
 // hits of each kind, and compare with ordinary, independently owned fields.
@@ -2935,6 +3003,7 @@ void suite_sink(void)
     test_run("sink/loki-counts-pod-fields-in-a-push", test_loki_counts_pod_fields_in_a_push);
     test_run("sink/loki-promoted-label-streams", test_loki_promoted_label_streams);
     test_run("sink/loki-compact-logfmt", test_loki_compact_logfmt);
+    test_run("sink/loki-compact-json", test_loki_compact_json);
     test_run("sink/loki-switch-metadata-cache", test_loki_switch_metadata_cache);
     test_run("sink/loki-reload-queue-limit", test_loki_reload_queue_limit);
     test_run("sink/loki-cuts-a-push-that-outgrew-its-estimate",

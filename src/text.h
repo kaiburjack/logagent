@@ -66,6 +66,7 @@ enum { LOGFMT_SCAN_CAP = 64 };
 // rescan (e.g. more pairs than fit here).
 typedef struct logfmt_scan {
     size_t      count;
+    uint64_t    layout_id;
     logfmt_pair pairs[LOGFMT_SCAN_CAP];
 } logfmt_scan;
 

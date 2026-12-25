@@ -46,10 +46,8 @@ const char *source_log_instance(const char *name, uint64_t *instance)
     return p + 4;
 }
 
-bool source_parse_path(const char *path, pod_identity *out)
+static bool parse_path(const char *path, size_t len, pod_identity *out, char **save_path)
 {
-    size_t len = strlen(path);
-
     size_t file_slash;
     if (!prev_slash(path, len, &file_slash))
         return false;
@@ -99,30 +97,29 @@ bool source_parse_path(const char *path, pod_identity *out)
     size_t uid_n = container_slash - (last_us + 1);
     size_t con_n = file_slash - container_start;
 
-    char *block = malloc(ns_n + pod_n + uid_n + con_n + 4);
+    // The four names already occur together with single-byte separators.
+    // Save the original path alongside them for the lifetime of a source.
+    size_t names = file_slash - poddir_start + 1;
+    char *block = malloc(names + (save_path ? len + 1 : 0));
     if (!block)
         return false;
-
-    pod_identity id = { 0 };
-    char        *at = block;
-    id.namespace_   = at;
-    memcpy(at, path + poddir_start, ns_n);
-    at[ns_n] = '\0';
-    at += ns_n + 1;
-    id.pod = at;
-    memcpy(at, path + first_us + 1, pod_n);
-    at[pod_n] = '\0';
-    at += pod_n + 1;
-    id.pod_uid = at;
-    memcpy(at, path + last_us + 1, uid_n);
-    at[uid_n] = '\0';
-    at += uid_n + 1;
-    id.container = at;
-    memcpy(at, path + container_start, con_n);
-    at[con_n] = '\0';
-
-    *out = id;
+    memcpy(block, path + poddir_start, names);
+    out->namespace_ = block;
+    out->pod       = out->namespace_ + ns_n + 1;
+    out->pod_uid   = out->pod + pod_n + 1;
+    out->container = out->pod_uid + uid_n + 1;
+    out->namespace_[ns_n] = '\0';
+    out->pod[pod_n]       = '\0';
+    out->pod_uid[uid_n]   = '\0';
+    out->container[con_n] = '\0';
+    if (save_path)
+        *save_path = block + names;
     return true;
+}
+
+bool source_parse_path(const char *path, pod_identity *out)
+{
+    return parse_path(path, strlen(path), out, nullptr);
 }
 
 static uint32_t g_serial;
@@ -136,16 +133,22 @@ static uint32_t next_serial(void)
 
 source *source_new(const char *path, dev_t dev, ino_t ino, uint32_t ring_cap)
 {
-    size_t  path_n = strlen(path) + 1;
-    source *src    = calloc(1, sizeof(*src) + path_n);
-    if (!src)
+    size_t       len = strlen(path);
+    pod_identity pod = { 0 };
+    char        *owned = nullptr;
+    // A rotated name may acquire its identity later. Keep its path with
+    // the source itself when there is no name block to hold it.
+    (void)parse_path(path, len, &pod, &owned);
+    source *src = calloc(1, sizeof(*src) + (owned ? 0 : len + 1));
+    if (!src) {
+        pod_identity_free(&pod);
         return nullptr;
-    src->path = (char *)(src + 1);
-    memcpy(src->path, path, path_n);
+    }
+    src->pod  = pod;
+    src->path = owned ? owned : (char *)(src + 1);
+    memcpy(src->path, path, len + 1);
 
     src->ring_max = round_up_pow2(ring_cap);
-
-    (void)source_parse_path(path, &src->pod);
 
     src->dev    = dev;
     src->ino    = ino;
@@ -183,18 +186,24 @@ const char *source_describe(const source *src, char *out, size_t cap)
     return out;
 }
 
+static void refresh_series(source *src)
+{
+    uint32_t epoch = metrics_epoch();
+    if (src->series_serial == src->serial && src->series_epoch == epoch)
+        return;
+    if (src->series)
+        memset(src->series, 0, SOURCE_SERIES * sizeof(*src->series));
+    memset(src->series_claimed, 0, sizeof(src->series_claimed));
+    src->series_serial = src->serial;
+    src->series_epoch  = epoch;
+}
+
 metric *source_metric(source *src, unsigned slot, metric_family *family, const char *const *lead,
                       unsigned lead_count)
 {
-    uint32_t epoch = metrics_epoch();
-
-    if (!src->series) {
+    refresh_series(src);
+    if (!src->series)
         src->series = calloc(SOURCE_SERIES, sizeof(*src->series));
-    } else if (src->series_serial != src->serial || src->series_epoch != epoch) {
-        memset(src->series, 0, SOURCE_SERIES * sizeof(*src->series));
-    }
-    src->series_serial = src->serial;
-    src->series_epoch  = epoch;
 
     uint16_t known = src->series && slot < SOURCE_SERIES ? src->series[slot] : 0;
     if (known == SOURCE_SERIES_NONE)
@@ -221,12 +230,19 @@ metric *source_metric(source *src, unsigned slot, metric_family *family, const c
 
 bool source_series_claim(source *src, unsigned who)
 {
-    uint32_t epoch = metrics_epoch();
-    if (src->series_claimed[who] == src->serial && src->series_claimed_epoch[who] == epoch)
+    refresh_series(src);
+    if (src->series_claimed[who])
         return false;
-    src->series_claimed[who]       = src->serial;
-    src->series_claimed_epoch[who] = epoch;
+    src->series_claimed[who] = true;
     return true;
+}
+
+void source_fragment_free(source_fragment *part)
+{
+    if (part) {
+        buf_free(&part->msg);
+        free(part);
+    }
 }
 
 void source_release(source *src)
@@ -238,8 +254,8 @@ void source_release(source *src)
         close(src->fd);
     source_release(src->ahead);
     buf_free(&src->pending);
-    buf_free(&src->partial[0]);
-    buf_free(&src->partial[1]);
+    source_fragment_free(src->partial[0]);
+    source_fragment_free(src->partial[1]);
     buf_free(&src->joined);
     join_forget(src);
     pod_identity_free(&src->pod);
@@ -524,24 +540,24 @@ static void field_set_add(field_set *fs, const char *name, const char *value, bo
 static bool field_set_install(source *src, const field_set *fs)
 {
     if (fs->count == src->field_count && fs->len == src->fields_len &&
-        (fs->len == 0 || memcmp(fs->pairs, src->fields, fs->len) == 0))
+        (fs->len == 0 || memcmp(fs->pairs, src->fields->pairs, fs->len) == 0))
         return true;
-    char *fresh = nullptr;
+    source_fields *fresh = nullptr;
     if (fs->count) {
-        fresh = malloc(fs->len);
+        fresh = malloc(sizeof(*fresh) + fs->len);
         if (!fresh)
             return false;
-        memcpy(fresh, fs->pairs, fs->len);
+        memcpy(fresh->pairs, fs->pairs, fs->len);
+        for (uint32_t i = 0; i < fs->count; i++) {
+            fresh->at[i]   = fs->at[i];
+            fresh->vlen[i] = fs->vlen[i];
+            fresh->nlen[i] = fs->nlen[i];
+        }
     }
     free(src->fields);
     src->fields      = fresh;
     src->field_count = fs->count;
     src->fields_len  = fs->count ? (uint32_t)fs->len : 0;
-    for (uint32_t i = 0; i < fs->count; i++) {
-        src->field_at[i]   = fs->at[i];
-        src->field_vlen[i] = fs->vlen[i];
-        src->field_nlen[i] = fs->nlen[i];
-    }
     src->serial = next_serial();
     return true;
 }
@@ -703,9 +719,6 @@ void source_rest(source *src)
         buf_free(&src->joined);
     if (src->join)
         join_rest(src);
-    for (size_t i = 0; i < _Countof(src->partial); i++)
-        if (src->partial[i].len == 0)
-            buf_free(&src->partial[i]);
 }
 
 void source_seek(source *src, uint64_t offset)
@@ -722,9 +735,8 @@ void source_seek(source *src, uint64_t offset)
     src->skipping    = false;
     src->last_cri_ns = 0;
     for (int pi = 0; pi < 2; pi++) {
-        buf_reset(&src->partial[pi]);
-        src->partial_active[pi]    = false;
-        src->partial_truncated[pi] = false;
+        source_fragment_free(src->partial[pi]);
+        src->partial[pi] = nullptr;
         src->text_memo[pi]         = 0;
         src->format_hint[pi]       = 0;
         src->ml_auto[pi]           = 0;

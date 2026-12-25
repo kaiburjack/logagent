@@ -134,10 +134,12 @@ blocks. Only the group still open at the end of the chunk needs a timer. Opening
 a group marks its timer for an update. A refused line restores the previous deadline, and a
 group already at its limit stays due immediately.
 
-After successful reassembly, the tailer keeps at most one spare fragment buffer
-larger than 4 KiB across all files and streams. It releases that spare at the
-next checkpoint and never keeps one larger than 256 KiB. Unfinished and refused
-records retain their own buffers for the next read.
+Each file allocates fragment state only when a stream needs reassembly.
+Unfinished and refused records retain their own buffers for the next read.
+After delivery the tailer keeps at most one spare across all files and streams.
+It limits the spare to 256 KiB and releases it at the next checkpoint. The
+file's pod field indexes also live with the optional field data. These changes
+reduce the fixed part of a source from 904 to 768 bytes on 64-bit Linux.
 
 **Parsing has two decision points.** Once CRI fragments form an application
 line, the tailer applies the selected [join program](join.md). It can start
@@ -207,6 +209,17 @@ before taking fresh slices. A width change or an escape can fall back to scannin
 the values with the same names. Only a verified layout gets a nonzero ID. The
 writer can reuse the checked lengths for that ID while the complete message and
 its fields remain unchanged.
+
+A multiline probe can pass this ID to the text parser. The parser can reuse
+the field positions if the input span and layout still match and the current
+field limits and role settings allow it. Flushing a preceding group may have
+displaced the layout in the meantime.
+
+Automatic detection tries the previous format first. For lines of 16 to 256
+bytes starting with an ASCII letter, it can then rule out all remaining probes
+in one pass if the line contains no colon, hyphen or equals sign. Positional
+Envoy logs use a fixed list of distinct field names. When all fields fit the
+configured limits, the parser can copy the slices without duplicate checks.
 
 For distinct names the table also remembers a Bloom filter of all keys
 and one for the keys after the first. The native parser can write fields
@@ -293,7 +306,11 @@ against the full key or prefix before accepting a match.
 The redactor remembers whether any field name matches a rule for one verified
 JSON layout and for the four fixed Spring fields. Changing the rules clears both
 decisions. If the names are clear and all JSON values are shorter than the minimum,
-only the message needs scanning. For a Spring header of up to 256 bytes from the PID
+only the message needs scanning. When a verified JSON layout places all the
+values inside the original message and the names are clear, a negative scan
+of that message also clears the values. A possible match, a separately
+decoded escape or a separate message still requires the usual checks.
+For a Spring header of up to 256 bytes from the PID
 to the message, a single pass can screen the original field values and message
 together. A possible match still requires the individual checks.
 
@@ -345,6 +362,14 @@ records drain out of order or a replacement sink expands a record. The pool
 holds up to 1,024 pages. It stops opening pages once more than 64 KiB lies
 outside live, aligned slots, including gaps left by released records. Separate
 allocations do not increase that budget.
+
+Once 4,096 records are live, messages of 16 to 251 bytes without fields can
+share a prefix and suffix. A 2 KiB table holds eight example lines across all
+sources. A second occurrence of the first 16 bytes can claim an unused slot.
+The record stores a three-byte slot and length header followed by the differing
+middle bytes. Only exact byte matches can be omitted. The slot stays immutable
+until its last reference drains, including across a sink replacement. Batch
+limits still use the full message length.
 
 **Queued records can share field names, values and message prefixes.** Each pipeline allocates
 up to four tables on demand. Logfmt, the fixed four-field Spring layout and
@@ -473,7 +498,8 @@ While any record remains queued the positions still wrap around the array in ord
 
 **Loki can size a short entry before writing it.** A metadata pair with at most 123 bytes of
 key and value needs six bytes of protobuf framing. Compact logfmt and the two- and four-byte
-offset forms guarantee that bound for every pair. Other records qualify when all fields together fit that bound.
+offset forms guarantee that bound for every pair. A packed raw JSON layout records
+whether every pair fits. Other records qualify when all fields together fit that bound.
 If names need no changes and no fields can be omitted, the record already gives their total size.
 With identity and severity available in the sink cache and no extra record markers, the encoder
 can reserve the entire entry once and write the final length up front. It can do the same when
@@ -489,11 +515,13 @@ come from the individual record. Loki uses the running size estimate for a whole
 counts cut fields once when a push settles. Splitting a push starts a fresh count for the
 smaller request.
 
-Compact logfmt can reuse the short encoder's scratch space for one message and
+Compact logfmt and raw JSON can reuse the short encoder's scratch space for one message and
 its structured metadata, up to 2,048 bytes together. An identical immutable row of
 tags guarantees the same names, quotes, field lengths and shared values. The encoder
 overwrites each inline value in both copies. Switching to indexed metadata clears
-the shared scratch space's lookup table.
+the shared scratch space's lookup table. Consecutive entries in the same second
+can also reuse the encoded seconds. The encoder updates the nanoseconds and the
+timestamp length when the timestamp changes.
 
 Loki uses Snappy to compress the protobuf request. After a match the encoder
 looks for the next match immediately or one literal byte later. When table slots

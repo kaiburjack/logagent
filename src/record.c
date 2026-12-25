@@ -277,6 +277,7 @@ typedef struct {
     uint32_t variable;
     uint16_t len, bytes;
     uint8_t  count;
+    bool     short_pairs;
     uint16_t at[JSON_COLUMNS];
     char     fixed[JSON_COLUMNS], varying[JSON_COLUMNS];
     char     line[1024];
@@ -380,12 +381,14 @@ static record_keys *learn_json(record_keys **cache, const record_spec *spec)
     t->variable = 0;
     t->len = (uint16_t)spec->msg_len;
     t->bytes = 0;
+    t->short_pairs = true;
     memcpy(t->line, spec->msg, t->len);
     for (unsigned i = 0; i < t->count; i++) {
         const log_field *f = &spec->fields[i];
         t->at[i] = (uint16_t)((uintptr_t)f->val - (uintptr_t)spec->msg);
         t->fixed[i] = (char)(RECORD_VALUE_REF | i);
         t->columns[i].len = (uint8_t)f->val_len;
+        t->short_pairs &= f->key_len + f->val_len <= RECORD_SHORT_PAIR_MAX;
         t->bytes += t->columns[i].len;
         mem_copy(t->columns[i].data, f->val, f->val_len);
     }
@@ -995,6 +998,53 @@ record *record_new(const record_spec *spec)
     return record_new_cached(spec, nullptr);
 }
 
+// Plain lines often differ only by a counter or request ID. Wait for a
+// backlog before probing the dictionary. It costs 2 KiB across all
+// sources and is independent of their shared field layouts. A slot stays
+// immutable until its last record drains, even across a sink replacement.
+typedef struct {
+    uint32_t refs;
+    uint8_t  len;
+    char     line[251];
+} plain_slot;
+
+static plain_slot plain_lines[8];
+static_assert(sizeof(plain_lines) == 2048);
+
+typedef struct {
+    uint8_t index, prefix, suffix;
+} plain_match;
+static_assert(sizeof(plain_match) == PLAIN_HEADER);
+
+static plain_match match_plain(const char *msg, size_t len)
+{
+    unsigned index = (load_u32(msg) * UINT32_C(0x9e3779b9)) >> 29;
+    plain_slot *slot = &plain_lines[index];
+    if (memcmp(msg, slot->line, 16)) {
+        // A second matching prefix earns a slot. An isolated sample
+        // cannot displace a line referenced by another source.
+        if (!slot->refs)
+            memcpy(slot->line, msg, 16);
+        return (plain_match){ 0 };
+    }
+    if (!slot->refs) {
+        memcpy(slot->line, msg, len);
+        slot->len = (uint8_t)len;
+        return (plain_match){ (uint8_t)index, (uint8_t)len, 0 };
+    }
+    size_t limit = LA_MIN(len, slot->len);
+    size_t prefix = 16, suffix = 0;
+    while (prefix + 8 <= limit && load_u64(msg + prefix) == load_u64(slot->line + prefix))
+        prefix += 8;
+    if (prefix < limit && prefix + 8 > limit &&
+        load_u64(msg + limit - 8) == load_u64(slot->line + limit - 8))
+        prefix = limit;
+    while (prefix + suffix + 8 <= limit &&
+           load_u64(msg + len - suffix - 8) == load_u64(slot->line + slot->len - suffix - 8))
+        suffix += 8;
+    return (plain_match){ (uint8_t)index, (uint8_t)prefix, (uint8_t)suffix };
+}
+
 [[gnu::always_inline]] static inline record *build_record(const record_spec *spec,
                                                         record_keys **cache, uint32_t count,
                                                         record_keys *raw, size_t raw_len)
@@ -1093,6 +1143,13 @@ record *record_new(const record_spec *spec)
     size_t inline_len = compact ? (column_tag ? 1u : 2u) * sizeof(uint32_t) : spec->msg_len - prefix;
     if (raw)
         inline_len = raw_len;
+    plain_match plain = { 0 };
+    if (!count && g_live_count >= 4096 && spec->allow_compact && inline_len >= 16 &&
+        inline_len <= sizeof(plain_lines[0].line)) {
+        plain = match_plain(spec->msg, inline_len);
+        if (plain.prefix)
+            inline_len = inline_len - plain.prefix - plain.suffix + sizeof(plain);
+    }
     size_t footprint = sizeof(record) + inline_len + extra;
     if (footprint + prefix > UINT32_MAX)
         return nullptr;
@@ -1121,7 +1178,7 @@ record *record_new(const record_spec *spec)
     r->lift_incomplete = spec->lift_incomplete;
     r->keys_plain      = spec->keys_plain;
     r->shared_keys     = keys != nullptr;
-    r->shared_tail     = shared_tail;
+    r->shared_tail     = shared_tail || plain.prefix;
 
     if (keys && src->key_users++ == 0) {
         src->field_keys = keys;
@@ -1129,7 +1186,12 @@ record *record_new(const record_spec *spec)
             g_live_bytes += sizeof(*keys);
     }
 
-    if (raw) {
+    if (plain.prefix) {
+        if (!plain_lines[plain.index].refs++)
+            g_live_bytes += sizeof(plain_slot);
+        memcpy(r->msg, &plain, sizeof(plain));
+        mem_copy(r->msg + sizeof(plain), spec->msg + plain.prefix, inline_len - sizeof(plain));
+    } else if (raw) {
         store_values(r->msg, spec, keys->json.variable);
     } else if (compact) {
         uint32_t lengths = (uint32_t)spec->msg_len | ((uint32_t)field_bytes << 16);
@@ -1314,8 +1376,26 @@ size_t record_json_len(const record *r)
     return r->src->field_keys->json.len;
 }
 
+const uint16_t *record_json_short_offsets(const record *r)
+{
+    const json_template *t = &r->src->field_keys->json;
+    return t->short_pairs ? t->at : nullptr;
+}
+
 [[gnu::noinline]] static void write_compact_message(char *out, const record *r)
 {
+    if (record_compact_plain(r)) {
+        plain_match plain;
+        memcpy(&plain, r->msg, sizeof(plain));
+        const plain_slot *slot = &plain_lines[plain.index];
+        size_t middle = r->msg_len - sizeof(plain);
+        record_copy_message(out, slot->line, plain.prefix);
+        if (middle)
+            mem_copy(out + plain.prefix, r->msg + sizeof(plain), middle);
+        if (plain.suffix)
+            mem_copy(out + plain.prefix + middle, slot->line + slot->len - plain.suffix, plain.suffix);
+        return;
+    }
     if (record_compact_json(r)) {
         const json_template *t = &r->src->field_keys->json;
         memcpy(out, t->line, t->len);
@@ -1452,7 +1532,10 @@ static void record_drop(record *r, bool settle)
         source_ack(r->src, record_sequence(r));
     if (r->seq != RECORD_WIDE_SEQ)
         r->src->seq_users--;
-    if (r->shared_keys && --r->src->key_users == 0) {
+    if (record_compact_plain(r)) {
+        if (!--plain_lines[(uint8_t)r->msg[0]].refs)
+            g_live_bytes -= sizeof(plain_slot);
+    } else if (r->shared_keys && --r->src->key_users == 0) {
         record_keys *keys = r->src->field_keys;
         r->src->field_keys = nullptr;
         if (--keys->sources == 0) {

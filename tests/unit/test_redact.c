@@ -288,6 +288,40 @@ static void test_mask_verified_json(void)
     buf_free(&rendered);
 }
 
+static void test_mask_raw_json(void)
+{
+    static const char *const rows[] = {
+        "{\"id\":1,\"note\":\"value=okay\"}",
+        "{\"id\":2,\"note\":\"value=okay\"}",
+        "{\"id\":3,\"note\":\"value=okay\"}",
+        "{\"id\":4,\"note\":\"token=fake\"}",
+        "{\"id\":5,\"note\":\"tok\\u0065n=fake\"}",
+        "{\"id\":6,\"note\":\"value=okay\"}",
+    };
+    json_parse_config cfg;
+    parse_config_defaults(&cfg);
+    parse_config_index(&cfg);
+    parse_layout layout = { 0 };
+    redact_plan plan;
+    buf rendered = { 0 };
+    for (unsigned pass = 0; pass < 2; pass++) {
+        redact_rule rule = { .keys = { "token", "note" }, .key_count = pass + 1 };
+        redact_plan_init(&plan, &rule);
+        for (size_t i = 0; i < _Countof(rows); i++) {
+            parsed_line pl;
+            CHECK(parse_line_cached(scratch(), &rendered, &cfg, rows[i], strlen(rows[i]),
+                                    &pl, &layout));
+            if (i == 2 || i == 3)
+                CHECK(pl.json_in_message);
+            if (i == 4)
+                CHECK(!pl.json_in_message);
+            uint32_t n = compare_parsed_mask(&plan, &pl);
+            CHECK((n != 0) == (pass || i == 3 || i == 4));
+        }
+    }
+    buf_free(&rendered);
+}
+
 static void test_plan_is_the_rule(void)
 {
     static const char *const LINES[] = {
@@ -1424,6 +1458,7 @@ void suite_redact(void)
 {
     test_run("redact/mask-parsed-text", test_mask_parsed_text);
     test_run("redact/mask-verified-json", test_mask_verified_json);
+    test_run("redact/mask-raw-json", test_mask_raw_json);
     test_run("redact/clean_line_untouched", test_clean_line_untouched);
     test_run("redact/scan_with_no_room", test_scan_with_no_room);
     test_run("redact/logfmt_password", test_logfmt_password);

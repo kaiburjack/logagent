@@ -14,12 +14,8 @@ spec = importlib.util.spec_from_file_location("loki", Path(__file__).with_name("
 loki = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(loki)
 
-# One 16 KiB partial line, its final fragment and one ordinary record.
-INITIAL = (b"2026-08-23T10:00:00.000000000Z stdout P " + b"x" * 16384 + b"\n" +
-           b"2026-08-23T10:00:00.000000001Z stdout F tail\n" + loki.BURST_LINE)
 
-
-def generate(root, files):
+def generate(root, files, fragment_kib):
     loki.generate(root, "plain", 0, files, parsing="omit")
     config = root / "config.yaml"
     base = config.read_text()
@@ -29,8 +25,11 @@ def generate(root, files):
         raise ValueError("unexpected Loki input configuration")
     config.write_text(base.replace(key, key + ", read_interval: 0ms"))
     paths = sorted(root.glob("pods/*/*/0.log"))
+    # One partial line, its final fragment and one ordinary record.
+    initial = (b"2026-08-23T10:00:00.000000000Z stdout P " + b"x" * (fragment_kib * 1024) +
+               b"\n2026-08-23T10:00:00.000000001Z stdout F tail\n" + loki.BURST_LINE)
     for path in paths:
-        path.write_bytes(INITIAL)
+        path.write_bytes(initial)
     return paths[0]
 
 
@@ -45,10 +44,10 @@ def sample(proc):
     return cpu, counter(proc / "status", "voluntary_ctxt_switches:")
 
 
-def measure(binary, files, lines):
+def measure(binary, files, lines, fragment_kib):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
-        path = generate(root, files)
+        path = generate(root, files, fragment_kib)
         cmd = [binary, "-c", root / "config.yaml", "-p", root / "positions",
                "-a", "127.0.0.1:19864", "-l", "warn"]
         with subprocess.Popen(cmd) as agent:
@@ -81,6 +80,8 @@ def main():
     parser.add_argument("after")
     parser.add_argument("--files", type=int, default=512)
     parser.add_argument("--lines", type=int, default=6000)
+    parser.add_argument("--fragment-kib", type=int, choices=(1, 16), default=16,
+                        help="size of the initial partial line in each file")
     parser.add_argument("--rounds", type=int, default=1, help="forward and reverse pairs")
     args = parser.parse_args()
     if not 1 <= args.files <= 512 or args.lines < 1 or args.rounds < 1:
@@ -95,8 +96,8 @@ def main():
                 if stub.poll() is not None:
                     raise RuntimeError("local receiver exited")
                 binary = (args.before, args.after)[i]
-                samples[i].append(measure(binary, args.files, args.lines))
-        print(f"{args.files} files, {args.lines} writes to one file, "
+                samples[i].append(measure(binary, args.files, args.lines, args.fragment_kib))
+        print(f"{args.files} files, {args.fragment_kib} KiB fragments, {args.lines} writes to one file, "
               f"{args.files * 2 + args.lines} records delivered per run")
         for label, runs in zip(("before", "after"), samples):
             rss, cpu, wakeups = map(median, zip(*runs))

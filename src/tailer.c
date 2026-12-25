@@ -139,7 +139,8 @@ void tailer_set_multiline(tailer *t, tailer_rule_fn fn, void *ud)
 
 void tailer_rest(tailer *t)
 {
-    buf_free(&t->fragment_spare);
+    source_fragment_free(t->fragment_spare);
+    t->fragment_spare = nullptr;
     if (t->chunk_read) {
         t->chunk_read   = false;
         t->chunk_rested = false;
@@ -158,15 +159,16 @@ void tailer_free(tailer *t)
 {
     arena_free(&t->join_scratch);
     workload_clear(t);
-    buf_free(&t->fragment_spare);
+    source_fragment_free(t->fragment_spare);
+    t->fragment_spare = nullptr;
     free(t->chunk);
     t->chunk = nullptr;
 }
 
 bool tailer_last_line_open(const source *src)
 {
-    return src->pending.len > 0 || (src->partial_active[0] && src->partial[0].len > 0) ||
-           (src->partial_active[1] && src->partial[1].len > 0);
+    return src->pending.len > 0 || (src->partial[0] && src->partial[0]->msg.len > 0) ||
+           (src->partial[1] && src->partial[1]->msg.len > 0);
 }
 
 bool tailer_has_buffered(const source *src)
@@ -189,11 +191,12 @@ static bool emit_entry(tailer *t, entry *e)
     int self    = e->stream == LOG_STREAM_STDERR ? 1 : 0;
     e->safe_end = e->made ? e->start_offset : e->end_offset;
     for (int pi = 0; pi < 2; pi++) {
+        const source_fragment *part = e->src->partial[pi];
+        if (!part)
+            continue;
         if (pi == self && pi == t->closing_pi && e->end_offset == t->closing_end)
             continue;
-        if (!e->src->partial_active[pi])
-            continue;
-        uint64_t at = e->src->partial_start[pi];
+        uint64_t at = part->start;
         if (at < e->safe_end)
             e->safe_end = LA_MIN(at, e->start_offset);
         else if (!e->reassembled || e->end_offset != e->src->partial_end[self])
@@ -595,26 +598,37 @@ bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms)
     return false;
 }
 
-static bool partial_append(tailer *t, source *src, int pi, const char *msg, size_t len)
+static source_fragment *start_fragment(tailer *t, const cri_line *cl, uint64_t start)
 {
-    if (src->partial_truncated[pi] || !len)
+    source_fragment *part = t->fragment_spare;
+    if (part) {
+        t->fragment_spare = nullptr;
+        if (cl->msg_len <= FRAGMENT_KEEP)
+            buf_shrink(&part->msg, FRAGMENT_KEEP);
+    } else {
+        part = calloc(1, sizeof(*part));
+        if (!part)
+            return nullptr;
+    }
+    part->ts_ns     = cl->ts_ns;
+    part->start     = start;
+    part->truncated = false;
+    return part;
+}
+
+static bool partial_append(const tailer *t, source_fragment *part, const char *msg, size_t len)
+{
+    if (part->truncated || !len)
         return true;
-    if (src->partial[pi].len >= t->max_record_bytes) {
-        src->partial_truncated[pi] = true;
+    if (part->msg.len >= t->max_record_bytes) {
+        part->truncated = true;
         return true;
     }
-    size_t room = t->max_record_bytes - src->partial[pi].len;
-    if (len > room) {
-        len                        = room;
-        src->partial_truncated[pi] = true;
-    }
-    buf *part = &src->partial[pi];
-    if (!part->len && len > FRAGMENT_KEEP && t->fragment_spare.cap >= len) {
-        buf_free(part);
-        *part = t->fragment_spare;
-        t->fragment_spare = BUF_INIT;
-    }
-    return buf_append(part, msg, len) == 0;
+    size_t room = t->max_record_bytes - part->msg.len;
+    if (buf_append(&part->msg, msg, LA_MIN(len, room)) != 0)
+        return false;
+    part->truncated = len > room;
+    return true;
 }
 
 static void count_line(tailer *t, source *src, bool malformed, size_t len)
@@ -707,22 +721,15 @@ static bool deliver_fragment(tailer *t, source *src, int pi, entry *e)
     if (!taken)
         return false;
     src->partial_retry = 0;
-    src->partial_active[pi]    = false;
-    src->partial_truncated[pi] = false;
-    // Keep at most one large reassembly buffer across files and streams.
+    // Keep at most one reassembly buffer across files and streams.
     // An unfinished or refused fragment still owns its storage.
-    buf *part = &src->partial[pi];
-    buf_reset(part);
-    buf_shrink(part, LA_MIN(2 * e->msg_len, FRAGMENT_SPARE_MAX));
-    if (part->cap > FRAGMENT_KEEP) {
-        if (part->cap > t->fragment_spare.cap) {
-            buf_free(&t->fragment_spare);
-            t->fragment_spare = *part;
-            *part = BUF_INIT;
-        } else {
-            buf_free(part);
-        }
-    }
+    source_fragment *part = src->partial[pi];
+    src->partial[pi] = nullptr;
+    buf_reset(&part->msg);
+    if (part->msg.cap > FRAGMENT_KEEP)
+        buf_shrink(&part->msg, LA_MIN(2 * e->msg_len, FRAGMENT_SPARE_MAX));
+    source_fragment_free(t->fragment_spare);
+    t->fragment_spare = part;
     return true;
 }
 
@@ -736,8 +743,8 @@ static void settle_discarded(source *src, uint64_t end)
     }
     uint64_t safe = end;
     for (int pi = 0; pi < 2; pi++)
-        if (src->partial_active[pi] && src->partial_start[pi] < safe)
-            safe = src->partial_start[pi];
+        if (src->partial[pi] && src->partial[pi]->start < safe)
+            safe = src->partial[pi]->start;
     if (src->crossed)
         safe = LA_MIN(safe, src->crossed_start);
     // Nothing to enqueue. Tie the position to the last outstanding ACK
@@ -759,7 +766,7 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
         e.malformed = true;
         // Malformed input defaults to stdout. Never let it start a group
         // that an older, still unfinished stdout line could later join.
-        if (src->partial_active[0]) {
+        if (src->partial[0]) {
             if (!flush_group(t, src) || !emit_entry(t, &e))
                 return false;
         } else if (!deliver(t, src, &e))
@@ -772,22 +779,20 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
     int pi           = cl.stream == LOG_STREAM_STDERR ? 1 : 0;
 
     if (cl.partial) {
-        if (!src->partial_active[pi]) {
+        if (!src->partial[pi]) {
             if (!cl.msg_len && !cut) {
                 settle_discarded(src, end_offset);
                 count_line(t, src, false, len);
                 return true;
             }
-            src->partial_active[pi]    = true;
-            src->partial_ts_ns[pi]     = cl.ts_ns;
-            src->partial_truncated[pi] = false;
-            src->partial_start[pi]     = start;
-            buf_reset(&src->partial[pi]);
+            src->partial[pi] = start_fragment(t, &cl, start);
+            if (!src->partial[pi])
+                return false;
         }
         src->partial_end[pi] = end_offset;
-        if (!partial_append(t, src, pi, cl.msg, cl.msg_len))
+        if (!partial_append(t, src->partial[pi], cl.msg, cl.msg_len))
             return false;
-        src->partial_truncated[pi] |= cut;
+        src->partial[pi]->truncated |= cut;
         if (src->join_active && src->join_stream == cl.stream && src->join_deadline_ms &&
             src->join_deadline_ms != JOIN_DEADLINE_PENDING) {
             // A reload between reads may have replaced the group's rule.
@@ -799,23 +804,24 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
         return true;
     }
 
-    if (src->partial_active[pi]) {
-        size_t saved_len       = src->partial[pi].len;
-        bool   saved_truncated = src->partial_truncated[pi];
+    source_fragment *part = src->partial[pi];
+    if (part) {
+        size_t saved_len       = part->msg.len;
+        bool   saved_truncated = part->truncated;
 
-        if (!partial_append(t, src, pi, cl.msg, cl.msg_len))
+        if (!partial_append(t, part, cl.msg, cl.msg_len))
             return false;
 
-        e.ts_ns        = src->partial_ts_ns[pi];
-        e.start_offset = src->partial_start[pi];
+        e.ts_ns        = part->ts_ns;
+        e.start_offset = part->start;
         e.stream       = cl.stream;
-        e.msg          = src->partial[pi].p;
-        e.msg_len      = src->partial[pi].len;
-        e.truncated    = src->partial_truncated[pi] || cut;
+        e.msg          = part->msg.p;
+        e.msg_len      = part->msg.len;
+        e.truncated    = part->truncated || cut;
         e.reassembled  = true;
         if (!deliver_fragment(t, src, pi, &e)) {
-            src->partial[pi].len       = saved_len;
-            src->partial_truncated[pi] = saved_truncated;
+            part->msg.len   = saved_len;
+            part->truncated = saved_truncated;
             return false;
         }
         count_line(t, src, false, len);
@@ -1153,24 +1159,26 @@ static bool flush_fragments(tailer *t, source *src)
 {
     // Prefer the group's stream only while it can still take a line.
     // Preserve that choice if the group flushed but its fragment didn't.
-    int first = src->partial_start[1] < src->partial_start[0];
+    int first = src->partial[1] && src->partial[0] &&
+                src->partial[1]->start < src->partial[0]->start;
     if (src->partial_retry)
         first = src->partial_retry - 1;
     else if (src->join_active && src->join_deadline_ms)
         first = src->join_stream == LOG_STREAM_STDERR;
     for (int i = 0; i < 2; i++) {
         int pi = first ^ i;
-        if (!src->partial_active[pi] || src->partial[pi].len == 0)
+        const source_fragment *part = src->partial[pi];
+        if (!part || !part->msg.len)
             continue;
         entry e = {
             .src          = src,
-            .ts_ns        = src->partial_ts_ns[pi],
-            .start_offset = src->partial_start[pi],
+            .ts_ns        = part->ts_ns,
+            .start_offset = part->start,
             .end_offset   = src->partial_end[pi],
             .stream       = pi ? LOG_STREAM_STDERR : LOG_STREAM_STDOUT,
-            .msg          = src->partial[pi].p,
-            .msg_len      = src->partial[pi].len,
-            .truncated    = !src->finished || src->partial_truncated[pi],
+            .msg          = part->msg.p,
+            .msg_len      = part->msg.len,
+            .truncated    = !src->finished || part->truncated,
             .reassembled  = true,
         };
         if (!deliver_fragment(t, src, pi, &e)) {
@@ -1227,9 +1235,8 @@ bool tailer_flush(tailer *t, source *src)
         src->skipping = false;
         src->partial_retry = 0;
         for (int pi = 0; pi < 2; pi++) {
-            src->partial_active[pi]    = false;
-            src->partial_truncated[pi] = false;
-            buf_reset(&src->partial[pi]);
+            source_fragment_free(src->partial[pi]);
+            src->partial[pi] = nullptr;
         }
     }
     return true;

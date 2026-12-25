@@ -69,6 +69,22 @@ struct pod_meta;
 
 const char *source_describe(const source *src, char *out, size_t cap);
 
+typedef struct {
+    uint16_t at[POD_FIELDS_MAX];
+    uint16_t vlen[POD_FIELDS_MAX];
+    uint8_t  nlen[POD_FIELDS_MAX];
+    char     pairs[];
+} source_fields;
+
+typedef struct {
+    buf      msg;
+    uint64_t ts_ns;
+    uint64_t start;
+    bool     truncated;
+} source_fragment;
+
+void source_fragment_free(source_fragment *part);
+
 struct source {
     uint32_t refs;
 
@@ -78,10 +94,9 @@ struct source {
     dev_t        dev;
     ino_t        ino;
     uint64_t     birth_ns;
-    bool         unlinked;
-    bool         left_to_copy;
 
     uint32_t            key_users;
+    uint32_t            route_rule;
     struct record_keys *field_keys;
     struct record_page *record_page;
 
@@ -91,30 +106,24 @@ struct source {
     uint32_t workload_gen;
     uint32_t workload_cfg_gen;
 
-    char    *fields;
-    uint32_t field_count;
-    uint32_t fields_len;
-    uint32_t fields_gen;
-    uint32_t fields_cfg_gen;
-    uint16_t field_at[POD_FIELDS_MAX];
-    uint16_t field_vlen[POD_FIELDS_MAX];
-    uint8_t  field_nlen[POD_FIELDS_MAX];
+    source_fields *fields;
+    uint32_t       field_count;
+    uint32_t       fields_len;
+    uint32_t       fields_gen;
+    uint32_t       fields_cfg_gen;
 
     uint16_t *series;
     uint32_t  series_serial;
     uint32_t  series_epoch;
-    uint32_t  series_claimed[2];
-    uint32_t  series_claimed_epoch[2];
+    bool      series_claimed[2];
 
-    uint32_t sink_override;
     bool     has_sink_override;
+    uint32_t sink_override;
     uint32_t sink_gen;
     uint32_t sink_cfg_gen;
     char *sink_choice;
 
     source_program route;
-    uint32_t       route_rule;
-
     source_program edit;
 
     struct source *ahead;
@@ -129,6 +138,8 @@ struct source {
     bool           end_owed;
     bool           end_sent;
     bool           end_gone;
+    bool           unlinked;
+    bool           left_to_copy;
     uint64_t       end_wait_ms;
 
     int      fd;
@@ -143,6 +154,8 @@ struct source {
     bool     retired;
     bool     compressed;
     bool     eof;
+    bool     skipping;
+    bool     pending_open; // The buffered bytes have already been checked for a newline.
     uint64_t idle_since_ms;
     bool     seen;
     bool     excluded;
@@ -150,23 +163,17 @@ struct source {
     bool     forget_position;
     bool     revive;
     bool     drain_capped;
-    bool     skipping;
-    bool     pending_open; // The buffered bytes have already been checked for a newline.
+    uint8_t  partial_retry; // Refused final fragment's stream index plus one.
+    bool     crossed;
     uint64_t revive_at;
     uint64_t stop_at;
     uint64_t drain_to;
 
-    buf        pending;
-    buf        partial[2];
-    uint64_t   partial_ts_ns[2];
-    uint64_t   partial_start[2];
-    uint64_t   partial_end[2];
-    bool       partial_active[2];
-    bool       partial_truncated[2];
-    uint8_t    partial_retry; // Refused final fragment's stream index plus one.
-    bool       crossed;
-    uint64_t   crossed_start;
-    uint64_t   settle_owed;
+    buf              pending;
+    source_fragment *partial[2]; // Owned only from the first P until delivery.
+    uint64_t         partial_end[2]; // A later group can still end on a delivered fragment.
+    uint64_t         crossed_start;
+    uint64_t         settle_owed;
 
     buf        joined;
     size_t     join_first_len;
@@ -252,19 +259,19 @@ static inline bool source_field_at(const source *src, uint32_t i, const char **n
 {
     if (i >= src->field_count)
         return false;
-    *name      = src->fields + src->field_at[i];
-    *name_len  = src->field_nlen[i];
+    *name      = src->fields->pairs + src->fields->at[i];
+    *name_len  = src->fields->nlen[i];
     *value     = *name + *name_len + 1;
-    *value_len = src->field_vlen[i];
+    *value_len = src->fields->vlen[i];
     return true;
 }
 
 static inline const char *source_field(const source *src, const char *name, size_t name_len)
 {
     for (uint32_t i = 0; i < src->field_count; i++)
-        if (src->field_nlen[i] == name_len &&
-            memcmp(src->fields + src->field_at[i], name, name_len) == 0)
-            return src->fields + src->field_at[i] + name_len + 1;
+        if (src->fields->nlen[i] == name_len &&
+            memcmp(src->fields->pairs + src->fields->at[i], name, name_len) == 0)
+            return src->fields->pairs + src->fields->at[i] + name_len + 1;
     return nullptr;
 }
 

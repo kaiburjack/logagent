@@ -1612,14 +1612,16 @@ static uint32_t apply_plan(const redact_plan *plan, arena *scratch, buf *out, co
 
     if (*msg && *msg_len) {
         bool possible = may_mask(plan, *msg, *msg_len, plan->scan_min);
-        if (!possible && *msg_len >= plan->scan_min && field_count && fields[0].key == *msg) {
-            if (in_message)
+        if (!possible && *msg_len >= plan->scan_min && field_count) {
+            if (in_message && (names_clear || fields[0].key == *msg))
                 return 0;
-            uint32_t i = 0;
-            while (i < field_count && log_field_in_message(&fields[i], *msg, *msg_len))
-                i++;
-            if (i == field_count)
-                return 0;
+            if (fields[0].key == *msg) {
+                uint32_t i = 0;
+                while (i < field_count && log_field_in_message(&fields[i], *msg, *msg_len))
+                    i++;
+                if (i == field_count)
+                    return 0;
+            }
         }
         uint32_t n = possible ? scan_all(plan, *msg, *msg_len, spans, REDACT_MAX_SPANS) : 0;
         if (n) {
@@ -1706,6 +1708,10 @@ uint32_t redact_apply_line(redact_plan *plan, arena *scratch, buf *out, parsed_l
             return 0;
     }
     bool in_message = pl->layout == RECORD_KEYS_LOGFMT && pl->layout_id && !pl->lift_incomplete;
+    // A verified, unescaped raw JSON line contains all the values.
+    // A negative literal scan covers those spans, but a hit still needs
+    // the field scan, since token boundaries can differ in a substring.
+    in_message |= names_clear && pl->layout == RECORD_KEYS_JSON && pl->json_in_message;
     return apply_plan(plan, scratch, out, &pl->msg, &pl->msg_len, pl->fields, count,
                       in_message, names_clear);
 }

@@ -236,14 +236,24 @@ static inline bool record_compact_json(const record *r)
     return r->shared_keys && r->field_width == FIELD_WIDTH_32;
 }
 
+// A shared tail without a key table belongs to a plain message. Its
+// three leading bytes identify the slot and the two matching spans.
+static constexpr unsigned PLAIN_HEADER = 3;
+static inline bool record_compact_plain(const record *r)
+{
+    return r->shared_tail && !r->shared_keys;
+}
+
 // Shared rows with an odd width always store the complete message.
 // The even widths need reconstruction (logfmt, raw JSON or a prefix).
 static inline bool record_needs_restore(const record *r)
 {
-    return r->shared_keys && !(r->field_width & 1u);
+    return r->shared_keys ? !(r->field_width & 1u) : r->shared_tail;
 }
 
 size_t record_json_len(const record *r);
+// Value offsets for compact JSON, or null if a pair exceeds RECORD_SHORT_PAIR_MAX.
+const uint16_t *record_json_short_offsets(const record *r);
 
 // The low five bits identify the shared values. A primary prefix uses
 // two to seven eight-byte blocks. Tag 1 selects an alternate full prefix.
@@ -260,6 +270,8 @@ static inline size_t record_prefix_bytes(unsigned tag)
 
 static inline size_t record_prefix_len(const record *r)
 {
+    if (record_compact_plain(r))
+        return (uint8_t)r->msg[1] + (uint8_t)r->msg[2] - PLAIN_HEADER;
     if (record_compact_json(r))
         return record_json_len(r) - r->msg_len;
     return r->field_width == FIELD_VALUES_PREFIXED ? record_prefix_bytes(record_prefix_tag(r)) : 0;

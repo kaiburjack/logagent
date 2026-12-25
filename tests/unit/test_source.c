@@ -1,5 +1,6 @@
 #include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "parse.h"
@@ -36,6 +37,26 @@ static void test_parse_path(void)
     CHECK_STR(id.namespace_, "ns");
     CHECK_STR(id.container, "ctr");
     pod_identity_free(&id);
+
+    char path[] = POD_PATH;
+    source *src = source_new(path, 1, 2, 8);
+    CHECK(src != nullptr);
+    if (src) {
+        memset(path, 'x', sizeof(path) - 1);
+        CHECK_STR(src->path, POD_PATH);
+        CHECK_STR(src->pod.namespace_, "default");
+        CHECK_STR(src->pod.container, "app");
+        source_release(src);
+    }
+
+    src = source_new(POD_PATH ".1", 1, 2, 8);
+    CHECK(src != nullptr);
+    if (src) {
+        CHECK(!src->pod.namespace_);
+        CHECK(source_parse_path(POD_PATH, &src->pod));
+        CHECK_STR(src->path, POD_PATH ".1");
+        source_release(src);
+    }
 }
 
 static void test_parse_path_rejects(void)
@@ -972,6 +993,74 @@ static void test_record_page_plain(void)
     source_release(s);
 }
 
+static void test_record_plain_backlog(void)
+{
+    uint64_t before = record_live_bytes();
+    source *a = make_source(128), *b = make_source(128);
+    static record *warm[4096];
+    static const char sample[] = "Completed request 124 with status 200";
+    record_spec spec = { .src = a, .msg = sample, .msg_len = sizeof(sample) - 1,
+                         .allow_compact = true };
+    for (size_t i = 0; i < _Countof(warm); i++) {
+        warm[i] = record_new(&spec);
+        CHECK(warm[i] && !record_compact_plain(warm[i]));
+    }
+
+    // The sample and the first reference can come from different files.
+    // Even a collision with the same first four bytes must verify the prefix.
+    static const char *const lines[] = {
+        sample, sample, "Completed request 999999 with status 200",
+        "Completed request 5 with status 503", "Complete surprise 5 with status 200",
+        "Completed reques", "Completed reque", sample, sample,
+    };
+    record *rows[_Countof(lines)];
+    char line[128];
+    for (size_t i = 0; i < _Countof(lines); i++) {
+        spec.src = i % 2 ? b : a;
+        spec.allow_compact = i != 7;
+        spec.end_offset = 100 + i;
+        spec.msg_len = strlen(lines[i]);
+        spec.msg = memcpy(line, lines[i], spec.msg_len);
+        CHECK(source_track(spec.src, spec.end_offset, &spec.seq));
+        record *r = rows[i] = record_new(&spec);
+        CHECK(r != nullptr);
+        if (!r)
+            continue;
+        if (i)
+            CHECK(record_compact_plain(r) == (i != 4 && i != 6 && i != 7));
+        if (record_compact_plain(r))
+            CHECK(r->msg_len < spec.msg_len);
+        CHECK_U64(record_footprint(r) + record_prefix_len(r),
+                  sizeof(record) + spec.msg_len + sizeof(uint32_t));
+        CHECK(record_for_handoff(r) == r);
+        record_ref(r);
+        record_release(r);
+    }
+    memset(line, '!', sizeof(line));
+    for (size_t i = 0; i < _Countof(warm); i++)
+        record_abandon(warm[i]);
+    record_line_cache cache = { 0 };
+    for (size_t i = 0; i < _Countof(rows); i++) {
+        record *r = rows[i];
+        if (!r)
+            continue;
+        record_text got = record_message_view(r, &cache);
+        CHECK_MEM(got.p, got.len, lines[i]);
+        CHECK_U64(record_origin_of(r).end_offset, 100 + i);
+        CHECK_U64(record_field_data_bytes(r), 0);
+        record_field_iter it;
+        log_field field;
+        record_fields_begin(r, &it);
+        CHECK(!record_field_next(&it, &field));
+        record_release(r);
+    }
+    CHECK_U64(a->safe_offset, 108);
+    CHECK_U64(b->safe_offset, 107);
+    source_release(a);
+    source_release(b);
+    CHECK_U64(record_live_bytes(), before);
+}
+
 static void test_record_pages_outlive_sources(void)
 {
     enum { N = 89 };
@@ -1646,10 +1735,12 @@ static void test_seek_resets_line_assembly(void)
 
     s->skipping = true;
     CHECK_U64(buf_puts(&s->pending, "half a line"), 0);
-    CHECK_U64(buf_puts(&s->partial[0], "half a CRI record"), 0);
-    CHECK_U64(buf_puts(&s->partial[1], "the other stream's half"), 0);
-    s->partial_active[0] = true;
-    s->partial_active[1] = true;
+    for (unsigned i = 0; i < _Countof(s->partial); i++) {
+        s->partial[i] = calloc(1, sizeof(*s->partial[i]));
+        CHECK(s->partial[i] != nullptr);
+        if (s->partial[i])
+            CHECK_U64(buf_puts(&s->partial[i]->msg, "half a CRI record"), 0);
+    }
     CHECK_U64(buf_puts(&s->joined, "half a stack trace"), 0);
     s->join_active = true;
     s->join_lines  = 3;
@@ -1658,10 +1749,8 @@ static void test_seek_resets_line_assembly(void)
 
     CHECK(!s->skipping);
     CHECK_U64(s->pending.len, 0);
-    CHECK_U64(s->partial[0].len, 0);
-    CHECK_U64(s->partial[1].len, 0);
-    CHECK(!s->partial_active[0]);
-    CHECK(!s->partial_active[1]);
+    CHECK(!s->partial[0]);
+    CHECK(!s->partial[1]);
     CHECK_U64(s->joined.len, 0);
     CHECK(!s->join_active);
     CHECK_U64(s->join_lines, 0);
@@ -3738,11 +3827,18 @@ static void test_series_are_claimed_once_per_labels(void)
     CHECK(!source_series_claim(a, 0));
 
     CHECK(source_set_workload(a, WL_APP, "billing"));
+    // Either a lookup or a claim can see changed labels first.
+    CHECK(source_metric(a, 0, nullptr, nullptr, 0) == nullptr);
     CHECK(source_series_claim(a, 0));
     CHECK(!source_series_claim(a, 0));
+    CHECK(source_series_claim(a, 1));
 
     metrics_reset();
     CHECK(source_series_claim(a, 0));
+    CHECK(source_series_claim(a, 1));
+    metric_family *lines = metrics_definev("logagent_test_lines_total", METRIC_COUNTER,
+                                           "t", SOURCE_LABEL_KEYS, SOURCE_LABEL_COUNT);
+    CHECK(source_metric(a, 0, lines, nullptr, 0) != nullptr);
 
     source_release(a);
     metrics_reset();
@@ -3778,6 +3874,7 @@ void suite_source(void)
     test_run("record/cache", test_record_cache_keeps_blocks_for_the_next);
     test_run("record/page-handoff", test_record_page_handoff);
     test_run("record/page-plain", test_record_page_plain);
+    test_run("record/plain-backlog", test_record_plain_backlog);
     test_run("record/page-bursts", test_record_page_bursts);
     test_run("record/page-sparse-sources", test_record_page_sparse_sources);
     test_run("record/page-source-lifetime", test_record_pages_outlive_sources);
