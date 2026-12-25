@@ -53,7 +53,8 @@ static inline lanes16 pattern_mismatch(const field_pattern *p, const char *s, si
     memcpy(&span, p->span + i, sizeof(span));
     lanes16 special = (lanes16)(v == '"') | (lanes16)(v == '\\');
     // Unsigned subtraction also rejects bytes below the lower bound.
-    return (lanes16)((v - low) > span) | (special & (lanes16)(span > 9));
+    // A quote or escape is valid only as a literal (span zero).
+    return (lanes16)((v - low) > span) | (special & span);
 }
 
 [[gnu::always_inline]] static inline bool pattern_matches(field_pattern *p, const char *s, size_t len)

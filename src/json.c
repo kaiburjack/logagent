@@ -752,7 +752,7 @@ static inline __attribute__((always_inline)) bool scan_value_at(json_scan *sc, s
             return false;
         val->kind = JSON_BOOL;
         val->b    = true;
-        val->s    = "true";
+        val->s    = s + at;
         val->len  = 4;
         *next     = at + 4;
         return true;
@@ -760,7 +760,7 @@ static inline __attribute__((always_inline)) bool scan_value_at(json_scan *sc, s
         if (len - at < 5 || memcmp(s + at, "false", 5) != 0)
             return false;
         val->kind = JSON_BOOL;
-        val->s    = "false";
+        val->s    = s + at;
         val->len  = 5;
         *next     = at + 5;
         return true;
@@ -768,7 +768,7 @@ static inline __attribute__((always_inline)) bool scan_value_at(json_scan *sc, s
         if (len - at < 4 || memcmp(s + at, "null", 4) != 0)
             return false;
         val->kind = JSON_NULL;
-        val->s    = "null";
+        val->s    = s + at;
         val->len  = 4;
         *next     = at + 4;
         return true;

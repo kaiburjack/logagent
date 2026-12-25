@@ -415,6 +415,21 @@ static void test_bulk_all_accepted(void)
 
     CHECK(es_bulk_read(ok, strlen(ok), 0, v, &out));
     CHECK_U64(out.accepted, 0);
+
+    const char *created = "{\"errors\":false,\"took\":103,\"items\":["
+                          "{\"create\":{\"status\":201}},{\"create\":{\"status\":201}}]}";
+    memset(v, 0xee, sizeof(v));
+    CHECK(es_bulk_read(created, strlen(created), 2, v, &out));
+    CHECK_U64(out.accepted, 2);
+    CHECK_U64(v[0], ES_ITEM_ACCEPTED);
+    CHECK_U64(v[1], ES_ITEM_ACCEPTED);
+    CHECK_U64(v[2], 0xee);
+    for (size_t len = 0; len < strlen(created); len++)
+        CHECK(!es_bulk_read(created, len, 2, v, &out));
+
+    const char *first = "{\"took\":0,\"errors\":false,\"items\":[{\"create\":{\"status\":201}}]}";
+    CHECK(es_bulk_read(first, strlen(first), 1, v, &out));
+    CHECK_U64(out.accepted, 1);
 }
 
 static void test_bulk_mixed(void)
@@ -506,6 +521,10 @@ static void test_bulk_refuses_what_it_cannot_match(void)
           2 },
         { "errors is a string", "{\"errors\":\"false\"}", 2 },
         { "errors is absent", "{\"took\":1}", 2 },
+        { "no errors flag", "{\"took\":1,\"items\":[{\"create\":{\"status\":201}}]}", 2 },
+        { "bad number", "{\"took\":01,\"errors\":false,\"items\":[{\"create\":{\"status\":201}}]}", 1 },
+        { "trailing comma", "{\"errors\":false,\"items\":[{\"create\":{\"status\":201}},]}", 1 },
+        { "trailing bytes", "{\"errors\":false,\"items\":[{\"create\":{\"status\":201}}]}!", 1 },
     };
 
     for (size_t i = 0; i < _Countof(BAD); i++) {

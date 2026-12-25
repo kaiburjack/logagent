@@ -187,8 +187,8 @@ static inline bool record_fields_in_message(const record *r)
 }
 
 static constexpr unsigned RECORD_SHORT_PAIR_MAX   = 123;
-// In compact logfmt only, a value length with its top bit set names
-// an immutable value in the shared table.
+// In compact logfmt and raw JSON, a value length with its top bit
+// set names an immutable value in the shared table.
 static constexpr unsigned RECORD_VALUE_REF = 128;
 static_assert(RECORD_SHORT_PAIR_MAX < RECORD_VALUE_REF && RECORD_ROWS <= RECORD_VALUE_REF);
 static constexpr unsigned RECORD_SHORT_OFFSET_MAX = 1023;
@@ -229,6 +229,22 @@ static inline bool record_compact_logfmt(const record *r)
     return r->shared_keys && r->field_width == FIELD_WIDTH_16;
 }
 
+// A raw JSON template owns the complete line except for the inline
+// values. Like a shared prefix, charge restored bytes to the batch.
+static inline bool record_compact_json(const record *r)
+{
+    return r->shared_keys && r->field_width == FIELD_WIDTH_32;
+}
+
+// Shared rows with an odd width always store the complete message.
+// The even widths need reconstruction (logfmt, raw JSON or a prefix).
+static inline bool record_needs_restore(const record *r)
+{
+    return r->shared_keys && !(r->field_width & 1u);
+}
+
+size_t record_json_len(const record *r);
+
 // The low five bits identify the shared values. A primary prefix uses
 // two to seven eight-byte blocks. Tag 1 selects an alternate full prefix.
 static constexpr unsigned RECORD_ALT_PREFIX = 1;
@@ -244,11 +260,15 @@ static inline size_t record_prefix_bytes(unsigned tag)
 
 static inline size_t record_prefix_len(const record *r)
 {
+    if (record_compact_json(r))
+        return record_json_len(r) - r->msg_len;
     return r->field_width == FIELD_VALUES_PREFIXED ? record_prefix_bytes(record_prefix_tag(r)) : 0;
 }
 
 static inline size_t record_message_len(const record *r)
 {
+    if (!record_needs_restore(r))
+        return r->msg_len;
     if (record_compact_logfmt(r))
         return load_u32(r->msg) & UINT16_MAX;
     return (size_t)r->msg_len + record_prefix_len(r);
@@ -280,13 +300,14 @@ void record_restore_logfmt(const record *r, record_line_cache *cache);
 // The view borrows the record or cache until the next decode or release.
 static inline record_text record_message_view(const record *r, record_line_cache *cache)
 {
-    if (r->field_width == FIELD_VALUES_PREFIXED) {
+    if (!record_needs_restore(r))
+        return (record_text){ r->msg, r->msg_len };
+    if (record_compact_logfmt(r))
+        record_restore_logfmt(r, cache);
+    else {
         cache->layout = nullptr;
         record_write_message(cache->line, r);
-    } else if (record_compact_logfmt(r))
-        record_restore_logfmt(r, cache);
-    else
-        return (record_text){ r->msg, r->msg_len };
+    }
     return (record_text){ cache->line, record_message_len(r) };
 }
 
@@ -334,19 +355,21 @@ static inline record_origin record_origin_of(const record *r)
     return origin;
 }
 
-static inline void record_copy_message(char *dst, const char *src, size_t n)
+[[gnu::always_inline]] static inline void record_copy_message(char *dst, const char *src, size_t n)
 {
-    if (n >= 16 && n <= 32) {
+    if (n < 16) {
+        mem_copy(dst, src, n);
+    } else if (n <= 32) {
         memcpy(dst, src, 16);
         memcpy(dst + n - 16, src + n - 16, 16);
-    } else if (n > 32 && n <= 64) {
+    } else if (n <= 64) {
         memcpy(dst, src, 32);
         memcpy(dst + n - 32, src + n - 32, 32);
-    } else if (n > 64 && n <= 96) {
+    } else if (n <= 96) {
         memcpy(dst, src, 64);
         memcpy(dst + n - 32, src + n - 32, 32);
     } else {
-        mem_copy(dst, src, n);
+        memcpy(dst, src, n);
     }
 }
 
@@ -354,6 +377,8 @@ typedef struct record_keys record_keys;
 
 record *record_new(const record_spec *spec);
 record *record_new_cached(const record_spec *spec, record_keys **cache);
+// Use a dedicated cache for raw JSON, separate from ordinary value rows.
+record *record_new_raw_json(const record_spec *spec, record_keys **cache);
 void record_keys_release(record_keys *keys);
 
 void record_ref(record *r);

@@ -120,6 +120,7 @@ struct source {
     struct source *ahead;
     uint64_t       told_at;
     uint32_t       told_left;
+    uint32_t       watch_index;
     uint64_t       adopted;
     uint64_t       stamp;
     bool           superseded;

@@ -50,7 +50,10 @@ static inline field_mask field_mask_without(field_mask a, field_mask b)
     return a;
 }
 
-enum { PARSE_ROLE_FIELD, PARSE_ROLE_MESSAGE, PARSE_ROLE_TIME, PARSE_ROLE_SEVERITY };
+enum {
+    PARSE_ROLE_FIELD, PARSE_ROLE_MESSAGE, PARSE_ROLE_TIME, PARSE_ROLE_SEVERITY,
+    PARSE_ROLE_SKIPPED_NULL,
+};
 static constexpr uint8_t PARSE_SLOT_WALK = 0xff;
 
 typedef struct {

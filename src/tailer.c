@@ -15,6 +15,8 @@
 #include "util.h"
 
 static constexpr size_t PENDING_KEEP = 4096;
+static constexpr size_t FRAGMENT_KEEP = 4096;
+static constexpr size_t FRAGMENT_SPARE_MAX = 256u << 10;
 
 bool tailer_init(tailer *t, size_t read_chunk, size_t max_line_bytes, size_t max_record_bytes,
                  tailer_emit_fn emit, void *emit_ud)
@@ -137,6 +139,7 @@ void tailer_set_multiline(tailer *t, tailer_rule_fn fn, void *ud)
 
 void tailer_rest(tailer *t)
 {
+    buf_free(&t->fragment_spare);
     if (t->chunk_read) {
         t->chunk_read   = false;
         t->chunk_rested = false;
@@ -155,6 +158,7 @@ void tailer_free(tailer *t)
 {
     arena_free(&t->join_scratch);
     workload_clear(t);
+    buf_free(&t->fragment_spare);
     free(t->chunk);
     t->chunk = nullptr;
 }
@@ -604,7 +608,13 @@ static bool partial_append(tailer *t, source *src, int pi, const char *msg, size
         len                        = room;
         src->partial_truncated[pi] = true;
     }
-    return buf_append(&src->partial[pi], msg, len) == 0;
+    buf *part = &src->partial[pi];
+    if (!part->len && len > FRAGMENT_KEEP && t->fragment_spare.cap >= len) {
+        buf_free(part);
+        *part = t->fragment_spare;
+        t->fragment_spare = BUF_INIT;
+    }
+    return buf_append(part, msg, len) == 0;
 }
 
 static void count_line(tailer *t, source *src, bool malformed, size_t len)
@@ -699,8 +709,20 @@ static bool deliver_fragment(tailer *t, source *src, int pi, entry *e)
     src->partial_retry = 0;
     src->partial_active[pi]    = false;
     src->partial_truncated[pi] = false;
-    buf_reset(&src->partial[pi]);
-    buf_shrink(&src->partial[pi], 2 * e->msg_len);
+    // Keep at most one large reassembly buffer across files and streams.
+    // An unfinished or refused fragment still owns its storage.
+    buf *part = &src->partial[pi];
+    buf_reset(part);
+    buf_shrink(part, LA_MIN(2 * e->msg_len, FRAGMENT_SPARE_MAX));
+    if (part->cap > FRAGMENT_KEEP) {
+        if (part->cap > t->fragment_spare.cap) {
+            buf_free(&t->fragment_spare);
+            t->fragment_spare = *part;
+            *part = BUF_INIT;
+        } else {
+            buf_free(part);
+        }
+    }
     return true;
 }
 

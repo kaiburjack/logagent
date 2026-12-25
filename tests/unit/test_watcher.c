@@ -4540,6 +4540,67 @@ static void test_waiting_files_take_turns(void)
     env_done(&v);
 }
 
+static void test_turns_after_many_files_close_together(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    v.linger_ms = 1;
+    char side[320], other[8][320];
+    make_log(&v, "sidecar", side, sizeof(side));
+    append_lines(side, "side", 1, 1);
+    append_lines(v.log, "app", 1, 1);
+    for (unsigned i = 0; i < _Countof(other); i++) {
+        char name[16];
+        snprintf(name, sizeof(name), "other-%u", i);
+        make_log(&v, name, other[i], sizeof(other[i]));
+        append_lines(other[i], "other", 1, 1);
+    }
+    env_open(&v, false);
+    pass(&v);
+    CHECK_U64(v.n, 10);
+    for (int i = 0; i < 6; i++)
+        CHECK(!watcher_work(v.w));
+    for (unsigned i = 0; i < _Countof(other); i++)
+        CHECK(unlink(other[i]) == 0);
+    pass(&v);
+    mono_advance(2);
+    pass(&v);
+    CHECK_U64(watcher_source_count(v.w), 2);
+
+    // Both remaining files are ready, then just the blocked one needs a retry.
+    append_lines(side, "side", 2, 2);
+    append_lines(v.log, "app", 2, 2);
+    v.room = 11;
+    pass(&v);
+    CHECK_U64(v.n, 11);
+    CHECK(watcher_blocked(v.w));
+    v.room = 0;
+    CHECK(!watcher_work(v.w));
+    CHECK(!watcher_blocked(v.w));
+    CHECK_U64(v.n, 12);
+    CHECK(has_message(&v, "app-2"));
+    CHECK(has_message(&v, "side-2"));
+
+    // Let each survivor wake up alone after the removal pass moved
+    // sources. Then start a drain before processing the last notification.
+    append_lines(side, "side", 3, 3);
+    pass(&v);
+    CHECK_U64(v.n, 13);
+    CHECK_STR(v.msg[12], "side-3");
+    append_lines(v.log, "app", 3, 3);
+    pass(&v);
+    CHECK_U64(v.n, 14);
+    CHECK_STR(v.msg[13], "app-3");
+    append_lines(side, "side", 4, 4);
+    watcher_drain_begin(v.w);
+    CHECK(!watcher_work(v.w));
+    CHECK_U64(v.n, 15);
+    CHECK_STR(v.msg[14], "side-4");
+    watcher_drain_end(v.w);
+    env_done(&v);
+}
+
 static size_t mean_line(const source *src)
 {
     return src->line_count ? (size_t)(src->line_bytes / src->line_count) : 0;
@@ -4711,6 +4772,40 @@ static const multiline_rule *rule_of(void *ud, source *src)
 {
     (void)src;
     return ud;
+}
+
+static void test_a_single_active_file_still_arms_its_group_timer(void)
+{
+    env v;
+    env_init(&v);
+    char side[320];
+    make_log(&v, "sidecar", side, sizeof(side));
+    append_raw(v.log, "");
+    append_raw(side, "");
+    env_open(&v, false);
+    multiline_rule r   = multiline_rule_defaults();
+    r.mode             = ML_INDENTED;
+    r.flush_timeout_ms = 500;
+    watcher_set_multiline(v.w, rule_of, &r);
+    pass(&v);
+    CHECK_U64(watcher_source_count(v.w), 2);
+
+    // Alternate the only readable file, with unrelated turns between writes.
+    for (int i = 0; i < 2; i++) {
+        append_raw(i ? v.log : side, TS " stdout F failed\n" TS " stdout F   frame\n");
+        pass(&v);
+        CHECK_U64(v.n, i);
+        uint64_t start = now_mono_ms();
+        loop_run_once(v.loop, 1000);
+        CHECK_U64(now_mono_ms() - start, r.flush_timeout_ms);
+        CHECK(!watcher_work(v.w));
+        CHECK_U64(v.n, i + 1);
+        CHECK_STR(v.msg[i], "failed\n  frame");
+        CHECK_STR(v.ctr[i], i ? "app" : "sidecar");
+        CHECK(!watcher_work(v.w));
+        CHECK(!watcher_blocked(v.w));
+    }
+    env_done(&v);
 }
 
 static void test_an_open_group_waits_for_a_new_selector(void)
@@ -7196,6 +7291,8 @@ void suite_watcher(void)
     test_run("watcher/both-limits-are-said", test_both_limits_are_said);
     test_run("watcher/a-filter-stop-mid-line-keeps-the-line-whole",
              test_a_filter_stop_mid_line_keeps_the_line_whole);
+    test_run("watcher/a-single-active-file-still-arms-its-group-timer",
+             test_a_single_active_file_still_arms_its_group_timer);
     test_run("watcher/an-open-group-waits-for-a-new-selector",
              test_an_open_group_waits_for_a_new_selector);
     test_run("watcher/a-new-selector-does-not-pin-a-drained-file",
@@ -7245,6 +7342,8 @@ void suite_watcher(void)
              test_a_live_file_that_cannot_be_read_is_tried_when_it_changes);
     test_run("watcher/how-far-behind", test_how_far_behind);
     test_run("watcher/room-is-shared", test_room_is_shared);
+    test_run("watcher/turns-after-many-files-close-together",
+             test_turns_after_many_files_close_together);
     test_run("watcher/a-stop-leaves-a-half-read-rotation-whole",
              test_a_stop_leaves_a_half_read_rotation_whole);
     test_run("watcher/waiting-files-take-turns", test_waiting_files_take_turns);

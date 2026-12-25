@@ -56,6 +56,7 @@ typedef struct {
     size_t         max_line_bytes;
     size_t         max_record_bytes;
     char          *chunk;
+    buf            fragment_spare;
     bool           chunk_read;
     bool           chunk_rested;
     tailer_emit_fn emit;

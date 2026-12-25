@@ -143,6 +143,11 @@ struct watcher {
     uint32_t     unread_cap;
     uint32_t cursor;
 
+    // At EOF with no outstanding rotation or join, only inotify can
+    // make a file readable between scans. Keep one such index.
+    bool     quiet;
+    uint32_t changed;
+
     bool        rescan_pending;
     uint32_t    end_gen;
     bool        draining;
@@ -623,6 +628,7 @@ static bool push_source(watcher *w, source *src)
         w->cap     = cap;
     }
     src->adopted           = ++w->adoptions;
+    src->watch_index       = w->count;
     w->sources[w->count++] = src;
     return true;
 }
@@ -644,6 +650,7 @@ static void remove_source_at(watcher *w, uint32_t idx)
 {
     source *src = w->sources[idx];
     w->sources[idx] = w->sources[w->count - 1];
+    w->sources[idx]->watch_index = idx;
     w->count--;
     if (w->cursor >= w->count)
         w->cursor = 0;
@@ -2113,6 +2120,7 @@ void watcher_scan(watcher *w)
 {
     if (w->draining)
         return;
+    w->quiet = false;
     metric_inc(w->m.scans);
 
     for (uint32_t i = 0; i < w->count; i++)
@@ -2272,6 +2280,12 @@ static void handle_event(watcher *w, const struct inotify_event *e)
 
     if (slot->kind == WATCH_FILE) {
         if (slot->src && (e->mask & IN_MODIFY)) {
+            if (w->quiet) {
+                uint32_t i = slot->src->watch_index;
+                if (w->changed != UINT32_MAX && w->changed != i)
+                    w->quiet = false; // Multiple writers need a fair read pass.
+                w->changed = i;
+            }
             slot->src->maybe_more = true;
             slot->src->eof        = false;
         }
@@ -2669,16 +2683,33 @@ bool watcher_work(void *ud)
         uint32_t gen = w->t.meta.generation(w->t.meta.ud);
         if (gen != w->end_gen) {
             w->end_gen = gen;
+            w->quiet = false;
             note_finished(w);
         }
     }
 
-    uint64_t now = now_mono_ms();
-    for (uint32_t i = 0; i < w->count; i++) {
+    // On a quiet node the event identifies the sole writer. Otherwise
+    // count readers and check for rotations while visiting join timers.
+    uint64_t now     = now_mono_ms();
+    bool     ordered = false, closing = false, grouped = false;
+    uint32_t waiting = 0, candidate = 0;
+    if (w->quiet && w->changed != UINT32_MAX) {
+        candidate = w->changed;
+        waiting = 1;
+    }
+    for (uint32_t i = 0; !w->quiet && i < w->count; i++) {
         source *src = w->sources[i];
         if (src->join_active && !src->awaiting_rules &&
             !(src->drain_capped && went_on_past_the_stop(src)))
             tailer_flush_expired(&w->t, src, now);
+        grouped |= src->join_active;
+        ordered |= src->ahead != nullptr;
+        closing |= src->retired || src->finished || src->forget_position || src->end_gone ||
+                   src->compressed || src->fd < 0 || src->awaiting_rules || src->excluded;
+        if (ready_to_read(src)) {
+            candidate = i;
+            waiting++;
+        }
     }
 
     size_t budget = w->cfg.iteration_budget;
@@ -2686,18 +2717,29 @@ bool watcher_work(void *ud)
 
     w->blocked = false;
 
-    uint32_t waiting = 0;
-    for (uint32_t i = 0; i < w->count; i++) {
-        source *src  = w->sources[i];
-        bool    held = held_back(src);
-        waiting += !held && ready_to_read(src);
+    uint32_t visit = w->count;
+    uint32_t start = w->cursor;
+    if (ordered) {
+        // Expiring a group can release the next file in a rotation.
+        waiting = 0;
+        for (uint32_t i = 0; i < w->count; i++) {
+            source *src  = w->sources[i];
+            bool    held = held_back(src);
+            waiting += !held && ready_to_read(src);
+        }
+    } else if (waiting <= 1) {
+        visit = waiting;
+        start = candidate;
     }
 
     uint32_t first = UINT32_MAX;
+    bool     readable = false;
 
-    for (uint32_t i = 0; i < w->count; i++) {
-        uint32_t at  = (w->cursor + i) % w->count;
-        source  *src = w->sources[at];
+    for (uint32_t i = 0; i < visit; i++) {
+        uint32_t at = start + i;
+        if (at >= w->count)
+            at -= w->count;
+        source *src = w->sources[at];
         if (!ready_to_read(src))
             continue;
         if (held_back(src)) {
@@ -2720,6 +2762,8 @@ bool watcher_work(void *ud)
         bool   blocked = false;
         bool   retry   = src->cut_pending;
         size_t n       = tailer_pump(&w->t, src, slice, &blocked);
+        readable |= ready_to_read(src);
+        grouped |= src->join_active;
         // The first read can disprove a finish inferred from the name.
         // Check before reap flushes partial lines and multiline groups.
         if (src->finished && !src->superseded && !src->outlived && src->eof)
@@ -2741,11 +2785,12 @@ bool watcher_work(void *ud)
 
     if (w->count > 0)
         w->cursor = ((first != UINT32_MAX ? first : w->cursor) + 1) % w->count;
-    reap(w);
+    if (closing)
+        reap(w);
     flush_decisions(w);
 
     bool tell = false;
-    for (uint32_t i = 0; i < w->count; i++) {
+    for (uint32_t i = 0; ordered && i < w->count; i++) {
         source *src = w->sources[i];
         if (!src->ahead || !ready_to_read(src))
             continue;
@@ -2765,7 +2810,12 @@ bool watcher_work(void *ud)
     }
     if (tell && w->stall)
         w->stall(w->stall_ud);
-    arm_due(w, now);
+    if (closing || grouped)
+        arm_due(w, now);
+    else
+        loop_timer_disarm(w->loop, w->due_timer);
+    w->quiet = !w->draining && !ordered && !closing && !grouped && !readable && !more && !w->blocked;
+    w->changed = UINT32_MAX;
     return more;
 }
 
@@ -3064,6 +3114,7 @@ void watcher_set_room(watcher *w, tailer_room_fn fn, void *ud)
 
 void watcher_set_multiline(watcher *w, tailer_rule_fn fn, void *ud)
 {
+    w->quiet = false;
     tailer_set_multiline(&w->t, fn, ud);
     // Validate selections restored in watcher_new before the first checkpoint.
     for (uint32_t i = 0; i < w->count; i++)
@@ -3129,6 +3180,7 @@ static void set_termination_records(watcher *w, bool on)
 
 void watcher_reconfigure(watcher *w, const watcher_config *cfg)
 {
+    w->quiet = false;
     if (cfg->termination_records != w->cfg.termination_records)
         set_termination_records(w, cfg->termination_records);
     w->cfg.end_wait_ms       = cfg->end_wait_ms;
@@ -3185,6 +3237,7 @@ void watcher_checkpoint(watcher *w)
 
 void watcher_drain_begin(watcher *w)
 {
+    w->quiet = false;
     w->draining = true;
     for (uint32_t i = 0; i < w->count; i++) {
         source     *src = w->sources[i];
@@ -3232,6 +3285,7 @@ uint64_t watcher_drain_left(const watcher *w)
 
 void watcher_drain_end(watcher *w)
 {
+    w->quiet = false;
     for (uint32_t i = 0; i < w->count; i++) {
         source *src = w->sources[i];
         if (src->excluded && !src->forget_position)
@@ -3267,6 +3321,7 @@ void watcher_drain_end(watcher *w)
 
 uint32_t watcher_flush(watcher *w)
 {
+    w->quiet = false;
     uint32_t stuck = 0;
     for (uint32_t i = 0; i < w->count; i++) {
         if (!w->sources[i]->awaiting_rules && !tailer_flush(&w->t, w->sources[i]))

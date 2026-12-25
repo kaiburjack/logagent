@@ -144,9 +144,27 @@ static void test_fast_path_lookalikes(void)
     CHECK_MEM(c.msg, c.msg_len, "hi");
 }
 
+static void test_fraction_changes(void)
+{
+    cri_line c;
+    CHECK(parse(TS " stdout F one", &c));
+    CHECK(parse("2026-08-21T09:00:00.000000001Z stderr P two", &c));
+    CHECK_U64(c.ts_ns, TS_NS - 123456788u);
+    CHECK(!parse("2026-08-21T09:00:00.00000000aZ stdout F bad", &c));
+    CHECK(parse("2026-08-21T09:00:01.000000001Z stdout F three", &c));
+    CHECK_U64(c.ts_ns, TS_NS + 876543212u);
+    CHECK(parse("2554-07-21T23:34:33.000000000Z stdout F first", &c));
+    CHECK(parse("2554-07-21T23:34:33.709551615Z stdout F last", &c));
+    CHECK_U64(c.ts_ns, UINT64_MAX);
+    CHECK(!parse("2554-07-21T23:34:33.709551616Z stdout F overflow", &c));
+    CHECK(parse("1970-01-01T00:00:00.000000000Z stdout F epoch", &c));
+    CHECK_U64(c.ts_ns, 0);
+}
+
 void suite_cri(void)
 {
     test_run("cri/full-line", test_full_line);
+    test_run("cri/fraction-changes", test_fraction_changes);
     test_run("cri/fast-path-lookalikes", test_fast_path_lookalikes);
     test_run("cri/stderr", test_stderr);
     test_run("cri/partial", test_partial);

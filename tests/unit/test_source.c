@@ -354,8 +354,13 @@ static void test_ring_rests_when_the_file_goes_quiet(void)
 
     for (int i = 0; i < 2048; i++)
         CHECK(source_track(s, (uint64_t)(i + 1) * 10, &seq[i]));
+    CHECK(buf_reserve(&s->joined, 65536) == 0);
+    CHECK(buf_puts(&s->joined, "open group") == 0);
     source_rest(s);
+    CHECK_MEM(s->joined.p, s->joined.len, "open group");
+    buf_reset(&s->joined);
     source_rest(s);
+    CHECK_U64(s->joined.cap, 0);
     CHECK(s->ring_cap >= 2048);
     CHECK_U64(source_inflight(s), 2048);
 
@@ -1875,6 +1880,94 @@ static void test_record_fields_in_message(void)
     r = record_new(&spec);
     CHECK(r && !record_fields_in_message(r));
     record_release(r);
+    CHECK_U64(record_live_bytes(), before);
+    source_release(s);
+}
+
+static void test_record_raw_json_template(void)
+{
+    static const char pad[] = "abcdefghijklmnopqrstuvwxyz0123456789"
+                              "abcdefghijklmnopqrstuvwxyz0123456789"
+                              "abcdefghijklmnop";
+    static const char format[] = "{\"id\":\"%s\",\"pad\":\"%s\",%c\"n\":%s,\"end\":\"%s\"}";
+    typedef struct {
+        const char *id, *n, *last;
+        char gap;
+        bool external, compact;
+    } json_case;
+    static const json_case cases[] = {
+        { "111111", "123", "one", ' ', false, true },
+        { "111111", "123", "one", ' ', false, true },
+        { "222222", "123", "two", ' ', false, true },
+        { "333333", "124", "new", ' ', false, false }, // Changed fixed column.
+        { "444444", "123", "new", '\t', false, false }, // Changed delimiter.
+        { "555555", "123", "new", ' ', true, false }, // Decoded or redacted value.
+        { "66666", "1234", "new", ' ', false, false }, // Same line length, moved spans.
+        { "777777", "123", "end", ' ', false, true },
+    };
+    uint64_t before = record_live_bytes();
+    source *s = make_source(128);
+    record_keys *keys = nullptr;
+    record *warm[31], *rows[_Countof(cases)];
+    for (size_t i = 0; i < _Countof(warm); i++) {
+        record_spec plain = { .src = s };
+        CHECK(source_track(s, i + 1, &plain.seq));
+        warm[i] = record_new(&plain);
+        CHECK(warm[i] != nullptr);
+    }
+
+    char line[256];
+    for (size_t i = 0; i < _Countof(cases); i++) {
+        const json_case *c = &cases[i];
+        int n = snprintf(line, sizeof(line), format, c->id, pad, c->gap, c->n, c->last);
+        log_field fields[] = {
+            { "id", 2, strstr(line, c->id), (uint32_t)strlen(c->id) },
+            { "pad", 3, strstr(line, pad), sizeof(pad) - 1 },
+            { "n", 1, strstr(line, "\"n\":") + 4, (uint32_t)strlen(c->n) },
+            { "end", 3, c->external ? "alt" : line + n - 5, 3 },
+        };
+        record_spec spec = { .src = s, .layout = RECORD_KEYS_JSON, .layout_id = 1,
+                             .msg = line, .msg_len = (size_t)n, .allow_compact = true,
+                             .fields = fields, .field_count = _Countof(fields),
+                             .json_value_bytes = sizeof(pad) - 1 + 12, .end_offset = 100 + i };
+        CHECK(source_track(s, spec.end_offset, &spec.seq));
+        rows[i] = record_new_raw_json(&spec, &keys);
+        CHECK(rows[i] && record_compact_json(rows[i]) == c->compact);
+        if (rows[i] && c->compact) {
+            CHECK_U64(rows[i]->msg_len, i < 2 ? 0 : 9);
+            CHECK_U64(record_footprint(rows[i]) + record_prefix_len(rows[i]),
+                      sizeof(record) + spec.msg_len + sizeof(uint32_t));
+        }
+    }
+    memset(line, '!', sizeof(line));
+    record_keys_release(keys);
+    record_line_cache cache = { 0 };
+    for (size_t i = _Countof(cases); i-- > 0;) {
+        const json_case *c = &cases[i];
+        record *r = rows[i];
+        if (!r)
+            continue;
+        CHECK(record_for_handoff(r) == r);
+        char want[256];
+        snprintf(want, sizeof(want), format, c->id, pad, c->gap, c->n, c->last);
+        record_text msg = record_message_view(r, &cache);
+        CHECK_MEM(msg.p, msg.len, want);
+        CHECK_U64(record_field_data_bytes(r), sizeof(pad) - 1 + 12 + 9);
+        CHECK_U64(record_origin_of(r).end_offset, 100 + i);
+        record_field_iter it;
+        log_field field;
+        const char *values[] = { c->id, pad, c->n, c->external ? "alt" : c->last };
+        record_fields_begin(r, &it);
+        for (size_t j = 0; j < _Countof(values); j++) {
+            CHECK(record_field_next(&it, &field));
+            CHECK_MEM(field.val, field.val_len, values[j]);
+        }
+        CHECK(!record_field_next(&it, &field));
+        record_release(r);
+    }
+    for (size_t i = 0; i < _Countof(warm); i++)
+        record_release(warm[i]);
+    CHECK_U64(s->safe_offset, 100 + _Countof(cases) - 1);
     CHECK_U64(record_live_bytes(), before);
     source_release(s);
 }
@@ -3705,6 +3798,7 @@ void suite_source(void)
     test_run("record/keeps-its-own-offset", test_record_keeps_its_own_offset);
     test_run("record/field-blob-round-trip", test_record_field_blob_round_trip);
     test_run("record/fields-in-message", test_record_fields_in_message);
+    test_run("record/raw-json-template", test_record_raw_json_template);
     test_run("record/short-message-fields", test_record_short_message_fields);
     test_run("record/logfmt-values-only", test_logfmt_values_only);
     test_run("record/logfmt-longest-line", test_logfmt_longest_line);

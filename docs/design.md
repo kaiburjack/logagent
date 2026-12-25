@@ -52,6 +52,11 @@ Understand these rules before you change anything:
 When the kubelet renames `0.log` aside and creates a new one, the agent keeps reading the old
 inode through the descriptor it holds, even after unlink. The new inode is a separate source.
 
+When all current files have reached EOF and there are no pending joins, rotations,
+or retries, an inotify event can identify the only writer directly. The watcher
+updates the index of a source when it moves into a vacated slot. A second writer,
+a directory scan, a termination update, or a drain restores the full read pass.
+
 The agent opens rotated names (`0.log.20260821-120000`, `*.gz`) only for what a position says is
 still unread: a rotation not read to its end when the agent stopped, or the kubelet's `*.gz` copy
 of one. At each rotation, the kubelet compresses the previous rotation and deletes the plain file.
@@ -128,6 +133,11 @@ The tailer counts accepted lines in each input chunk, including a partial chunk 
 blocks. Only the group still open at the end of the chunk needs a timer. Opening or extending
 a group marks its timer for an update. A refused line restores the previous deadline, and a
 group already at its limit stays due immediately.
+
+After successful reassembly, the tailer keeps at most one spare fragment buffer
+larger than 4 KiB across all files and streams. It releases that spare at the
+next checkpoint and never keeps one larger than 256 KiB. Unfinished and refused
+records retain their own buffers for the next read.
 
 **Parsing has two decision points.** Once CRI fragments form an application
 line, the tailer applies the selected [join program](join.md). It can start
@@ -261,11 +271,13 @@ Verified JSON and logfmt layouts identify the range of fields that could supply
 a severity or HTTP status. Default severity inference reads their values in the
 original order. A changed projection uses the full field list.
 
-Compact JSON objects of 16 to 1,024 bytes can also reuse field positions.
-The scanner checks the whole line against one byte pattern tied to the layout
-ID. The pattern checks punctuation, legal digit ranges and unescaped strings.
-The parser reads levels and timestamps from the current input and checks the
-current field limits. A mismatch falls back to the ordinary JSON scanner.
+JSON objects of 16 to 1,024 bytes can also reuse field positions. The scanner
+keeps two patterns per process, one for even lengths and one for odd lengths.
+This lets a counter change width by one digit without displacing the previous
+pattern. Each pattern is tied to a layout ID and checks the whole line,
+including whitespace, punctuation, digit ranges, unescaped strings and skipped
+nulls. The parser reads levels and timestamps from the current input and checks
+the current field limits. A mismatch falls back to the ordinary JSON scanner.
 
 **Redaction can skip short strings.** A key in a message needs room for a separator
 and at least one byte of value. The shortest token shape is `Basic ` followed by four
@@ -335,10 +347,10 @@ outside live, aligned slots, including gaps left by released records. Separate
 allocations do not increase that budget.
 
 **Queued records can share field names, values and message prefixes.** Each pipeline allocates
-up to three tables on demand. Logfmt and the fixed four-field Spring layout
-each have their own table. Other records use the general table. This lets a Spring
-batch share repeated fields even while another file's queued JSON records are
-using the general table. Each holds up to 512 bytes
+up to four tables on demand. Logfmt, the fixed four-field Spring layout and
+large raw JSON objects each have their own table. Other records use the general
+table. This lets a Spring batch share repeated fields even while another file's
+queued JSON records use the general table. Each table holds up to 512 bytes
 of length-prefixed names. Records with at least two plain keys and
 one-byte field lengths can use the table through their source. The source holds one pointer
 and counts its queued records using the table. The table counts those sources. The first
@@ -354,6 +366,20 @@ For other layouts it checks each name as it goes. At the first mismatch or wide 
 continues counting from that field. A different set of names stays in its own record while the
 table is in use. The same fallback handles large fields, allocation failure and a source still
 using a previous pipeline's table.
+
+For a JSON object without a separate message, the original line can repeat
+almost exactly except for values such as a request ID. Once a source has at least
+32 references, the writer can keep one such line in the raw JSON table. It
+uses the space normally reserved for 32 value rows. The line must be 128 to
+1,024 bytes with 2 to 20 lifted fields. Each value must be within the original
+line and at most 95 bytes. The values plus their length bytes must exceed 95 bytes.
+
+The first matching object with different values determines which fields later
+records store inline. Earlier records still refer to the unchanged original.
+The writer checks the verified layout ID, every value's position and length,
+and every byte outside the varying fields, including whitespace. A mismatch
+or a separately decoded value falls back to storing the line in the record.
+Encoders restore the exact line by copying it and replacing the inline values.
 
 If there is space after the names, the table can hold the last field's value too, between
 16 and 255 bytes. In Spring logs this is often the same logger name on every line. A record
@@ -417,7 +443,7 @@ for UTF-8 validation and the original field sizes to estimate request space.
 
 The table remains valid through configuration changes and pipeline shutdown until the last
 record releases it. Live record bytes count the table once while in use. Queues charge each
-record for its own storage. For packed logfmt, Elasticsearch, Cloud Logging
+record for its own storage. For packed logfmt and raw JSON, Elasticsearch, Cloud Logging
 and OTLP count at least the header and restored line against the active batch
 limit. This keeps small references to repeated columns from creating large
 request buffers. Loki and OTLP include the full names and values when sizing requests.
@@ -472,6 +498,11 @@ the shared scratch space's lookup table.
 Loki uses Snappy to compress the protobuf request. After a match the encoder
 looks for the next match immediately or one literal byte later. When table slots
 overlap or positions wrap, it performs the lookups in order.
+
+For filtered Elasticsearch bulk replies with `errors: false`, the agent can
+check an array of identical create statuses (201) directly in the response
+buffer. It verifies the complete reply before accepting it. Other shapes and
+partial failures go through the full JSON parser.
 
 The gzip encoder keeps four recent positions together in each bucket of its
 64 KiB match table. LZ4 uses a 16 KiB table of 16-bit positions. Both encoders

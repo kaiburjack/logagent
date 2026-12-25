@@ -524,6 +524,7 @@ static void test_json_positions(void)
          "\"empty\":\"\",\"id\":0,\"n\":null,\"ts\":1736400000}"),
         "{\"time\":\"2026-01-02T03:04:05Z\",\"request\":\"/api/v1\",\"k\":false,\"a\":-0,\"b\":1E-3}",
         "{\"a.b\":\"z\",\"level\":30,\"ts\":1750000000123456789,\"sequence\":10000000000000000000}",
+        " \t{ \"msg\" : \"one\", \n\"time\": 123,\t\"status\" : 201, \"ok\": true, \"task\": null }\r\n",
     };
     static const unsigned char values[] = {
         0, 1, '\t', '\n', 31, ' ', '!', '"', '\\', ':', ',', '}', '.', '-', '+',
@@ -555,6 +556,54 @@ static void test_json_positions(void)
             line[i] = row[i];
         }
     }
+    setup();
+}
+
+static void test_skipped_null_columns(void)
+{
+    setup();
+    parse_config_index(&g_cfg);
+    static const char row[] =
+        "{\"msg\": \"one\", \"task\": null, \"status\": 202, \"ok\": true, \"reason\": null}";
+    parse_layout hot = { 0 };
+    check_cached(&hot, row);
+    CHECK(hot.id && hot.count == 5);
+    CHECK_U64(hot.infer.count, 2);
+    CHECK_U64(hot.infer.first, 0);
+    CHECK_U64(hot.infer.end, 1);
+    static const char other[] =
+        "{\"msg\": \"long\", \"task\": null, \"status\": 500, \"ok\": true, \"reason\": null}";
+    for (unsigned i = 0; i < 3; i++) {
+        check_cached(&hot, other);
+        parsed_line pl;
+        CHECK(parse_line_cached(&g_arena, &g_rendered, &g_cfg, row, sizeof(row) - 1, &pl, &hot));
+        CHECK_U64(pl.layout_id, hot.id);
+        CHECK_U64(pl.json_value_bytes, 7);
+        CHECK_U64(pl.field_count, 2);
+        check_field(&pl, "status", "202");
+        check_field(&pl, "ok", "true");
+    }
+
+    // A skipped value can become a real field of the same width, or
+    // collide with another column. Compare all results to a fresh scan.
+    static const char *const next[] = {
+        "{\"msg\": \"two\", \"task\": null, \"status\": 501, \"ok\": true, \"reason\": null}",
+        "{\"msg\": \"two\", \"status\": 501, \"ok\": true, \"reason\": null}",
+        "{\"msg\": \"long\", \"task\": null, \"status\": 501, \"ok\": true}",
+        "{\"msg\": \"long\", \"task\": null, \"status\": 501, \"ok\": true, \"reason\": nulx}",
+        "{\"msg\": \"two\", \"task\": true, \"status\": 501, \"ok\": true, \"reason\": null}",
+        "{\"msg\": \"two\", \"task\": null, \"status\": 501, \"ok\": true, \"reason\": 1000}",
+        "{\"msg\": \"two\", \"task\": null, \"status\": 501, \"ok\": true, \"status\": 1000}",
+        "{\"msg\": \"two\", \"task\": null, \"status\": 501, \"ok\": true, \"status\": null}",
+        "{\"msg\": \"two\", \"task\": null, \"status\": 501, \"ok\": true, \"reason\": nulx}",
+    };
+    for (size_t i = 0; i < _Countof(next); i++) {
+        parse_layout layout = hot;
+        check_cached(&layout, row);
+        check_cached(&layout, next[i]);
+    }
+    g_cfg.lift_nulls = true;
+    check_cached(&hot, row);
     setup();
 }
 
@@ -1181,6 +1230,7 @@ void suite_parse(void)
 
     test_run("parse/verified-json-layout", test_verified_json_layout);
     test_run("parse/json-positions", test_json_positions);
+    test_run("parse/skipped-null-columns", test_skipped_null_columns);
     test_run("parse/json-position-limits", test_json_position_limits);
     test_run("parse/json-position-boundaries", test_json_position_boundaries);
     test_run("parse/plain-line", test_plain_line_untouched);

@@ -74,6 +74,7 @@ struct pipeline {
     arena        scratch;
     parse_layout layout;
     record_keys *keys;
+    record_keys *raw_json_keys;
     record_keys *spring_keys;
     record_keys *logfmt_keys;
     buf          rendered;
@@ -98,7 +99,7 @@ struct pipeline {
     uint32_t      memo_gen;
     uint32_t      memo_epoch;
     metric       *memo[PM_COUNT];
-    metric *memo_lvl[PM_COUNT][LOG_SEV_FATAL + 1];
+    metric *memo_lvl[4][LOG_SEV_FATAL + 1];
 
     const source *tmemo_src;
     uint32_t      tmemo_serial;
@@ -441,7 +442,7 @@ static metric *pm(pipeline *p, source *src, unsigned which)
 
 static metric *pml(pipeline *p, source *src, unsigned which, log_severity sev)
 {
-    metric **slot = &p->memo_lvl[which][sev];
+    metric **slot = &p->memo_lvl[level_block(which)][sev];
     if (!*slot)
         *slot = resolve(p, src, which, (int)sev);
     return *slot;
@@ -582,6 +583,7 @@ void pipeline_free(pipeline *p)
         return;
     free_scratch(p);
     record_keys_release(p->keys);
+    record_keys_release(p->raw_json_keys);
     record_keys_release(p->spring_keys);
     record_keys_release(p->logfmt_keys);
     free(p->merge_buf);
@@ -1383,12 +1385,19 @@ bool pipeline_emit(void *ud, const entry *e)
     if (redact_rule_active(rr))
         masked = redact_apply_line(&p->rmemo_plan, &p->scratch, &p->redacted, &pl);
 
-    source_resolve_workload(e->src, &p->meta, p->cfg->enrich.workload,
-                            p->cfg->generation);
-    source_resolve_fields(e->src, &p->meta, p->cfg->enrich.fields, p->cfg->enrich.field_count,
-                          p->cfg->generation);
+    if (p->meta.label)
+        source_resolve_workload(e->src, &p->meta, p->cfg->enrich.workload,
+                                p->cfg->generation);
+    // A reload can remove the last field while earlier records still
+    // reference the source. Resolve once more to clear its old values.
+    if (p->cfg->enrich.field_count || e->src->fields)
+        source_resolve_fields(e->src, &p->meta, p->cfg->enrich.fields, p->cfg->enrich.field_count,
+                              p->cfg->generation);
     resolve_sink_override(p, e->src);
-    memo_for(p, p->workload_labels ? e->src : nullptr);
+    if (p->workload_labels)
+        memo_for(p, e->src);
+    else if (p->memo_epoch != metrics_epoch())
+        memo_for(p, nullptr);
 
     route_input in = {
         .id          = &e->src->pod,
@@ -1455,8 +1464,11 @@ bool pipeline_emit(void *ud, const entry *e)
         return true;
     }
 
-    for (unsigned i = 0; i < p->sink_count; i++) {
-        if ((sinks & (1u << i)) && !sink_accepts(p->sinks[i])) {
+    for (uint32_t bits = sinks; bits; bits &= bits - 1) {
+        unsigned i = (unsigned)__builtin_ctz(bits);
+        if (i >= p->sink_count)
+            break;
+        if (!sink_accepts(p->sinks[i])) {
             restore_preference(&status, e);
             metric_inc(pm(p, e->src, PM_BP_SINK));
             stalled(p);
@@ -1521,17 +1533,22 @@ bool pipeline_emit(void *ud, const entry *e)
         cache = &p->spring_keys;
     else if (spec.layout == RECORD_KEYS_LOGFMT)
         cache = &p->logfmt_keys;
-    record *rec = record_new_cached(&spec, pl.keys_plain ? cache : nullptr);
+    // Keep raw objects separate so a backlog cannot displace ordinary field values.
+    bool raw = spec.layout == RECORD_KEYS_JSON && !spec.msg_parsed && spec.layout_id &&
+               spec.keys_plain && spec.json_value_bytes + spec.field_count > RECORD_ROW_BYTES;
+    record *rec = raw ? record_new_raw_json(&spec, &p->raw_json_keys)
+                      : record_new_cached(&spec, pl.keys_plain ? cache : nullptr);
     if (!rec) {
         source_ack(e->src, seq);
         metric_inc(pml(p, e->src, PM_DROPPED_OOM, pl.severity));
         return true;
     }
 
-    for (unsigned i = 0; i < p->sink_count && sinks; i++) {
-        if (!(sinks & (1u << i)))
-            continue;
-        sinks &= ~(1u << i);
+    while (sinks) {
+        unsigned i = (unsigned)__builtin_ctz(sinks);
+        if (i >= p->sink_count)
+            break;
+        sinks &= sinks - 1;
         if (sinks)
             record_ref(rec);
         if (!sink_submit(p->sinks[i], rec))

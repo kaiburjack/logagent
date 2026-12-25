@@ -681,6 +681,9 @@ void source_ack(source *src, uint64_t seq)
 
 void source_rest(source *src)
 {
+    // Busy files may never drain their acknowledgement ring. A completed
+    // stack trace needn't pin its large buffer while ordinary lines arrive.
+    buf_shrink(&src->joined, 4096);
     if (src->ring_head != src->ring_tail)
         return;
     if (!src->ring_rested) {

@@ -157,6 +157,8 @@ compare them only with each other.
   With `--field-rows` the drill replays the JSON inputs from `queued.py`
   and a five-field variant where the sequence number changes on every line.
   The `raw-json` object has no separate message and its request ID changes on each line.
+  Use `--spaced-json` for JSON with spaces after separators, a skipped
+  null, and durations ranging from 0 to 96.
   With `--escaped-json` it cycles through 1,024 JSON messages per input in
   one file. The five inputs cover a 17-frame stack trace, a first escape
   after 500 or more bytes, escaped Unicode including a surrogate pair,
@@ -181,6 +183,14 @@ compare them only with each other.
   the three busy dev nodes, set `DELAY_MS=100` for the local receiver
   and add `--paced --lines 300000 --rounds 2`. This feeds 300 lines
   every 10 ms. Generating and feeding the file costs no agent CPU time.
+- `python3 tools/perf/drills/sparse-writes.py <old binary> <new binary>`
+  assembles a 16 KiB CRI fragment and its final line in each of 512 files,
+  waits for delivery, and reads RSS from `smaps_rollup`. It then appends
+  6,000 lines to a single file, sleeping 150 µs between writes with
+  `read_interval: 0ms`. It checks delivery again, reports agent thread
+  CPU time from `schedstat` and estimates wakeups from voluntary context
+  switches. Each round tests both orders. Use the same isolated Linux
+  environment as for `loki-cpu.py`.
 - `python3 tools/perf/drills/parser-cpu.py <old binary> <new binary>` runs
   the same 24-field Istio workload in an isolated Linux container. It compares
   both native parsers with the new binary running the proxy example from
@@ -201,7 +211,9 @@ compare them only with each other.
 - `python3 tools/perf/drills/queued.py <old binary> <new binary>` holds
   65,536 records behind a local Loki listener that never replies. It prints
   live record bytes and process RSS in KiB for plain text and three JSON
-  shapes. Each run checks the number of fields lifted. With `--proxy`,
+  shapes. Here `raw-json` repeats an identical line. Add `--vary-raw-json`
+  to give each line a distinct request ID and timestamp. Each run checks
+  the number of fields lifted. With `--proxy`,
   the drill holds the 24-field Istio logfmt
   workload from `loki-cpu.py` and checks the lifted field count. It raises
   the buffer and queue limits to 128 MB to fit the larger records.
@@ -1316,6 +1328,69 @@ matched byte for byte, including 750 distinct Elasticsearch IDs.
 During delivery of 100,000 lines to the three local receivers, median
 agent CPU time went from 86.3 to 88.1 ms in six runs per static build.
 The ranges overlapped. Peak RSS went from 2,380 to 2,252 KiB.
+
+### Sparse writes and raw JSON backlogs
+
+These runs compare `5cc529e` with the watcher, parser and record changes
+on Linux arm64 using the same static musl toolchain. With a stalled Loki
+receiver, `drills/queued.py BEFORE AFTER --rounds 3` held 65,536 records
+from 16 files. The second row adds `--vary-raw-json`. The table shows
+median live record bytes and process RSS from `smaps_rollup`.
+
+| Raw JSON input | Live bytes before | Live bytes after | RSS before (KiB) | RSS after (KiB) |
+|---|---:|---:|---:|---:|
+| Identical lines | 21,626,880 | 2,110,054 | 28,752 | 5,216 |
+| Unique request IDs and timestamps | 21,626,880 | 3,158,118 | 28,764 | 6,364 |
+
+Both cases have 12 fields with stable names and widths. The second case
+keeps 16 bytes of request ID per record. Lines with changed field positions
+fall back to storing the whole message. The plain, five-field and twelve-field
+controls kept the same live record bytes and used 4 KiB more RSS.
+
+With an accepting receiver, the medians below use six runs per binary
+from `drills/loki-cpu.py BEFORE AFTER --verify-output --rounds 3`.
+Use `--lines 60000` and add `--spaced-json` for the first row. The last
+row uses `--field-rows --lines 40000`. Each file changes the request ID
+on every line in that row. The single-batch output checks compared 257
+records for each input. A separate three-sink test compared 36 compressed
+requests for 12 inputs across Loki, Elasticsearch and OTLP. All matched.
+
+| Input across 16 files | Records | CPU before (ms) | CPU after (ms) | Peak KiB before | Peak KiB after |
+|---|---:|---:|---:|---:|---:|
+| Spaces and a skipped null | 960,000 | 385.4 | 260.1 | 1,952 | 1,892 |
+| Repeated JSON keys | 960,000 | 165.6 | 156.8 | 1,824 | 1,892 |
+| JSON access logs | 960,000 | 299.9 | 298.9 | 1,952 | 2,020 |
+| Changing final key | 960,000 | 196.8 | 195.0 | 1,824 | 1,892 |
+| Plain text | 960,000 | 169.6 | 162.0 | 1,824 | 1,892 |
+| Raw JSON | 640,000 | 253.9 | 191.1 | 2,580 | 1,892 |
+
+With `drills/sparse-writes.py BEFORE AFTER --rounds 2` the median RSS
+after reassembly went from 15,148 to 3,280 KiB in two separate runs.
+The host was shared and CPU times varied widely. For 6,000 writes to one
+of 512 watched files the two sets of medians were 182.9 to 96.7 ms and
+94.0 to 89.9 ms. Small timing differences are inconclusive. An additional
+run of the streaming benchmark timed out during the JSON access workload
+under heavy host load. The timing table uses the complete run.
+
+For a separate instruction count, Callgrind ran each binary on 20,000
+lines from one file with the same Loki inputs. Batches held 1,000 records
+each or 10,000 for Spring. Each pair sent the same number of compressed
+bytes. These whole-process counts include startup and delivery checks.
+With the original 10,000-entry Istio setting, requests reached the byte
+limit first. Polling during the last partial batch's 30-second timeout
+gave 629.18 and 684.92 million instructions. The smaller batches below
+avoid that wait.
+
+| Input | Million instructions before | Million instructions after |
+|---|---:|---:|
+| Spaces and a skipped null | 134.41 | 81.54 |
+| Raw JSON | 139.39 | 132.18 |
+| JSON access logs | 97.84 | 93.09 |
+| Repeated JSON keys | 62.55 | 58.26 |
+| Changing final key | 86.20 | 84.39 |
+| Plain text | 69.59 | 65.91 |
+| Spring | 84.92 | 83.05 |
+| Istio | 230.98 | 228.99 |
 
 ## experiments/
 

@@ -269,6 +269,45 @@ static void test_partial_reassembles_across_reads(void)
     tailer_free(&t);
 }
 
+static void test_only_finished_fragments_share_storage(void)
+{
+    tailer t;
+    sink   s;
+    tailer_for(&t, &s, nullptr);
+    t.max_line_bytes = t.max_record_bytes = 16384;
+    char text[6001], line[6200];
+    memset(text, 'x', sizeof(text) - 1);
+    text[sizeof(text) - 1] = '\0';
+    snprintf(line, sizeof(line), TS " stdout P %s\n" TS " stdout F tail\n", text);
+    source *a = feed(&t, line);
+    CHECK_U64(s.n, 1);
+    CHECK_U64(s.msg_len[0], 6004);
+    CHECK(!a->partial[0].p);
+    char *spare = t.fragment_spare.p;
+    CHECK(spare != nullptr);
+
+    // The failed emit must retain both the open fragment and its ownership.
+    s.refuse = 2;
+    snprintf(line, sizeof(line), TS " stderr P %s\n" TS " stderr F end\n", text);
+    source *b = feed(&t, line);
+    CHECK_U64(s.n, 1);
+    CHECK(b->partial[1].p == spare);
+    CHECK_MEM(b->partial[1].p, b->partial[1].len, text);
+    CHECK(!t.fragment_spare.p);
+    tailer_rest(&t);
+    pump_dry(&t, b);
+    CHECK_U64(s.n, 2);
+    CHECK_U64(s.msg_len[1], 6003);
+    CHECK(s.stream[1] == 'e' && s.reassembled[1]);
+    CHECK(!b->partial[1].p);
+    CHECK(t.fragment_spare.p == spare);
+    tailer_rest(&t);
+    CHECK(!t.fragment_spare.p);
+    source_release(a);
+    source_release(b);
+    tailer_free(&t);
+}
+
 static void test_a_short_read_is_the_end(void)
 {
     tailer t;
@@ -2897,6 +2936,8 @@ void suite_tailer(void)
     test_run("tailer/a-short-read-is-the-end", test_a_short_read_is_the_end);
     test_run("tailer/busy-file-keeps-a-residue", test_busy_file_keeps_a_residue_not_a_chunk);
     test_run("tailer/partial-reassembly", test_partial_reassembles_across_reads);
+    test_run("tailer/only-finished-fragments-share-storage",
+             test_only_finished_fragments_share_storage);
     test_run("tailer/partial-streams-apart", test_partial_streams_stay_apart);
     test_run("tailer/empty-partial-position", test_empty_partial_does_not_hold_the_position);
     test_run("tailer/flush-both-partials", test_flush_emits_each_streams_partial);

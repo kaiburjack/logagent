@@ -259,6 +259,44 @@ bool es_refusals_judge(es_refusals *st, uint64_t now_ms, uint8_t *verdict, uint8
     return !drop_forbidden && out->forbidden && held_before == 0 && faults_held == 0;
 }
 
+// ES_FILTER_PATH leaves one repeated status per successful create. Validate
+// every byte of that array without allocating a JSON tree for each document.
+// Bound the scalar scan so an unexpected array goes to the full parser once.
+static bool bulk_created(arena *a, const char *body, size_t len)
+{
+    static const char ITEMS[]   = ",\"items\":[";
+    static const char CREATED[] = "{\"create\":{\"status\":201}}";
+    json_scan sc;
+    if (!json_scan_begin(&sc, a, body, len < 128 ? len : 128))
+        return false;
+    bool accepted = false;
+    for (;;) {
+        jstr key;
+        json_scalar val;
+        if (json_scan_next(&sc, &key.s, &key.len, &val) != 1)
+            return false;
+        if (JSTR_IS(key, "errors") && val.kind == JSON_BOOL && !val.b)
+            accepted = true;
+        else if (!JSTR_IS(key, "took") || val.kind != JSON_NUMBER)
+            return false;
+
+        if (len - sc.i >= sizeof(ITEMS) - 1 &&
+            memcmp(body + sc.i, ITEMS, sizeof(ITEMS) - 1) == 0)
+            break;
+    }
+    if (!accepted)
+        return false;
+    size_t i = sc.i + sizeof(ITEMS) - 1;
+    for (;;) {
+        if (len - i < sizeof(CREATED) || memcmp(body + i, CREATED, sizeof(CREATED) - 1) != 0)
+            return false;
+        i += sizeof(CREATED) - 1;
+        if (body[i] != ',')
+            return len - i == 2 && body[i] == ']' && body[i + 1] == '}';
+        i++;
+    }
+}
+
 bool es_bulk_read(const char *body, size_t len, uint32_t expected, uint8_t *verdict,
                   es_bulk_result *out)
 {
@@ -267,6 +305,14 @@ bool es_bulk_read(const char *body, size_t len, uint32_t expected, uint8_t *verd
     arena a;
     arena_init(&a, 16 * 1024);
     bool ok = false;
+
+    if (bulk_created(&a, body, len)) {
+        if (expected)
+            memset(verdict, ES_ITEM_ACCEPTED, expected);
+        out->accepted = expected;
+        ok = true;
+        goto done;
+    }
 
     json_value *root = json_parse_object(&a, body, len);
     if (!root)

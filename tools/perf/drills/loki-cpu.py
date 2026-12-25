@@ -70,6 +70,10 @@ def proxy_message(shape, n):
 def message(shape, line, container):
     if shape == "plain":
         return f"Completed request {line} with status 200"
+    if shape == "spaced":
+        return ('{"level": "info", "message": "GET /api/v1/items/%d", "taskName": null, '
+                '"container": %d, "seq": %d, "status": 200, "duration": %d, "tls": true}'
+                % (line, container, line, line % 97))
     if shape == "access":
         return ('{"level":"info","msg":"GET /api/v1/items/%d","container":%d,"seq":%d,'
                 '"path":"/api/v1/items","status":200,"latency_ms":%d,"method":"GET",'
@@ -176,7 +180,7 @@ routes:
 
 
 def expected_parser(shape, parsing):
-    if shape in ESCAPED_ROWS:
+    if shape in ESCAPED_ROWS or shape == "spaced":
         return "json"
     if not parsing or shape == "bursts":
         return None
@@ -362,6 +366,8 @@ def main():
     mode.add_argument("--loggen", help="use this loggen binary for the dev Spring workload")
     mode.add_argument("--field-rows", action="store_true",
                       help="replay queued.py JSON records with fixed or changing field values")
+    mode.add_argument("--spaced-json", action="store_true",
+                      help="JSON with whitespace, a skipped null, and variable-width numbers")
     mode.add_argument("--proxy", action="store_true",
                       help="replay Envoy logfmt access logs through istio and logfmt modes")
     mode.add_argument("--escaped-json", action="store_true",
@@ -386,6 +392,8 @@ def main():
         shapes = ("spring",) if args.loggen else ("bursts",) if args.bursts else SHAPES
         if args.field_rows:
             shapes = FIELD_ROWS
+        if args.spaced_json:
+            shapes = ("spaced",)
         if args.proxy:
             # The logfmt and istio inputs are identical with a mode override.
             shapes = tuple(s for s in PROXY_ROWS if not args.parsing or s != "logfmt")

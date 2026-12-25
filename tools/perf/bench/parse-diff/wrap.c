@@ -61,6 +61,10 @@ void RUN(const dcfg *c, const char *line, size_t len, dres *r)
         layout = (parse_layout){ 0 };
         parse_line_cached(&a, &rendered, &cfg, seed, sizeof(seed) - 1, &pl, &layout);
     }
+    // The second successful parse teaches positions. Exercise them on the
+    // comparison pass as well as testing the key-only and fallback paths.
+    if (len & 2)
+        parse_line_cached(&a, &rendered, &cfg, line, len, &pl, &layout);
     r->ok = parse_line_cached(&a, &rendered, &cfg, line, len, &pl, &layout);
 #else
     r->ok = parse_line(&a, &rendered, &cfg, line, len, &pl);

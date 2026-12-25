@@ -269,6 +269,23 @@ static_assert(RECORD_PREFIX <= ROW_BYTES && ROW_BYTES <= UINT8_MAX);
 
 static_assert(RECORD_ROWS <= 32, "one bit per row in rows_used");
 
+// A raw JSON object has no separate message. Keep the original bytes,
+// including any whitespace and unlifted fields, in the same space as the
+// usual row dictionary. Both tag lists are immutable once referenced.
+static constexpr unsigned JSON_COLUMNS = 20;
+typedef struct {
+    uint32_t variable;
+    uint16_t len, bytes;
+    uint8_t  count;
+    uint16_t at[JSON_COLUMNS];
+    char     fixed[JSON_COLUMNS], varying[JSON_COLUMNS];
+    char     line[1024];
+    record_value_row columns[JSON_COLUMNS];
+} json_template;
+static_assert(sizeof(json_template) <= RECORD_ROWS * sizeof(record_value_row));
+static_assert(sizeof(((json_template *)0)->line) <= RECORD_LINE_CACHE_BYTES);
+static_assert(JSON_COLUMNS <= 32 && ROW_BYTES < RECORD_VALUE_REF);
+
 struct record_keys {
     uint32_t      sources;
     uint8_t       count;
@@ -291,7 +308,10 @@ struct record_keys {
     uint16_t      logfmt_bytes;
     uint8_t       column_tag;
     char          names[512];
-    record_value_row rows[RECORD_ROWS];
+    union {
+        record_value_row rows[RECORD_ROWS];
+        json_template    json;
+    };
 };
 
 void record_keys_release(record_keys *keys)
@@ -334,6 +354,85 @@ static record_keys *learn_keys(record_keys **cache, const record_spec *spec)
         p += f->key_len;
     }
     return keys;
+}
+
+static record_keys *learn_json(record_keys **cache, const record_spec *spec)
+{
+    // Wait for a backlog to amortize the table for an otherwise standalone line.
+    if (spec->src->refs < 32)
+        return nullptr;
+    uintptr_t end = 0;
+    for (unsigned i = 0; i < spec->field_count; i++) {
+        const log_field *f = &spec->fields[i];
+        uintptr_t at = (uintptr_t)f->val - (uintptr_t)spec->msg;
+        if (at < end || at > spec->msg_len || f->val_len > spec->msg_len - at ||
+            f->val_len > ROW_BYTES || f->key_len > UINT8_MAX)
+            return nullptr;
+        end = at + f->val_len;
+    }
+    record_keys *keys = learn_keys(cache, spec);
+    if (!keys)
+        return nullptr;
+    json_template *t = &keys->json;
+    // No regular row layout can match this table while it is in use.
+    t->count = keys->count;
+    keys->count = 0;
+    t->variable = 0;
+    t->len = (uint16_t)spec->msg_len;
+    t->bytes = 0;
+    memcpy(t->line, spec->msg, t->len);
+    for (unsigned i = 0; i < t->count; i++) {
+        const log_field *f = &spec->fields[i];
+        t->at[i] = (uint16_t)((uintptr_t)f->val - (uintptr_t)spec->msg);
+        t->fixed[i] = (char)(RECORD_VALUE_REF | i);
+        t->columns[i].len = (uint8_t)f->val_len;
+        t->bytes += t->columns[i].len;
+        mem_copy(t->columns[i].data, f->val, f->val_len);
+    }
+    return keys;
+}
+
+// The parser verified field names, but JSON values can still change
+// width or be decoded into a scratch buffer. Check their actual spans
+// and every byte outside the varying values before sharing the line.
+static bool match_json(record_keys *keys, const record_spec *spec, size_t *inline_bytes)
+{
+    json_template *t = &keys->json;
+    if (t->len != spec->msg_len || keys->layout_id != spec->layout_id ||
+        t->count != spec->field_count)
+        return false;
+    for (unsigned i = 0; i < t->count; i++) {
+        const log_field *f = &spec->fields[i];
+        if (f->val != spec->msg + t->at[i] || f->val_len != t->columns[i].len)
+            return false;
+    }
+    uint32_t variable = t->variable;
+    if (!variable) {
+        if (mem_eq(t->line, spec->msg, t->len))
+            return true;
+        for (unsigned i = 0; i < t->count; i++) {
+            const log_field *f = &spec->fields[i];
+            if (!mem_eq(t->columns[i].data, f->val, f->val_len))
+                variable |= 1u << i;
+        }
+    }
+    size_t end = 0, bytes = 0;
+    for (uint32_t bits = variable; bits; bits &= bits - 1) {
+        unsigned i = (unsigned)__builtin_ctz(bits);
+        if (!mem_eq(t->line + end, spec->msg + end, t->at[i] - end))
+            return false;
+        end = t->at[i] + t->columns[i].len;
+        bytes += t->columns[i].len;
+    }
+    if (!mem_eq(t->line + end, spec->msg + end, t->len - end))
+        return false;
+    if (!t->variable) {
+        for (unsigned i = 0; i < t->count; i++)
+            t->varying[i] = variable & (1u << i) ? (char)t->columns[i].len : t->fixed[i];
+        t->variable = variable;
+    }
+    *inline_bytes = bytes;
+    return true;
 }
 
 // Records without a separate message keep the original line. Store
@@ -518,8 +617,10 @@ static record_keys *logfmt_values(const record_spec *spec, record_keys **cache,
     return keys;
 }
 
-static record_keys *size_fields(const record_spec *spec, record_keys **cache,
-                                record_width *width, size_t *blob, uint32_t *quotes)
+[[gnu::always_inline]] static inline record_keys *size_fields(const record_spec *spec,
+                                                             record_keys **cache,
+                                                             record_width *width, size_t *blob,
+                                                             uint32_t *quotes)
 {
     if (spec->layout == RECORD_KEYS_LOGFMT && cache && spec->msg &&
         spec->msg_len >= 128 && spec->msg_len <= RECORD_LINE_CACHE_BYTES &&
@@ -769,10 +870,8 @@ static_assert(32 + TAG_HEADER <= ROW_BYTES);
     return (uint8_t)(TAG_ROW | slot);
 }
 
-static void store_tagged(char *p, const record_spec *spec, uint32_t columns, uint8_t tag)
+static void store_values(char *p, const record_spec *spec, uint32_t bits)
 {
-    *p++ = (char)tag;
-    uint32_t bits = ~columns & (UINT32_MAX >> (32 - spec->field_count));
     for (; bits; bits &= bits - 1) {
         const log_field *f = &spec->fields[__builtin_ctz(bits)];
         mem_copy(p, f->val, f->val_len);
@@ -897,7 +996,8 @@ record *record_new(const record_spec *spec)
 }
 
 [[gnu::always_inline]] static inline record *build_record(const record_spec *spec,
-                                                        record_keys **cache, uint32_t count)
+                                                        record_keys **cache, uint32_t count,
+                                                        record_keys *raw, size_t raw_len)
 {
     source *src = spec->src;
     if (!src || count > UINT8_MAX || spec->msg_len > UINT32_MAX)
@@ -905,14 +1005,16 @@ record *record_new(const record_spec *spec)
     if (cache && src->field_keys && src->field_keys != *cache)
         cache = nullptr;
     size_t       blob         = 0;
-    record_width width        = FIELD_WIDTH_8;
+    record_width width        = raw ? FIELD_WIDTH_32 : FIELD_WIDTH_8;
     uint32_t     quotes       = 0;
-    record_keys *keys         = count ? size_fields(spec, cache, &width, &blob, &quotes) : nullptr;
+    record_keys *keys         = raw;
+    if (!raw && count)
+        keys = size_fields(spec, cache, &width, &blob, &quotes);
     bool         compact      = keys && width == FIELD_WIDTH_16;
     size_t       field_bytes  = blob;
-    bool         shared_tail  = keys && share_tail(keys, &spec->fields[count - 1]);
+    bool         shared_tail  = keys && !raw && share_tail(keys, &spec->fields[count - 1]);
     uint32_t     bytes_in_msg = 0;
-    if (keys) {
+    if (keys && !raw) {
         blob = blob - keys->bytes + count;
         if (shared_tail)
             blob -= keys->tail_len;
@@ -920,7 +1022,7 @@ record *record_new(const record_spec *spec)
                width == FIELD_IN_MESSAGE_DELTA) {
         bytes_in_msg = (uint32_t)blob;
         blob = sizeof(bytes_in_msg) + count * message_stride(width);
-    } else
+    } else if (!raw)
         blob += 2u * width * count;
 
     uint32_t columns = 0;
@@ -942,7 +1044,7 @@ record *record_new(const record_spec *spec)
             blob = blob - saved + 2;
     }
     char   packed[ROW_BYTES];
-    bool   pack   = keys && count >= 2 && !compact &&
+    bool   pack   = keys && count >= 2 && !compact && !raw &&
                     blob >= keys->row_min && blob <= sizeof(packed);
     int    row    = -1;
     size_t prefix = 0;
@@ -989,6 +1091,8 @@ record *record_new(const record_spec *spec)
     if (extra >= UINT8_MAX)
         extra += sizeof(uint32_t);
     size_t inline_len = compact ? (column_tag ? 1u : 2u) * sizeof(uint32_t) : spec->msg_len - prefix;
+    if (raw)
+        inline_len = raw_len;
     size_t footprint = sizeof(record) + inline_len + extra;
     if (footprint + prefix > UINT32_MAX)
         return nullptr;
@@ -1025,7 +1129,9 @@ record *record_new(const record_spec *spec)
             g_live_bytes += sizeof(*keys);
     }
 
-    if (compact) {
+    if (raw) {
+        store_values(r->msg, spec, keys->json.variable);
+    } else if (compact) {
         uint32_t lengths = (uint32_t)spec->msg_len | ((uint32_t)field_bytes << 16);
         memcpy(r->msg, &lengths, sizeof(lengths));
         if (!column_tag)
@@ -1045,11 +1151,12 @@ record *record_new(const record_spec *spec)
         store_message_fields(fields, spec, bytes_in_msg, width);
     else if (pack)
         memcpy(fields, packed, blob);
-    else if (column_tag)
-        store_tagged(fields, spec, columns, column_tag);
-    else if (saved)
+    else if (column_tag) {
+        *fields = (char)column_tag;
+        store_values(fields + 1, spec, ~columns & (UINT32_MAX >> (32 - count)));
+    } else if (saved)
         store_columns(fields, spec, columns, saved, shared_tail);
-    else if (count)
+    else if (count && !raw)
         store_fields(fields, spec->fields, count, width, keys != nullptr, shared_tail);
     if (origin == ORIGIN_OFFSET || origin == ORIGIN_STAMPED) {
         uint32_t end = (uint32_t)spec->end_offset;
@@ -1082,8 +1189,29 @@ record *record_new_cached(const record_spec *spec, record_keys **cache)
     // A constant zero lets the compiler remove field packing for plain
     // records. Both paths use the same header, origin and sequence logic.
     if (!spec->field_count)
-        return build_record(spec, nullptr, 0);
-    return build_record(spec, cache, spec->field_count);
+        return build_record(spec, nullptr, 0, nullptr, 0);
+    return build_record(spec, cache, spec->field_count, nullptr, 0);
+}
+
+record *record_new_raw_json(const record_spec *spec, record_keys **cache)
+{
+    record_keys *keys = cache ? *cache : nullptr;
+    size_t inline_bytes = 0;
+    if ((spec->field_count && !spec->fields) || (spec->msg_len && !spec->msg))
+        return nullptr;
+    if (!cache || !spec->src || spec->layout != RECORD_KEYS_JSON || !spec->layout_id ||
+        spec->msg_parsed || spec->msg_len < 128 ||
+        spec->msg_len > sizeof(keys->json.line) || spec->field_count < 2 ||
+        spec->field_count > JSON_COLUMNS ||
+        (spec->src->field_keys && spec->src->field_keys != keys))
+        return record_new(spec);
+    if (!keys || !keys->sources) {
+        keys = learn_json(cache, spec);
+        if (!keys)
+            return record_new(spec);
+    } else if (keys->count || !match_json(keys, spec, &inline_bytes))
+        return record_new(spec);
+    return build_record(spec, nullptr, spec->field_count, keys, inline_bytes);
 }
 
 void record_ref(record *r)
@@ -1099,7 +1227,7 @@ static const record_value_row *record_row(const record *r)
     return &r->src->field_keys->rows[record_value_index(r)];
 }
 
-// Only packed logfmt can have column references.
+// In packed logfmt the first tag distinguishes column references.
 static bool uses_columns(const record *r, const char *fields)
 {
     return record_compact_logfmt(r) && ((uint8_t)*fields & RECORD_VALUE_REF);
@@ -1108,6 +1236,16 @@ static bool uses_columns(const record *r, const char *fields)
 static inline void shared_begin(const record *r, record_field_iter *it)
 {
     const record_keys       *keys = r->src->field_keys;
+    if (record_compact_json(r)) {
+        const json_template *t = &keys->json;
+        it->keys = keys->names;
+        it->p = r->msg_len ? t->varying : t->fixed;
+        it->end = it->p + t->count;
+        it->width = r->field_width;
+        it->columns = t->columns;
+        it->values = r->msg;
+        return;
+    }
     const record_value_row  *row  = record_row(r);
     it->p       = row ? row->data : record_blob(r);
     it->end     = it->p + (row ? row->len : record_blob_len(r));
@@ -1171,8 +1309,24 @@ void record_restore_logfmt(const record *r, record_line_cache *cache)
     write_logfmt(cache->line, r, it, it.values ? cache : nullptr);
 }
 
-void record_write_message(char *out, const record *r)
+size_t record_json_len(const record *r)
 {
+    return r->src->field_keys->json.len;
+}
+
+[[gnu::noinline]] static void write_compact_message(char *out, const record *r)
+{
+    if (record_compact_json(r)) {
+        const json_template *t = &r->src->field_keys->json;
+        memcpy(out, t->line, t->len);
+        const char *p = r->msg;
+        for (uint32_t bits = r->msg_len ? t->variable : 0; bits; bits &= bits - 1) {
+            unsigned i = (unsigned)__builtin_ctz(bits);
+            mem_copy(out + t->at[i], p, t->columns[i].len);
+            p += t->columns[i].len;
+        }
+        return;
+    }
     if (record_compact_logfmt(r)) {
         record_field_iter it;
         shared_begin(r, &it);
@@ -1199,6 +1353,15 @@ void record_write_message(char *out, const record *r)
             memcpy(out + len - 16, prefix + len - 16, 16);
         }
         out += len;
+    }
+    record_copy_message(out, r->msg, r->msg_len);
+}
+
+void record_write_message(char *out, const record *r)
+{
+    if (record_needs_restore(r)) {
+        write_compact_message(out, r);
+        return;
     }
     record_copy_message(out, r->msg, r->msg_len);
 }
@@ -1232,6 +1395,8 @@ size_t record_shared_bytes(const record *r)
     if (!r->shared_keys)
         return 0;
     const record_keys *keys = r->src->field_keys;
+    if (record_compact_json(r))
+        return keys->bytes + keys->json.bytes + keys->json.count;
     const record_value_row *row = record_row(r);
     size_t bytes = keys->bytes + (r->shared_tail ? keys->tail_len : 0u);
     if (row)

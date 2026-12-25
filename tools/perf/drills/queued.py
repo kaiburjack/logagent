@@ -24,7 +24,7 @@ SHAPES = {
                 '"remote_addr":"192.0.2.1","user_agent":"curl"}',
 }
 FIELDS = {"plain": 0, "5fields": 5, "12fields": 12, "raw-json": 12,
-          "spring": 4, "mixed-spring": 4}
+          "vary-raw-json": 12, "spring": 4, "mixed-spring": 4}
 
 
 def short_logfmt(n):
@@ -71,6 +71,8 @@ def measure(binary, shape, files, lines, loggen=None):
             spring = runpy.run_path(str(Path(__file__).with_name("loki-cpu.py")))["spring_log"]
             spring(loggen, root / "spring.log", lines)
             data = (root / "spring.log").read_bytes()
+        elif workload == "vary-raw-json":
+            template = SHAPES["raw-json"].replace("0123456789abcdef", "%016x")
         elif workload == "short-logfmt":
             data = "".join(f"2026-08-23T10:00:00.{n:09d}Z stdout F {short_logfmt(n)}\n"
                            for n in range(lines)).encode()
@@ -90,6 +92,9 @@ def measure(binary, shape, files, lines, loggen=None):
             folder = root / f"pods/ns{i}_pod{i}_{i:08d}-0000-0000-0000-000000000000/{container}"
             folder.mkdir(parents=True)
             paths.append(folder / "0.log")
+            if workload == "vary-raw-json":
+                data = "".join(f"2026-08-23T10:00:00.{n:09d}Z stdout F {template % n}\n"
+                               for n in range(i * lines, (i + 1) * lines)).encode()
             paths[-1].write_bytes(b"" if warmup else data)
         config = root / "config.yaml"
         limit = "128MB" if logfmt else "64MB"
@@ -152,6 +157,8 @@ if __name__ == "__main__":
     parser.add_argument("--lines", type=int, default=LINES)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--proxy", action="store_true", help="hold 24-field Istio logfmt records")
+    group.add_argument("--vary-raw-json", action="store_true",
+                       help="hold raw JSON with a unique request ID on each line")
     group.add_argument("--dev", action="store_true", help="hold the same records with dev ConfigMap rules")
     group.add_argument("--dev-fanout", action="store_true",
                        help="hold dev proxy records with Loki, Elasticsearch and OTLP stalled")
@@ -168,7 +175,9 @@ if __name__ == "__main__":
         parser.error("the stalled sink can hold up to 100000 records in this drill")
     print("binary shape records record_bytes rss_KiB")
     shapes = ("istio",) if args.proxy else ("short-logfmt",) if args.short_logfmt else SHAPES
-    if args.dev or args.dev_fanout:
+    if args.vary_raw_json:
+        shapes = ("vary-raw-json",)
+    elif args.dev or args.dev_fanout:
         shapes = ("dev-fanout" if args.dev_fanout else "dev",)
     elif args.spring_fanout:
         shapes = ("spring-fanout",)
