@@ -431,7 +431,7 @@ static bool match_json(record_keys *keys, const record_spec *spec, size_t *inlin
         return false;
     if (!t->variable) {
         for (unsigned i = 0; i < t->count; i++)
-            t->varying[i] = variable & (1u << i) ? (char)t->columns[i].len : t->fixed[i];
+            t->varying[i] = (variable & (1u << i)) ? (char)t->columns[i].len : t->fixed[i];
         t->variable = variable;
     }
     *inline_bytes = bytes;
@@ -1020,7 +1020,7 @@ static plain_match match_plain(const char *msg, size_t len)
 {
     unsigned index = (load_u32(msg) * UINT32_C(0x9e3779b9)) >> 29;
     plain_slot *slot = &plain_lines[index];
-    if (memcmp(msg, slot->line, 16)) {
+    if (memcmp(msg, slot->line, 16) != 0) {
         // A second matching prefix earns a slot. An isolated sample
         // cannot displace a line referenced by another source.
         if (!slot->refs)
@@ -1093,7 +1093,7 @@ static plain_match match_plain(const char *msg, size_t len)
         else if (saved)
             blob = blob - saved + 2;
     }
-    char   packed[ROW_BYTES];
+    char   packed[ROW_BYTES] = { 0 };
     bool   pack   = keys && count >= 2 && !compact && !raw &&
                     blob >= keys->row_min && blob <= sizeof(packed);
     int    row    = -1;
@@ -1476,7 +1476,7 @@ size_t record_shared_bytes(const record *r)
         return 0;
     const record_keys *keys = r->src->field_keys;
     if (record_compact_json(r))
-        return keys->bytes + keys->json.bytes + keys->json.count;
+        return (size_t)keys->bytes + keys->json.bytes + keys->json.count;
     const record_value_row *row = record_row(r);
     size_t bytes = keys->bytes + (r->shared_tail ? keys->tail_len : 0u);
     if (row)

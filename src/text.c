@@ -3235,8 +3235,10 @@ bool text_probe_logfmt_single(arena *scratch, const json_parse_config *cfg, cons
     if (direct_logfmt(cfg, line, len, out, nullptr))
         return true;
     logfmt_scan scan;
+    // Direct projection already declined this line. Consume the scanned
+    // pairs once, falling back to the full parser when they didn't fit.
     return scan_logfmt(line, len, &scan, false) &&
-           text_parse_logfmt_scan(scratch, cfg, line, len, out, &scan);
+           parse_pairs(scratch, cfg, line, len, out, scan.count ? scan.pairs : nullptr, scan.count);
 }
 
 static bool probe_logfmt(arena *scratch, const json_parse_config *cfg, const char *s,
