@@ -51,7 +51,7 @@ spec:
           image: docker.elastic.co/elasticsearch/elasticsearch-wolfi:9.6.0
           imagePullPolicy: IfNotPresent
           env:
-            - {name: ES_JAVA_OPTS, value: "-Xms1g -Xmx1g -XX:UseSVE=0"}
+            - {name: ES_JAVA_OPTS, value: "-Xms1g -Xmx1g -XX:+IgnoreUnrecognizedVMOptions -XX:UseSVE=0"}
             - {name: TZ, value: "CET-1CEST,M3.5.0,M10.5.0/3"}
           ports:
             - {containerPort: 9200}
