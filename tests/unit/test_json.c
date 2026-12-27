@@ -124,6 +124,24 @@ static void test_scalars(void)
     CHECK_U64((uint64_t)json_number_double(n), 1500);
 }
 
+static int put_keys(json_key_sets *keys, bool skips_null, const char *const *text, size_t count)
+{
+    json_key_draft draft = { .skips_null = skips_null };
+    for (size_t i = 0; i + 1 < count; i++) {
+        const char *end = strrchr(text[i], '"'), *key = end;
+        while (key[-1] != '"')
+            key--;
+        CHECK(json_draft_column(&draft, text[i], strlen(text[i]), (size_t)(key - text[i]),
+                                (size_t)(end - key)));
+    }
+    CHECK(json_draft_end(&draft, text[count - 1], strlen(text[count - 1])));
+    return json_keys_put(keys, &draft);
+}
+
+#define PUT_KEYS(keys, skips_null, ...) \
+    put_keys(keys, skips_null, (const char *const[]){ __VA_ARGS__ }, \
+             _Countof(((const char *const[]){ __VA_ARGS__ })))
+
 static void test_large_integers(void)
 {
     json_value *n = parse("1755763200123456789");
@@ -183,8 +201,8 @@ static void test_integers_of_every_length(void)
         { "1.0", false, 0 },
         { "1e3", false, 0 },
     };
-    json_key_prefix prefix;
-    CHECK(json_key_prefix_init(&prefix, "n", 1, true));
+    static json_key_sets keys;
+    CHECK(PUT_KEYS(&keys, false, "{\"n\":", "}") == 0);
     for (size_t i = 0; i < _Countof(EDGE); i++) {
         json_value *v = parse(EDGE[i].text);
         CHECK(v != nullptr && v->kind == JSON_NUMBER);
@@ -196,13 +214,14 @@ static void test_integers_of_every_length(void)
 
         char             input[64];
         json_scan        sc;
-        json_scan_member members[2];
-        uint32_t         count, matched;
+        json_scan_member members[JSON_KEY_COLUMNS + 1];
+        uint32_t         count;
+        json_known       known = { .search = true };
         snprintf(input, sizeof(input), "{\"n\":%s}", EDGE[i].text);
         CHECK(json_scan_begin(&sc, &g_arena, input, strlen(input)));
-        CHECK(json_scan_prefixed(&sc, members, 2, &count, &prefix, 1, &matched) == 0);
+        CHECK(json_scan_known(&sc, members, _Countof(members), &count, &keys, &known) == 0);
         CHECK_U64(count, 1);
-        CHECK_U64(matched, 1);
+        CHECK_U64(known.matched, 1);
         CHECK(members[0].val.kind == JSON_NUMBER && members[0].val.is_int == EDGE[i].fits);
         if (EDGE[i].fits)
             CHECK(members[0].val.i == EDGE[i].want);
@@ -220,10 +239,11 @@ static void test_integers_of_every_length(void)
         snprintf(input, sizeof(input), "{\"n\":%s}", BAD[i]);
         for (unsigned cached = 0; cached < 2; cached++) {
             json_scan sc;
-            json_scan_member members[2];
-            uint32_t count, matched;
+            json_scan_member members[JSON_KEY_COLUMNS + 1];
+            uint32_t count;
+            json_known known = { .search = true };
             CHECK(json_scan_begin(&sc, &g_arena, input, strlen(input)));
-            int rc = cached ? json_scan_prefixed(&sc, members, 2, &count, &prefix, 1, &matched)
+            int rc = cached ? json_scan_known(&sc, members, _Countof(members), &count, &keys, &known)
                             : json_scan_batch(&sc, members, 2, &count);
             CHECK(rc < 0);
         }
@@ -489,21 +509,23 @@ static void check_escaped_member(const char *doc, size_t len, const char *want, 
         CHECK(v && v->kind == JSON_STRING && v->u.str.len == n && !memcmp(v->u.str.s, want, n));
     }
 
-    json_key_prefix prefix;
-    CHECK(json_key_prefix_init(&prefix, "a", 1, true));
+    static json_key_sets keys;
+    if (!keys.count)
+        CHECK(PUT_KEYS(&keys, false, "{\"a\":", "}") == 0);
     for (unsigned cached = 0; cached < 2; cached++) {
         arena_reset(&g_arena);
         json_scan sc;
-        json_scan_member members[2];
-        uint32_t count, matched;
+        json_scan_member members[JSON_KEY_COLUMNS + 1];
+        uint32_t count;
+        json_known known = { .search = true };
         CHECK(json_scan_begin(&sc, &g_arena, doc, len));
-        int rc = cached ? json_scan_prefixed(&sc, members, 2, &count, &prefix, 1, &matched)
+        int rc = cached ? json_scan_known(&sc, members, _Countof(members), &count, &keys, &known)
                         : json_scan_batch(&sc, members, 2, &count);
         if (!want) {
             CHECK(rc < 0);
             continue;
         }
-        CHECK(rc == 0 && count == 1 && (!cached || matched == 1));
+        CHECK(rc == 0 && count == 1 && (!cached || known.matched == 1));
         if (rc == 0 && count == 1) {
             const json_scalar *v = &members[0].val;
             CHECK(v->kind == JSON_STRING && v->len == n && !memcmp(v->s, want, n));
@@ -684,47 +706,101 @@ static void test_scan_batch_boundaries(void)
     CHECK_U64(count, 1);
 }
 
-// Try a learned layout on the same bytes as the general scanner. Compare
-// the usable members even when a later value is truncated or malformed.
-static void check_prefixed(const char *text, size_t len, const json_key_prefix *prefixes,
-                           uint32_t expected, uint32_t capacity)
+static uint32_t without_nulls(json_scan_member *m, uint32_t n)
+{
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (m[i].val.kind != JSON_NULL)
+            m[kept++] = m[i];
+    return kept;
+}
+
+static bool same_value(const json_scalar *x, const json_scalar *y)
+{
+    if (x->kind != y->kind || x->b != y->b || x->is_int != y->is_int || x->i != y->i ||
+        x->len != y->len || (x->len && memcmp(x->s, y->s, x->len)) || !x->nested != !y->nested)
+        return false;
+    if (!x->nested)
+        return true;
+    buf left = BUF_INIT, right = BUF_INIT;
+    MUST_OK(json_write(&left, x->nested));
+    MUST_OK(json_write(&right, y->nested));
+    bool same = left.len == right.len && !memcmp(left.p, right.p, left.len);
+    buf_free(&left);
+    buf_free(&right);
+    return same;
+}
+
+static int scan_all_members(json_scan *sc, json_scan_member *out, uint32_t cap, uint32_t step,
+                            uint32_t n, int rc)
+{
+    while (rc > 0 && n + step <= cap) {
+        uint32_t more;
+        rc = json_scan_batch(sc, out + n, step, &more);
+        n += more;
+    }
+    out[n].key = nullptr;
+    return rc;
+}
+
+static uint32_t member_count(const json_scan_member *m)
+{
+    uint32_t n = 0;
+    while (m[n].key)
+        n++;
+    return n;
+}
+
+static bool check_scan(const char *text, size_t len, const json_key_sets *keys, uint8_t slot,
+                       bool nulls, bool search, uint32_t capacity)
 {
     arena_reset(&g_arena);
-    json_scan plain, fast;
+    static json_scan_member a[513], b[513];
+    json_scan               plain, fast;
+    uint32_t                n = 0;
     CHECK(json_scan_begin(&plain, &g_arena, text, len));
     CHECK(json_scan_begin(&fast, &g_arena, text, len));
-    int rc;
-    do {
-        json_scan_member a[5], b[5];
-        uint32_t na, nb, matched;
-        bool first = fast.first;
-        rc = json_scan_batch(&plain, a, capacity, &na);
-        int got = json_scan_prefixed(&fast, b, capacity, &nb, prefixes, expected, &matched);
-        if (got != rc || na != nb || nb > capacity) {
-            test_failf(__FILE__, __LINE__, "prefix scan of %.*s returned %d/%u, expected %d/%u",
-                       (int)len, text, got, nb, rc, na);
-            return;
+    int rc    = scan_all_members(&plain, a, 512, 64, 0, 1);
+    json_known known = { .slot = slot, .nulls = nulls, .search = search };
+    int got   = json_scan_known(&fast, b, capacity, &n, keys, &known);
+    CHECK(search || known.slot == slot);
+    slot      = known.slot;
+    uint32_t matched = known.matched;
+    bool same = got == 0 && matched && matched == n && n == keys->set[slot].count;
+    CHECK(matched <= n && n <= capacity);
+    if (capacity <= JSON_KEY_COLUMNS)
+        CHECK_U64(matched, 0);
+    if (same) {
+        const char *column = keys->text + keys->set[slot].at;
+        for (uint32_t i = 0; i < n; i++, column = json_column_next(column)) {
+            size_t      key_len;
+            const char *key = json_column_key(column, &key_len);
+            CHECK(b[i].key_len == key_len && !memcmp(b[i].key, key, key_len));
         }
-        CHECK(matched <= nb && matched <= expected);
-        if (!first || expected >= capacity)
-            CHECK_U64(matched, 0);
-        CHECK(plain.open == fast.open);
-        for (uint32_t i = 0; i < na; i++) {
-            const json_scalar *x = &a[i].val, *y = &b[i].val;
-            CHECK(a[i].key_len == b[i].key_len && !memcmp(a[i].key, b[i].key, a[i].key_len));
-            CHECK(x->kind == y->kind && x->b == y->b && x->is_int == y->is_int && x->i == y->i);
-            CHECK(x->len == y->len && (!x->len || !memcmp(x->s, y->s, x->len)));
-            if (x->nested && y->nested) {
-                buf left = BUF_INIT, right = BUF_INIT;
-                MUST_OK(json_write(&left, x->nested));
-                MUST_OK(json_write(&right, y->nested));
-                CHECK(left.len == right.len && !memcmp(left.p, right.p, left.len));
-                buf_free(&left);
-                buf_free(&right);
-            } else
-                CHECK(!x->nested && !y->nested);
-        }
-    } while (rc > 0);
+    }
+    got         = scan_all_members(&fast, b, 512, 64, n, got);
+    uint32_t na = member_count(a), nb = member_count(b);
+    if (!nulls) {
+        na = without_nulls(a, na);
+        nb = without_nulls(b, nb);
+    }
+    bool equal = rc == got && na == nb && plain.open == fast.open;
+    for (uint32_t i = 0; equal && i < na; i++)
+        equal = a[i].key_len == b[i].key_len && !memcmp(a[i].key, b[i].key, a[i].key_len) &&
+                same_value(&a[i].val, &b[i].val);
+    if (!equal)
+        test_failf(__FILE__, __LINE__, "scan from set %u of %.*s returned %d/%u, expected %d/%u",
+                   slot, (int)len, text, got, nb, rc, na);
+    return same;
+}
+
+static bool check_known(const char *text, size_t len, const json_key_sets *keys, uint8_t slot,
+                        bool nulls, uint32_t capacity)
+{
+    bool start = check_scan(text, len, keys, slot, nulls, false, capacity);
+    bool any   = check_scan(text, len, keys, slot, nulls, true, capacity);
+    CHECK(any || !start);
+    return any;
 }
 
 typedef enum { NESTED_REFUSED, NESTED_TREE, NESTED_COPY, NESTED_SPAN } nested_form;
@@ -1005,37 +1081,315 @@ static void test_nested_value_without_room(void)
     buf_free(&got);
 }
 
-static void test_prefix_scanner_boundaries(void)
+static size_t scratch_for_unreadable(const char *text, const json_key_sets *keys, uint8_t slot,
+                                     bool as_text)
 {
-    json_key_prefix keys[3];
-    CHECK(!json_key_prefix_init(keys, "", 0, true));
-    CHECK(json_key_prefix_init(keys, "1234567890123456789012345678901234567890", 40, true));
-    CHECK(!json_key_prefix_init(keys, "12345678901234567890123456789012345678901", 41, true));
-    CHECK(!json_key_prefix_init(keys, "a\0b", 3, true));
-    CHECK(!json_key_prefix_init(keys, "a\"b", 3, true));
-    CHECK(!json_key_prefix_init(keys, "a\\b", 3, true));
-    CHECK(json_key_prefix_init(&keys[0], "ts", 2, true));
-    CHECK(json_key_prefix_init(&keys[1], "message", 7, false));
-    CHECK(json_key_prefix_init(&keys[2], "request_duration", 16, false));
-    static const char *const INPUTS[] = {
-        "{\"ts\":1755766800.123456789,\"message\":\"abc\\u0000\\n\\ud83d\\ude00\",\"request_duration\":-1e-2}",
-        "{\"ts\":9223372036854775808,\"message\":null,\"request_duration\":false,\"more\":true}",
-        "{\"ts\":0, \"message\": \"abc\",\"request_duration\": 1.0}",
-        "{\"ts\":true,\"message\":{\"k\":[1,2]},\"request_duration\":[\"x\",{}]}",
-        "{\"ts\":null,\"mess\\u0061ge\":\"ok\",\"request_duration\":1}",
-        "{\"ts\":-9223372036854775808,\"message\":\"ok\",\"message\":\"again\"}",
-        "{\"ts\":1,\"message\":\"bad\\ud800x\",\"request_duration\":0}",
-        "{\"ts\":1,\"message\":\"x\",\"request_duration\":1e+}",
-        "{\"ts\":1,\"message\":false,\"request_duration\":null}junk",
-        "{\"ts\":1,\"message\":2,\"request_duration\":3,\"a\":4,\"b\":5,\"c\":6}",
+    json_scan        sc;
+    json_scan_member m[JSON_KEY_COLUMNS + 1];
+    json_known       known = { .slot = slot, .search = true };
+    uint32_t         n;
+    arena_reset(&g_arena);
+    CHECK(arena_alloc(&g_arena, 1) != nullptr);
+    size_t before = arena_save(&g_arena).used;
+    CHECK(json_scan_begin(&sc, &g_arena, text, strlen(text)));
+    sc.nested_as_text = as_text;
+    int rc = keys ? json_scan_known(&sc, m, _Countof(m), &n, keys, &known)
+                  : json_scan_batch(&sc, m, _Countof(m), &n);
+    CHECK(rc < 0 && !sc.open);
+    CHECK_U64(n, 1);
+    return arena_save(&g_arena).used - before;
+}
+
+static void test_unreadable_nested_value_is_read_once(void)
+{
+    static const char *const VALUES[] = {
+        "{\"loss\":NaN,\"step\":3}}",
+        "{\"loss\": NaN, \"step\": 3}}",
+        "{\"a\":{\"b\":[1,2,3",
+        "{\"a\": {\"b\": [1, 2, 3",
+        "[\"cut",
+        "[\"a\\n\",\"cut",
+        "[\"a\\/\",\"cut",
+        "[\"a\\",
+        "[{\"a\":1.}]}",
+        "[{\"a\":-}]}",
+        "[{\"a\":tru}]}",
+        "[{\"a\"}]}",
+        "[{\"a\x01\":1}]}",
+        "[1,]}",
+        "[1}",
+        "{\"a\":1,}}",
+        "[",
+        "[1",
+        "{\"a\"",
+        "{\"a\":",
+    };
+    static json_key_sets keys;
+    int                  other = PUT_KEYS(&keys, false, "{\"other\":", ",\"v\":", "}");
+    int                  same  = PUT_KEYS(&keys, false, "{\"a b\":", ",\"v\":", "}");
+    CHECK(other >= 0 && same >= 0 && other != same);
+    char text[128];
+    for (size_t i = 0; i < _Countof(VALUES); i++) {
+        snprintf(text, sizeof(text), "{\"a b\":\"c d e\",\"v\":%s", VALUES[i]);
+        for (int as_text = 0; as_text < 2; as_text++) {
+            size_t once = scratch_for_unreadable(text, nullptr, 0, as_text);
+            CHECK((once == 0) == as_text);
+            CHECK_U64(scratch_for_unreadable(text, &keys, (uint8_t)same, as_text), once);
+            CHECK_U64(scratch_for_unreadable(text, &keys, (uint8_t)other, as_text), once);
+        }
+    }
+}
+
+static void test_known_key_limits(void)
+{
+    static json_key_sets keys;
+    json_key_draft       draft = { 0 };
+    char                 wide[300];
+    memset(wide, 'k', sizeof(wide));
+    CHECK(!json_draft_end(&draft, "}", 1));
+    CHECK(!json_draft_column(&draft, "\"\":", 3, 1, 0));
+    CHECK(!json_draft_column(&draft, wide, 256, 2, 1));
+    CHECK(!json_draft_column(&draft, wide, 8, 2, 9));
+    CHECK(json_draft_column(&draft, ",\"\":", 4, 2, 0));
+    CHECK(json_draft_column(&draft, wide, 255, 2, 250));
+    CHECK_U64(draft.count, 2);
+    for (unsigned i = 2; i < JSON_KEY_COLUMNS; i++)
+        CHECK(json_draft_column(&draft, ",\"ab\":", 6, 2, 2));
+    CHECK(!json_draft_column(&draft, ",\"ab\":", 6, 2, 2));
+    CHECK(!json_draft_end(&draft, wide, 256));
+    CHECK(json_draft_end(&draft, "}", 1));
+
+    draft = (json_key_draft){ 0 };
+    while (json_draft_column(&draft, wide, 255, 2, 250))
+        ;
+    CHECK_U64(draft.count, JSON_KEY_SET_TEXT / (255 + JSON_COLUMN_HEAD));
+    CHECK(json_draft_end(&draft, wide, sizeof(draft.text) - draft.bytes >= 258 ? 255 : 1));
+
+    unsigned held = 0;
+    for (;; held++) {
+        json_key_draft next = { 0 };
+        wide[0] = (char)('a' + held);
+        for (unsigned i = 0; i < 5; i++)
+            CHECK(json_draft_column(&next, wide, 255, 2, 250));
+        CHECK(json_draft_end(&next, "}", 1));
+        int slot = json_keys_put(&keys, &next);
+        if (slot < 0)
+            break;
+        CHECK_U64(slot, held);
+    }
+    CHECK_U64(held, JSON_KEY_TEXT / (5 * (255 + JSON_COLUMN_HEAD) + 1 + JSON_COLUMN_HEAD));
+    size_t left = JSON_KEY_TEXT - keys.used;
+    CHECK(left > 520 && left < 700);
+    for (size_t more = sizeof(uint64_t) + 1; more-- > 0;) {
+        json_key_draft next = { 0 };
+        for (unsigned i = 0; i < 2; i++)
+            CHECK(json_draft_column(&next, wide, 255, 2, 250));
+        CHECK(json_draft_end(&next, wide, left + more - next.bytes - JSON_COLUMN_HEAD));
+        CHECK_U64(next.bytes, left + more);
+        CHECK((json_keys_put(&keys, &next) < 0) == (more != 0));
+    }
+    CHECK_U64(keys.used, JSON_KEY_TEXT);
+    json_keys_drop(&keys, 3);
+    CHECK_U64(PUT_KEYS(&keys, false, "{\"a\":", "}"), 3);
+}
+
+static size_t sorted_as(char c)
+{
+    static const char LAST[] = "n \r\n\t";
+    const char       *found  = strchr(LAST, c);
+    return found ? 256 + (size_t)(found - LAST) : (unsigned char)c;
+}
+
+static void check_key_sets(const json_key_sets *keys, const char text[][128], const size_t *bytes)
+{
+    unsigned count = 0;
+    size_t   used  = 0;
+    for (unsigned i = 0; i < JSON_KEY_SETS; i++) {
+        const json_key_set *set = &keys->set[i];
+        CHECK(!set->count == !bytes[i] && set->bytes == bytes[i]);
+        if (!bytes[i])
+            continue;
+        count++;
+        used += bytes[i];
+        CHECK(!memcmp(keys->text + set->at, text[i], bytes[i]));
+        CHECK(keys->rank[i] < keys->count && keys->order[keys->rank[i]] == i);
+    }
+    CHECK(count == keys->count && used == keys->used);
+    for (unsigned i = 0; i < JSON_KEY_SETS; i++) {
+        unsigned n = 0;
+        if (i && i < keys->count) {
+            const char *p = keys->text + keys->set[keys->order[i - 1]].at;
+            const char *q = keys->text + keys->set[keys->order[i]].at;
+            for (;; n++) {
+                size_t a = (uint8_t)p[0], b = (uint8_t)q[0], k = 0;
+                while (k < a && k < b && p[JSON_COLUMN_HEAD + k] == q[JSON_COLUMN_HEAD + k])
+                    k++;
+                if (k == a || k == b)
+                    CHECK(a <= b);
+                else
+                    CHECK(sorted_as(p[JSON_COLUMN_HEAD + k]) < sorted_as(q[JSON_COLUMN_HEAD + k]));
+                if (k < a || a != b || !p[1])
+                    break;
+                p = json_column_next(p);
+                q = json_column_next(q);
+            }
+        }
+        for (unsigned k = 0; k < JSON_KEY_COLUMNS; k++)
+            CHECK_U64(keys->joined[k] >> i & 1, n > k);
+    }
+}
+
+static void check_finds_every_set(const json_key_sets *keys, uint8_t from, bool nulls)
+{
+    static const char *const VALUES[] = { "7", "true", "false", "{}", "[]", "\"\"", "-1", "null" };
+    for (unsigned i = 0; i < JSON_KEY_SETS; i++) {
+        const json_key_set *want = &keys->set[i];
+        char                line[192];
+        size_t              len = 0, value = from + i;
+        if (!want->count)
+            continue;
+        for (const char *p = keys->text + want->at;; p = json_column_next(p)) {
+            memcpy(line + len, p + JSON_COLUMN_HEAD, (uint8_t)p[0]);
+            len += (uint8_t)p[0];
+            if (!p[1])
+                break;
+            const char *text = VALUES[value++ % (_Countof(VALUES) - !nulls)];
+            memcpy(line + len, text, strlen(text));
+            len += strlen(text);
+        }
+        arena_reset(&g_arena);
+        json_scan        sc;
+        json_scan_member m[JSON_KEY_COLUMNS + 1];
+        uint32_t         n;
+        json_known       known = { .slot = from, .nulls = nulls, .search = true };
+        CHECK(json_scan_begin(&sc, &g_arena, line, len));
+        CHECK(!json_scan_known(&sc, m, _Countof(m), &n, keys, &known));
+        CHECK(n == want->count && known.matched == n && known.slot == i);
+    }
+}
+
+static void check_key_table(bool nulls)
+{
+    static const char *const COLUMNS[] = { "\"a\":", "\"a\": ", "\"a\":  ", "\"ab\":", "\"abc\":",
+                                           "\"b\":", " \"a\":", "\"n\":", "\"a\":null,\"b\":",
+                                           "\"a\":null,\"ab\":", "\"a\":null,\"b\":null,\"c\":" };
+    static const char *const ENDS[]    = { "}", "}\n", "} ", ",\"a\":null}", ",\"b\":null}" };
+    static json_key_sets keys;
+    static char          text[JSON_KEY_SETS][128];
+    size_t               columns = nulls ? 8 : _Countof(COLUMNS), ends = nulls ? 3 : _Countof(ENDS);
+    memset(&keys, 0, sizeof(keys));
+    size_t               bytes[JSON_KEY_SETS] = { 0 };
+    uint32_t             random = 1;
+    for (unsigned step = 0; step < 4000; step++) {
+        random = random * 1664525 + 1013904223;
+        unsigned slot = (random >> 8) % JSON_KEY_SETS;
+        if (bytes[slot] && (random >> 28) < (step / 500 % 2 ? 12 : 3)) {
+            json_keys_drop(&keys, slot);
+            bytes[slot] = 0;
+        } else {
+            json_key_draft draft = { 0 };
+            uint32_t       pick  = random * 2654435769u;
+            for (unsigned i = 0; i < 1 + (random >> 16) % 4; i++, pick /= (uint32_t)columns) {
+                char        column[32] = { i ? ',' : '{' };
+                const char *name       = COLUMNS[pick % columns];
+                size_t      width      = strlen(name) + 1;
+                memcpy(column + 1, name, width);
+                size_t end = (size_t)(strrchr(column, '"') - column), at = end;
+                while (column[at - 1] != '"')
+                    at--;
+                CHECK(json_draft_column(&draft, column, width, at, end - at));
+            }
+            const char *end = ENDS[(random >> 20) % ends];
+            CHECK(json_draft_end(&draft, end, strlen(end)));
+            int      put = json_keys_put(&keys, &draft), there = -1;
+            unsigned held = 0;
+            for (unsigned i = 0; i < JSON_KEY_SETS; i++) {
+                held += bytes[i] != 0;
+                if (bytes[i] == draft.bytes && !memcmp(text[i], draft.text, draft.bytes))
+                    there = (int)i;
+            }
+            CHECK(there < 0 ? (put < 0) == (held == JSON_KEY_SETS) : put == there);
+            if (put >= 0 && there < 0) {
+                CHECK(!bytes[put] && draft.bytes <= sizeof(text[0]));
+                memcpy(text[put], draft.text, draft.bytes);
+                bytes[put] = draft.bytes;
+            }
+        }
+        check_key_sets(&keys, text, bytes);
+        if (step % 10 == 0)
+            check_finds_every_set(&keys, (uint8_t)(random >> 26), nulls);
+    }
+}
+
+static void test_known_key_table(void)
+{
+    check_key_table(false);
+    check_key_table(true);
+}
+
+static void test_known_scanner_boundaries(void)
+{
+    static json_key_sets keys[2], empty;
+    for (unsigned i = 0; i < _Countof(keys); i++) {
+        PUT_KEYS(&keys[i], false, "{\"ts\":", ",\"message\":", ",\"request_duration\":", "}");
+        PUT_KEYS(&keys[i], false, "{\"ts\":", ",\"message\":", ",\"more\":", "}");
+        PUT_KEYS(&keys[i], false, "{\"ts\":", ",\"message\":", "}");
+        PUT_KEYS(&keys[i], false, "{\"ts\":", ",\"message\":", "}\n");
+        PUT_KEYS(&keys[i], false, "{\"ts\":", "}");
+        PUT_KEYS(&keys[i], false, "{\"ts\": ", ", \"message\": ", ", \"request_duration\": ", "}");
+        PUT_KEYS(&keys[i], false, "{\"message\":", ",\"ts\":", "}");
+        PUT_KEYS(&keys[i], false, "{\"\":", ",\"\":", "}");
+    }
+    PUT_KEYS(&keys[0], true, "{\"ts\":", ",\"message\":null,\"request_duration\":", "}");
+    PUT_KEYS(&keys[0], true, "{\"ts\":null,\"message\":", ",\"request_duration\":null}");
+    PUT_KEYS(&keys[0], true, "{\"ts\":", ",\"message\":", ",\"request_duration\":null}");
+    CHECK(keys[0].count == 11 && keys[1].count == 8);
+    static const struct { const char *text; int known; } INPUTS[] = {
+        { "{\"ts\":1755766800.123456789,\"message\":\"abc\\u0000\\n\\ud83d\\ude00\",\"request_duration\":-1e-2}", 1 },
+        { "{\"ts\":9223372036854775808,\"message\":null,\"request_duration\":false,\"more\":true}", 0 },
+        { "{\"ts\":0, \"message\": \"abc\",\"request_duration\": 1.0}", 0 },
+        { "{\"ts\": 0, \"message\": \"abc\", \"request_duration\": 1.0}", 1 },
+        { "{\"ts\":  0, \"message\": \"abc\", \"request_duration\": 1.0}", 0 },
+        { "{\"ts\":true,\"message\":{\"k\":[1,2]},\"request_duration\":[\"x\",{}]}", 1 },
+        { "{\"ts\":null,\"mess\\u0061ge\":\"ok\",\"request_duration\":1}", 0 },
+        { "{\"ts\":null,\"message\":\"ok\",\"request_duration\":null}", 1 },
+        { "{\"ts\":1,\"message\":\"ok\",\"request_duration\":null}", 1 },
+        { "{\"ts\":1,\"message\":null,\"request_duration\":2}", 1 },
+        { "{\"ts\":1,\"message\":null,\"request_duration\":2,\"more\":3}", 0 },
+        { "{\"ts\":-9223372036854775808,\"message\":\"ok\",\"message\":\"again\"}", 0 },
+        { "{\"ts\":1,\"message\":\"ok\",\"more\":\"again\"}", 1 },
+        { "{\"ts\":1,\"message\":\"ok\"}", 1 },
+        { "{\"ts\":1,\"message\":\"ok\"}\n", 1 },
+        { "{\"ts\":1,\"message\":\"ok\"}\r\n", -1 },
+        { "{\"ts\":1}", 1 },
+        { "{\"ts\":1 }", -1 },
+        { " \t{\"message\":\"a \\\"quoted\\\" word\",\"ts\":7}", 1 },
+        { "{\"\":1,\"\":2}", 1 },
+        { "{\"ts\":1,\"message\":\"bad\\ud800x\",\"request_duration\":0}", 1 },
+        { "{\"ts\":1,\"message\":\"x\",\"request_duration\":1e+}", 0 },
+        { "{\"ts\":1,\"message\":false,\"request_duration\":null}junk", 0 },
+        { "{\"ts\":1,\"message\":nul,\"request_duration\":2}", 0 },
+        { "{\"ts\":1,\"message\":2,\"request_duration\":3,\"a\":4,\"b\":5,\"c\":6}", 0 },
+        { "{\"ts\":1,\"message\":,\"request_duration\":3}", 0 },
+        { "{}", 0 },
     };
     for (size_t i = 0; i < _Countof(INPUTS); i++) {
-        size_t n = strlen(INPUTS[i]);
-        for (size_t len = 1; len <= n; len++)
-            check_prefixed(INPUTS[i], len, keys, _Countof(keys), 5);
-        for (uint32_t cap = 1; cap <= 5; cap++)
-            for (uint32_t expected = 0; expected <= _Countof(keys); expected++)
-                check_prefixed(INPUTS[i], n, keys, expected, cap);
+        const char *text = INPUTS[i].text;
+        size_t      n    = strlen(text);
+        for (uint8_t slot = 0; slot < keys[0].count + 1; slot++) {
+            for (int nulls = 0; nulls < 2; nulls++) {
+                check_known(text, n, &keys[0], slot, nulls, JSON_KEY_COLUMNS + 1);
+                bool known = check_known(text, n, &keys[nulls], slot, nulls, JSON_KEY_COLUMNS + 1);
+                if (INPUTS[i].known >= 0 && known != INPUTS[i].known)
+                    test_failf(__FILE__, __LINE__, "set %u, nulls %d: %s was %sknown", slot,
+                               nulls, text, known ? "" : "not ");
+                check_known(text, n, &keys[0], slot, nulls, JSON_KEY_COLUMNS);
+                CHECK(!check_known(text, n, &empty, slot, nulls, JSON_KEY_COLUMNS + 9));
+                for (size_t len = 1; len < n; len++)
+                    if (memchr(text, '{', len))
+                        check_known(text, len, &keys[0], slot, nulls, JSON_KEY_COLUMNS + 1);
+            }
+        }
     }
 }
 
@@ -1064,8 +1418,11 @@ void suite_json(void)
     test_run("json/nested-values-side-by-side", test_nested_values_side_by_side);
     test_run("json/nested-values-across-blocks", test_nested_values_across_blocks);
     test_run("json/nested-value-without-room", test_nested_value_without_room);
+    test_run("json/unreadable-nested-value-is-read-once", test_unreadable_nested_value_is_read_once);
     test_run("json/scan-batch-boundaries", test_scan_batch_boundaries);
-    test_run("json/prefix-scanner-boundaries", test_prefix_scanner_boundaries);
+    test_run("json/known-key-limits", test_known_key_limits);
+    test_run("json/known-key-table", test_known_key_table);
+    test_run("json/known-scanner-boundaries", test_known_scanner_boundaries);
 
     arena_free(&g_arena);
 }

@@ -56,9 +56,8 @@ typedef struct {
     bool     unproven;
     bool     checked_spring;
     bool     spring_keys;
-    bool     json_keys;
     uint32_t group_open[8];
-    uint64_t checked_json;
+    uint64_t checked_json[JSON_KEY_SETS];
 } redact_plan;
 
 static_assert(REDACT_MAX_KEYS <= 16, "redact_plan numbers a rule's keys in sixteen bits");

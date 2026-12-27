@@ -238,8 +238,11 @@ typedef struct {
     size_t   off;
 } copied_ref;
 
-static constexpr uint32_t SCAN_BATCH = PARSE_LAYOUT_MAX;
-static constexpr uint8_t LAYOUT_RETRY_LINES = 64;
+static constexpr uint32_t SCAN_BATCH = JSON_KEY_COLUMNS + 1;
+static constexpr uint8_t LAYOUT_RETRY_LINES = 66;
+static constexpr uint8_t LAYOUT_SPARE_LINES = 6;
+static constexpr uint8_t POSITIONS_RUN = 16;
+static constexpr uint8_t UNKNOWN_LINES = 16;
 
 typedef struct {
     const char *msg;
@@ -351,57 +354,155 @@ void parse_note_severity(severity_range *range, const char *key, size_t len)
     }
 }
 
-[[gnu::noinline]] static void remember_layout(parse_layout *layout, const json_parse_config *cfg,
-                                              const json_scan_member *batch, uint32_t n,
-                                              const parsed_line *out)
+static bool draft_layout(const json_parse_config *cfg, arena *scratch, const char *line, size_t len,
+                         json_key_draft *draft, known_layout *layout)
 {
-    bool plain = true;
-    layout->infer       = (severity_range){ 0 };
-    layout->before_last = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        const json_scan_member *m = &batch[i];
-        if (!m->val.s || !json_key_prefix_init(&layout->columns[i], m->key, m->key_len, i == 0))
-            return;
-        if (!column_role(cfg, m, &layout->roles[i]))
-            return;
-        if (layout->roles[i] == PARSE_ROLE_FIELD) {
-            // Skipped nulls still have to match by name and value, but
-            // don't contribute a bit or a position to the lifted fields.
-            if (m->val.kind == JSON_NULL && !cfg->lift_nulls) {
-                layout->roles[i] = PARSE_ROLE_SKIPPED_NULL;
-                continue;
-            }
-            plain &= record_name_is_plain(m->key, m->key_len);
-            parse_note_severity(&layout->infer, m->key, m->key_len);
-            if (i + 1 < n)
-                layout->before_last |= key_bloom_bit(m->key, m->key_len);
+    json_scan sc;
+    if (!json_scan_begin(&sc, scratch, line, len))
+        return false;
+    sc.nested_as_text = true;
+    size_t   from = sc.i - 1;
+    uint64_t seen = 0;
+    layout->plain = true;
+    for (;;) {
+        json_scan_member m;
+        uint32_t         n;
+        uint8_t          role = PARSE_ROLE_FIELD;
+        int              more = json_scan_batch(&sc, &m, 1, &n);
+        if (!n)
+            return more == 0 && json_draft_end(draft, line + from, len - from);
+        if (more < 0 || !m.val.s || m.key < line || m.key >= line + len ||
+            (m.key_len && !column_role(cfg, &m, &role)))
+            return false;
+        size_t at = (size_t)(m.key - line) + m.key_len + 1;
+        while (line[at] != ':')
+            at++;
+        do
+            at++;
+        while ((unsigned char)line[at] <= ' ');
+        if (m.val.kind == JSON_NULL && !cfg->lift_nulls) {
+            draft->skips_null = true;
+            continue;
         }
+        if (!m.key_len)
+            return false;
+        layout->roles |= (uint64_t)role << 2 * draft->count;
+        if (!json_draft_column(draft, line + from, at - from, (size_t)(m.key - line) - from, m.key_len))
+            return false;
+        if (role == PARSE_ROLE_FIELD) {
+            layout->plain &= record_name_is_plain(m.key, m.key_len);
+            parse_note_severity(&layout->infer, m.key, m.key_len);
+            seen |= key_bloom_bit(m.key, m.key_len);
+        }
+        layout->key_bloom = seen;
+        from              = sc.i;
     }
-    // A replacement or reload must never give queued keys a new meaning.
-    // Zero disables reuse if the process ever exhausts the counter.
-    static uint64_t serial;
-    layout->id           = serial < UINT64_MAX ? ++serial : 0;
-    layout->key_bloom    = out->key_bloom;
-    layout->plain        = plain;
-    layout->count        = n;
-    layout->prefix_count = (uint8_t)n;
-    layout->skip         = 0;
 }
 
-[[gnu::noinline]] static bool check_remaining_keys(const parse_layout *layout,
-                                                    const json_scan_member *batch,
-                                                    const json_parse_config *cfg, uint32_t verified,
-                                                    parsed_line *out, bool *exact)
+static unsigned oldest_layout(const parse_layout *layouts)
 {
-    bool changed = false;
-    for (uint32_t i = verified; i < layout->count; i++) {
-        const json_key_prefix  *col = &layout->columns[i];
-        const json_scan_member *m   = &batch[i];
-        if (m->key_len == col->len && mem_eq(col->text + 2, m->key, m->key_len))
+    unsigned oldest = JSON_KEY_SETS;
+    uint32_t age    = 0;
+    for (unsigned i = 0; i < JSON_KEY_SETS; i++) {
+        uint32_t idle = layouts->clock - layouts->known[i].used;
+        if (layouts->keys.set[i].count && (oldest == JSON_KEY_SETS || idle > age)) {
+            oldest = i;
+            age    = idle;
+        }
+    }
+    return oldest;
+}
+
+static void forget_layout(parse_layout *layouts, unsigned slot)
+{
+    layouts->known[slot].id = 0;
+    json_keys_drop(&layouts->keys, slot);
+}
+
+[[gnu::noinline]] static void remember_layout(parse_layout *layouts, const json_parse_config *cfg,
+                                              arena *scratch, const char *line, size_t len)
+{
+    if (layouts->wait) {
+        layouts->wait--;
+        return;
+    }
+    layouts->wait = LAYOUT_RETRY_LINES;
+    json_key_draft draft;
+    draft.bytes      = 0;
+    draft.count      = 0;
+    draft.skips_null = false;
+    known_layout next = { 0 };
+    if (!draft_layout(cfg, scratch, line, len, &draft, &next))
+        return;
+
+    int slot = json_keys_put(&layouts->keys, &draft);
+    if (slot >= 0)
+        layouts->wait = LAYOUT_SPARE_LINES;
+    while (slot < 0) {
+        forget_layout(layouts, oldest_layout(layouts));
+        slot = json_keys_put(&layouts->keys, &draft);
+    }
+    if (layouts->known[slot].id) {
+        layouts->unknown = 0;
+    } else {
+        static uint64_t serial;
+        next.id              = ++serial * JSON_KEY_SETS + (unsigned)slot;
+        layouts->known[slot] = next;
+    }
+    layouts->known[slot].used = ++layouts->clock;
+    layouts->start            = (uint8_t)slot;
+    layouts->last             = (uint8_t)slot;
+    layouts->run              = 0;
+}
+
+static void note_unknown(parse_layout *layouts)
+{
+    if (++layouts->unknown == 2 * UNKNOWN_LINES)
+        layouts->unknown = UNKNOWN_LINES;
+}
+
+static void note_layout(parse_layout *layouts, uint8_t slot)
+{
+    layouts->start   = slot;
+    layouts->unknown = 0;
+    if (slot == layouts->last) {
+        if (layouts->run < POSITIONS_RUN)
+            layouts->run++;
+        return;
+    }
+    layouts->last             = slot;
+    layouts->run              = 0;
+    layouts->known[slot].used = ++layouts->clock;
+}
+
+static unsigned column_role_at(const known_layout *layout, uint32_t column)
+{
+    return (unsigned)(layout->roles >> 2 * column) & 3u;
+}
+
+[[gnu::noinline]] static bool check_remaining_keys(const known_layout *layout, const char *column,
+                                                   const json_scan_member *batch, uint32_t n,
+                                                   const json_parse_config *cfg, uint32_t verified,
+                                                   parsed_line *out, bool *exact)
+{
+    uint64_t bloom   = 0;
+    bool     changed = false, repeated = false;
+    for (uint32_t i = 0; i < n; i++, column = json_column_next(column)) {
+        const json_scan_member *m     = &batch[i];
+        bool                    field = column_role_at(layout, i) == PARSE_ROLE_FIELD;
+        if (!m->key_len)
+            return false;
+        if (field) {
+            uint64_t bit = key_bloom_bit(m->key, m->key_len);
+            repeated |= (bloom & bit) != 0;
+            bloom |= bit;
+        }
+        size_t      known_len;
+        const char *known = json_column_key(column, &known_len);
+        if (i < verified || (m->key_len == known_len && mem_eq(known, m->key, known_len)))
             continue;
         uint8_t role;
-        if (!verified || layout->roles[i] != PARSE_ROLE_FIELD ||
-            !m->key_len || m->key_len > PARSE_MAX_KEY_BYTES)
+        if (!field || m->key_len > PARSE_MAX_KEY_BYTES)
             return false;
         unsigned shape = parse_key_shape(m->key[0], m->key_len);
         if (((cfg->role_shapes[shape >> 6] >> (shape & 63u)) & 1u) &&
@@ -410,30 +511,16 @@ void parse_note_severity(severity_range *range, const char *key, size_t len)
         out->keys_plain &= record_name_is_plain(m->key, m->key_len);
         changed = true;
     }
-    // A varying final field only needs a duplicate check against the
-    // verified prefix. Both the name and value come from this line.
-    if (changed && layout->count == verified + 1) {
-        uint64_t bit = key_bloom_bit(batch[verified].key, batch[verified].key_len);
-        if (layout->before_last & bit)
+    if (changed) {
+        if (repeated)
             return false;
-        out->key_bloom = layout->before_last | bit;
-    } else if (changed) {
-        uint64_t bloom = 0;
-        for (uint32_t i = 0; i < layout->count; i++) {
-            if (layout->roles[i] != PARSE_ROLE_FIELD)
-                continue;
-            uint64_t bit = key_bloom_bit(batch[i].key, batch[i].key_len);
-            if (bloom & bit)
-                return false;
-            bloom |= bit;
-        }
         out->key_bloom = bloom;
     }
     *exact = !changed;
     return true;
 }
 
-static inline void set_verified_layout(parsed_line *out, const parse_layout *layout,
+static inline void set_verified_layout(parsed_line *out, const known_layout *layout,
                                        uint16_t bytes, uint8_t longest)
 {
     out->layout           = RECORD_KEYS_JSON;
@@ -443,26 +530,25 @@ static inline void set_verified_layout(parsed_line *out, const parse_layout *lay
     out->infer            = layout->infer;
 }
 
-static bool apply_layout(const parse_layout *layout, const json_scan_member *batch,
-                         const json_parse_config *cfg, size_t cap, parsed_line *out,
+static bool apply_layout(const parse_layout *layouts, uint8_t slot, const json_scan_member *batch,
+                         uint32_t n, const json_parse_config *cfg, size_t cap, parsed_line *out,
                          uint32_t verified)
 {
+    const known_layout *layout = &layouts->known[slot];
     out->key_bloom  = layout->key_bloom;
     out->keys_plain = layout->plain;
-    bool exact = verified == layout->count;
-    if (!exact && !check_remaining_keys(layout, batch, cfg, verified, out, &exact))
+    bool exact = verified == n;
+    if (!verified ||
+        (!exact && !check_remaining_keys(layout, layouts->keys.text + layouts->keys.set[slot].at,
+                                         batch, n, cfg, verified, out, &exact)))
         return false;
-    static_assert(PARSE_LAYOUT_MAX * UINT8_MAX <= UINT16_MAX);
+    static_assert(JSON_KEY_COLUMNS * UINT8_MAX <= UINT16_MAX);
     uint32_t field = 0, bytes = 0, longest = 0;
-    for (uint32_t i = 0; i < layout->count; i++) {
-        const json_key_prefix  *col = &layout->columns[i];
-        const json_scan_member *m   = &batch[i];
-        const json_scalar      *v   = &m->val;
-        switch (layout->roles[i]) {
-        case PARSE_ROLE_SKIPPED_NULL:
-            if (v->kind != JSON_NULL || cfg->lift_nulls)
-                return false;
-            break;
+    uint64_t roles = layout->roles;
+    for (uint32_t i = 0; i < n; i++, roles >>= 2) {
+        const json_scan_member *m = &batch[i];
+        const json_scalar      *v = &m->val;
+        switch (roles & 3) {
         case PARSE_ROLE_FIELD:
             if (!v->s || v->len > cap || (v->kind == JSON_NULL && !cfg->lift_nulls))
                 return false;
@@ -487,7 +573,7 @@ static bool apply_layout(const parse_layout *layout, const json_scan_member *bat
                 return false;
             out->has_ts     = true;
             out->ts_key     = m->key;
-            out->ts_key_len = col->len;
+            out->ts_key_len = (uint32_t)m->key_len;
             out->ts_val     = v->s;
             out->ts_val_len = (uint32_t)v->len;
             break;
@@ -508,10 +594,11 @@ static bool apply_layout(const parse_layout *layout, const json_scan_member *bat
 typedef struct {
     uint64_t       id;
     uint16_t       bytes;
+    uint8_t        slot;
     uint8_t        longest;
     bool           has_null, lift_nulls;
     field_position msg, sev, ts;
-    field_position fields[PARSE_LAYOUT_MAX];
+    field_position fields[JSON_KEY_COLUMNS];
     field_pattern  pattern;
 } json_positions;
 
@@ -535,17 +622,20 @@ static void pattern_number(field_pattern *p, const char *s, size_t i, size_t end
     }
 }
 
-[[gnu::noinline]] static void remember_positions(json_positions *pos, const parse_layout *layout,
-                                                const json_scan_member *batch,
-                                                const char *s, size_t len, const parsed_line *out)
+[[gnu::noinline]] static void remember_positions(json_positions *pos, const parse_layout *layouts,
+                                                 uint8_t slot, const json_scan_member *batch,
+                                                 const char *s, size_t len, const parsed_line *out)
 {
+    const known_layout *layout = &layouts->known[slot];
     pos->id = layout->id;
+    pos->slot = slot;
     pos->msg.val = pos->sev.val = pos->ts.val = 0;
-    pos->has_null = false;
+    pos->has_null   = layouts->keys.set[slot].skips_null;
+    pos->lift_nulls = false;
     unsigned char *low = pos->pattern.low;
     uint8_t n = 0;
     size_t i = 0;
-    for (unsigned j = 0; j < layout->count; j++) {
+    for (unsigned j = 0; j < layouts->keys.set[slot].count; j++) {
         const json_scan_member *m = &batch[j];
         const json_scalar *v = &m->val;
         // The scanner already checked the syntax. Preserve it verbatim,
@@ -560,23 +650,20 @@ static void pattern_number(field_pattern *p, const char *s, size_t i, size_t end
         if (v->kind == JSON_STRING) {
             pattern_string(&pos->pattern, i, v->len, true);
         } else if (v->kind == JSON_NUMBER) {
-            if (layout->roles[j] == PARSE_ROLE_TIME && !v->is_int)
+            if (column_role_at(layout, j) == PARSE_ROLE_TIME && !v->is_int)
                 return;
             pattern_number(&pos->pattern, s, i, i + v->len);
         } else {
             memcpy(low + i, v->s, v->len);
-            if (v->kind == JSON_NULL) {
-                pos->has_null   = true;
-                pos->lift_nulls = layout->roles[j] != PARSE_ROLE_SKIPPED_NULL;
-            }
+            if (v->kind == JSON_NULL)
+                pos->has_null = pos->lift_nulls = true;
         }
         i += v->len;
-        switch (layout->roles[j]) {
-        case PARSE_ROLE_SKIPPED_NULL: break;
-        case PARSE_ROLE_FIELD:        pos->fields[n++] = p; break;
-        case PARSE_ROLE_MESSAGE:      pos->msg = p; break;
-        case PARSE_ROLE_SEVERITY:     pos->sev = p; break;
-        case PARSE_ROLE_TIME:         pos->ts = p; break;
+        switch (column_role_at(layout, j)) {
+        case PARSE_ROLE_FIELD:    pos->fields[n++] = p; break;
+        case PARSE_ROLE_MESSAGE:  pos->msg = p; break;
+        case PARSE_ROLE_SEVERITY: pos->sev = p; break;
+        case PARSE_ROLE_TIME:     pos->ts = p; break;
         default: return;
         }
     }
@@ -587,7 +674,7 @@ static void pattern_number(field_pattern *p, const char *s, size_t i, size_t end
 }
 
 [[gnu::always_inline]] static inline bool apply_positions(json_positions *pos,
-                                                          const parse_layout *layout,
+                                                          const known_layout *layout,
                                                           const char *s, size_t len,
                                                           parsed_line *out)
 {
@@ -625,7 +712,7 @@ static void pattern_number(field_pattern *p, const char *s, size_t i, size_t end
 }
 
 bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *cfg,
-                       const char *line, size_t len, parsed_line *out, parse_layout *layout)
+                       const char *line, size_t len, parsed_line *out, parse_layout *layouts)
 {
     parsed_line_reset(out);
 
@@ -637,15 +724,18 @@ bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *c
 
     // Both shortcuts project every field in the layout. A tighter limit
     // needs ordinary projection, even if the key names are unchanged.
-    if (layout && layout->count && layout->infer.count > cfg->max_fields)
-        layout = nullptr;
     json_positions *pos = &g_positions[len % _Countof(g_positions)];
-    if (layout && layout->count && len == pos->pattern.len && layout->id == pos->id &&
-        cfg->lift_fields && cfg->indexed &&
-        (!cfg->max_field_bytes || cfg->max_field_bytes >= pos->longest) &&
-        (!pos->has_null || pos->lift_nulls == cfg->lift_nulls) &&
-        apply_positions(pos, layout, line, len, out))
-        return true;
+    if (layouts && len == pos->pattern.len && cfg->lift_fields && cfg->indexed) {
+        const known_layout *layout = &layouts->known[pos->slot];
+        if (layout->id == pos->id && layout->infer.count <= cfg->max_fields &&
+            (!cfg->max_field_bytes || cfg->max_field_bytes >= pos->longest) &&
+            (!pos->has_null || pos->lift_nulls == cfg->lift_nulls) &&
+            apply_positions(pos, layout, line, len, out)) {
+            layouts->known[pos->slot].used = layouts->clock;
+            layouts->unknown               = 0;
+            return true;
+        }
+    }
 
     json_scan sc;
     if (!json_scan_begin(&sc, scratch, line, len))
@@ -668,34 +758,45 @@ bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *c
         smask = first_bytes(cfg->severity_keys, cfg->severity_key_count);
     }
 
+    if (!lifting || walk)
+        layouts = nullptr;
     json_scan_member batch[SCAN_BATCH];
-    uint32_t         columns = 0;
+    bool             learn = false;
     for (int more = 1; more > 0;) {
-        uint32_t n;
-        uint32_t verified = 0;
-        if (layout && layout->prefix_count && lifting && !walk)
-            more = json_scan_prefixed(&sc, batch, SCAN_BATCH, &n, layout->columns,
-                                      layout->prefix_count, &verified);
-        else
+        uint32_t   n;
+        json_known known = { .nulls = cfg->lift_nulls };
+        if (layouts) {
+            known.slot   = layouts->start;
+            known.search = layouts->unknown <= UNKNOWN_LINES;
+            more = json_scan_known(&sc, batch, SCAN_BATCH, &n, &layouts->keys, &known);
+        } else {
             more = json_scan_batch(&sc, batch, SCAN_BATCH, &n);
+        }
+        if (layouts && more)
+            note_unknown(layouts);
         if (more < 0) {
             parsed_line_reset(out);
             return false;
         }
 
         if (more)
-            layout = nullptr;
-        if (layout && n && lifting && !walk) {
-            if (layout->skip) {
-                layout->skip--;
-                layout->prefix_count = (uint8_t)verified;
-            } else if (layout->count == n &&
-                       apply_layout(layout, batch, cfg, cap, out, verified)) {
-                if (out->layout_id) {
-                    if (pos->id != layout->id)
+            layouts = nullptr;
+        if (layouts && n) {
+            uint8_t set  = known.slot;
+            bool    same = layouts->keys.set[set].count == n;
+            learn        = !same || known.matched < n;
+            if (learn)
+                note_unknown(layouts);
+            if (same && layouts->known[set].infer.count <= cfg->max_fields &&
+                apply_layout(layouts, set, batch, n, cfg, cap, out, known.matched)) {
+                if (learn) {
+                    remember_layout(layouts, cfg, scratch, line, len);
+                } else {
+                    note_layout(layouts, set);
+                    if (pos->id != layouts->known[set].id && layouts->run == POSITIONS_RUN)
                         pos->pattern.retry = 0;
-                    if (pattern_prepare(&pos->pattern, len))
-                        remember_positions(pos, layout, batch, line, len, out);
+                    if (out->layout_id && pattern_prepare(&pos->pattern, len))
+                        remember_positions(pos, layouts, set, batch, line, len, out);
                 }
                 if (!out->msg) {
                     out->msg     = line;
@@ -703,17 +804,8 @@ bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *c
                 }
                 out->matched = true;
                 return true;
-            } else {
-                layout->skip = LAYOUT_RETRY_LINES;
-                if (layout->count) {
-                    layout->count        = 0;
-                    layout->prefix_count = (uint8_t)verified;
-                    parsed_line_reset(out);
-                } else {
-                    layout->prefix_count = 0;
-                    columns              = n;
-                }
             }
+            parsed_line_reset(out);
         }
         for (uint32_t b = 0; b < n; b++) {
             const char        *key     = batch[b].key;
@@ -800,8 +892,8 @@ bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *c
     for (uint32_t i = 0; i < ref_count; i++)
         out->fields[refs[i].field].val = rendered->p + refs[i].off;
 
-    if (columns && !out->lift_incomplete && !ref_count)
-        remember_layout(layout, cfg, batch, columns, out);
+    if (learn && !out->lift_incomplete && !ref_count)
+        remember_layout(layouts, cfg, scratch, line, len);
 
     return true;
 }

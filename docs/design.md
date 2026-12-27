@@ -261,21 +261,42 @@ an open group. A changed join program closes the old group before the next
 line, while a format change applies when an event is emitted. See
 [reload and recovery](join.md#reload-and-recovery).
 
-**Repeated JSON keys can share one layout.** The pipeline uses 1,512 bytes on a 64-bit build
-to remember the ordered names and roles of a complete object with fewer than 32 members.
-Each name must fit in 40 bytes and be safe to write between quotes without escaping. The scanner
-compares each key together with its quotes, colon and opening brace or comma. For prefixes up
-to 16 bytes, two word comparisons cover the whole prefix, overlapping when necessary.
-It parses every value anew. If a comparison fails, ordinary scanning resumes at that member.
-This also handles extra whitespace and escaped keys.
+**Repeated JSON keys need no second look.** The pipeline remembers up to 64 key layouts of
+complete objects with at most 31 members, counting null members that are not lifted. For each
+lifted member it keeps the exact bytes between the previous lifted value and this one: the comma
+or opening brace, any whitespace, the quoted name and the colon. The bytes after the last value
+complete the layout. The texts share 12 KiB, and a single text takes at most 255 bytes a member
+and 1,536 bytes in total. A null member that is not lifted belongs to the text, so an object with
+and without a null has two layouts.
+
+The scanner compares each text as a whole and parses every value anew. For texts up to 16 bytes,
+two word comparisons cover everything, overlapping when necessary. Each container remembers, for
+stdout and stderr, which layout the last line compared this way had, and the next line starts
+there. At a mismatch the scanner looks for a layout that has the members so far in common and
+continues like the line. The layouts are kept in order of their texts, so those with the same
+first members are neighbours and a binary search finds the one that fits. In this order whitespace
+and the letter `n` come after every byte that can start a lifted value. Otherwise `"ok":null,"x":`
+would sort between `"ok":` and a line with `"ok":true`, and the search would miss the layout. If
+none fits, ordinary scanning resumes at that member. This also handles escaped keys and unusual
+whitespace.
+
+After 16 lines in a row that no layout describes, the scanner searches only on every 16th line
+of that container and stream, until a line has a known layout again. It still compares each line
+with the last layout. This limits the cost of objects whose names never repeat, such as counters
+with an ID as the name.
 
 The message, severity and timestamp keys must match in order and the values must still qualify.
-After a matching prefix, ordinary field names can change. The parser checks each changed name
-against the configured roles, updates whether the names need sanitising, and rebuilds the key
-filter from the current names. If two names set the same bit, normal field selection checks for
-duplicates. On fallback the pipeline waits 64 eligible lines before learning another layout.
-During that wait the scanner can still match the leading keys shared by successive records.
-Reloading the configuration discards the layout.
+When the first member and the number of members fit a layout, ordinary field names can still
+change. The parser checks each changed name against the configured roles, updates whether the
+names need sanitising, and rebuilds the key filter from the current names. If two names set the
+same bit, normal field selection checks for duplicates.
+
+A line that no layout describes is a candidate for a new one, unless it repeats a name, exceeds
+a limit or holds a nested value that is parsed into a tree (see below). The pipeline learns from
+every 7th such line. It waits for the 67th after a line that yields no layout, for example
+because of an escaped name, and once it has to give up the least recently used layout to make
+room. Both numbers are prime, so containers that write in turns all get their layouts. Reloading
+the configuration discards them.
 
 A full match with field values of at most 255 bytes gives the line a layout ID.
 The scanner records the sum and maximum of the current decoded field lengths.
@@ -290,7 +311,10 @@ This lets a counter change width by one digit without displacing the previous
 pattern. Each pattern is tied to a layout ID and checks the whole line,
 including whitespace, punctuation, digit ranges, unescaped strings and skipped
 nulls. The parser reads levels and timestamps from the current input and checks
-the current field limits. A mismatch falls back to the ordinary JSON scanner.
+the current field limits. A mismatch falls back to the key layouts. Another
+layout takes over a pattern after 16 lines in a row, or when the pattern has gone unmatched for
+up to 128 lines.
+
 **A nested value becomes text without a tree.** The parser lifts an object or array as compact
 JSON text. When the line already holds that text, without whitespace and with no escapes other than
 `\"`, `\\`, `\b`, `\f`, `\n`, `\r` and `\t`, one pass checks the grammar and the depth, a second one
@@ -312,8 +336,8 @@ the vector scan can skip checking the high bits of the second byte. This
 can admit extra candidates. The redactor still checks each candidate
 against the full key or prefix before accepting a match.
 
-The redactor remembers whether any field name matches a rule for one verified
-JSON layout and for the four fixed Spring fields. Changing the rules clears both
+The redactor remembers whether any field name matches a rule for every verified
+JSON layout and for the four fixed Spring fields. Changing the rules clears these
 decisions. If the names are clear and all JSON values are shorter than the minimum,
 only the message needs scanning. When a verified JSON layout places all the
 values inside the original message and the names are clear, a negative scan

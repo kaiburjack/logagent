@@ -338,10 +338,9 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
             open_add(plan, &turn, r->keys[k], n, OPEN_KEY);
         }
     }
-    plan->checked_json   = 0;
+    memset(plan->checked_json, 0, sizeof(plan->checked_json));
     plan->checked_spring = false;
     plan->spring_keys    = true;
-    plan->json_keys      = true;
     if (r->shapes & REDACT_SHAPE_BEARER) {
         open_add(plan, &turn, "bearer ", 7, OPEN_CASELESS);
         open_add(plan, &turn, "basic ", 6, OPEN_CASELESS);
@@ -1686,11 +1685,10 @@ uint32_t redact_apply_line(redact_plan *plan, arena *scratch, buf *out, parsed_l
     if (pl->layout == RECORD_KEYS_JSON && pl->layout_id && !plan->unproven) {
         // The layout verifies every key. Only the decision about names
         // survives a line. Each new value is still checked by length.
-        if (plan->checked_json != pl->layout_id) {
-            plan->checked_json = pl->layout_id;
-            plan->json_keys    = masks_any_key(plan, pl);
-        }
-        names_clear = !plan->json_keys;
+        uint64_t *checked = &plan->checked_json[pl->layout_id % JSON_KEY_SETS];
+        if (*checked >> 1 != pl->layout_id)
+            *checked = pl->layout_id << 1 | masks_any_key(plan, pl);
+        names_clear = !(*checked & 1);
         if (names_clear && pl->json_longest < plan->scan_min)
             count = 0;
     } else if (pl->layout == RECORD_KEYS_SPRING && count == 4) {

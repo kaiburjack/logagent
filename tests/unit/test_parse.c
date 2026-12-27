@@ -431,6 +431,17 @@ static void test_disabled_and_oversized(void)
     CHECK(pl.matched);
     CHECK_MEM(pl.msg, pl.msg_len, "hi");
     CHECK_U64(pl.field_count, 0);
+
+    static const char again[] = "{\"msg\":\"hi\",\"user\":\"ada\"}";
+    parse_config_index(&g_cfg);
+    parse_layout layout = { 0 };
+    for (unsigned i = 0; i < 80; i++) {
+        g_cfg.lift_fields = i >= 40 && i < 60;
+        CHECK(parse_line_cached(&g_arena, &g_rendered, &g_cfg, again, strlen(again), &pl, &layout));
+        CHECK_MEM(pl.msg, pl.msg_len, "hi");
+        CHECK_U64(pl.field_count, g_cfg.lift_fields);
+    }
+    setup();
 }
 
 static void test_declining_still_resets_the_scratch(void)
@@ -483,6 +494,29 @@ static void test_custom_keys(void)
     check_field(&pl, "msg", "decoy");
 }
 
+static void check_layout_names(const parsed_line *pl)
+{
+    static struct {
+        uint64_t id;
+        size_t   len;
+        char     names[2048];
+    } seen[JSON_KEY_SETS];
+    buf names = BUF_INIT;
+    for (uint32_t i = 0; i < pl->field_count; i++) {
+        MUST_OK(buf_append(&names, pl->fields[i].key, pl->fields[i].key_len));
+        MUST_OK(buf_putc(&names, '\n'));
+    }
+    const char *text = names.p ? names.p : "";
+    unsigned    slot = pl->layout_id % JSON_KEY_SETS;
+    CHECK(names.len <= sizeof(seen[0].names));
+    if (seen[slot].id == pl->layout_id)
+        CHECK(names.len == seen[slot].len && !memcmp(text, seen[slot].names, names.len));
+    seen[slot].id  = pl->layout_id;
+    seen[slot].len = names.len;
+    memcpy(seen[slot].names, text, names.len);
+    buf_free(&names);
+}
+
 static void check_cached_n(parse_layout *layout, const char *line, size_t len)
 {
     parsed_line pl;
@@ -503,6 +537,11 @@ static void check_cached_n(parse_layout *layout, const char *line, size_t len)
         }
         CHECK_U64(pl.json_value_bytes, bytes);
         CHECK_U64(pl.json_longest, longest);
+        check_layout_names(&pl);
+    }
+    for (uint32_t i = 0; pl.json_in_message && i < pl.field_count; i++) {
+        const log_field *f = &pl.fields[i];
+        CHECK(f->val >= pl.msg && f->val + f->val_len <= pl.msg + pl.msg_len);
     }
     if (pl.keys_plain)
         for (uint32_t i = 0; i < pl.field_count; i++)
@@ -512,6 +551,24 @@ static void check_cached_n(parse_layout *layout, const char *line, size_t len)
 static void check_cached(parse_layout *layout, const char *line)
 {
     check_cached_n(layout, line, strlen(line));
+}
+
+static known_layout layout_in_use(const parse_layout *layout)
+{
+    return layout->known[layout->start];
+}
+
+static uint32_t columns_in_use(const parse_layout *layout)
+{
+    return layout->keys.set[layout->start].count;
+}
+
+static uint64_t cached_id(parse_layout *layout, const char *line)
+{
+    parsed_line pl;
+    check_cached(layout, line);
+    CHECK(parse_line_cached(&g_arena, &g_rendered, &g_cfg, line, strlen(line), &pl, layout));
+    return pl.layout_id;
 }
 
 static void test_json_positions(void)
@@ -539,16 +596,16 @@ static void test_json_positions(void)
             continue;
         memcpy(line, row, len);
         parse_layout layout = { 0 };
-        check_cached(&layout, row);
-        check_cached(&layout, row);
-        CHECK(layout.id && layout.count);
+        for (unsigned i = 0; i < 20; i++)
+            check_cached(&layout, row);
+        CHECK(layout_in_use(&layout).id && columns_in_use(&layout));
         // Restore the hot layout between changes. All strings, syntax,
         // timestamps and numbers must agree with the general scanner.
         for (size_t i = 0; i < len; i++) {
             for (size_t j = 0; j < _Countof(values); j++) {
                 parsed_line pl;
                 CHECK(parse_line_cached(&g_arena, &g_rendered, &g_cfg, row, len, &pl, &layout));
-                CHECK_U64(pl.layout_id, layout.id);
+                CHECK_U64(pl.layout_id, layout_in_use(&layout).id);
                 parse_layout changed = layout;
                 line[i] = (char)values[j];
                 check_cached_n(&changed, line, len);
@@ -567,17 +624,18 @@ static void test_skipped_null_columns(void)
         "{\"msg\": \"one\", \"task\": null, \"status\": 202, \"ok\": true, \"reason\": null}";
     parse_layout hot = { 0 };
     check_cached(&hot, row);
-    CHECK(hot.id && hot.count == 5);
-    CHECK_U64(hot.infer.count, 2);
-    CHECK_U64(hot.infer.first, 0);
-    CHECK_U64(hot.infer.end, 1);
+    CHECK(layout_in_use(&hot).id && columns_in_use(&hot) == 3);
+    CHECK(hot.keys.set[hot.start].skips_null);
+    CHECK_U64(layout_in_use(&hot).infer.count, 2);
+    CHECK_U64(layout_in_use(&hot).infer.first, 0);
+    CHECK_U64(layout_in_use(&hot).infer.end, 1);
     static const char other[] =
         "{\"msg\": \"long\", \"task\": null, \"status\": 500, \"ok\": true, \"reason\": null}";
-    for (unsigned i = 0; i < 3; i++) {
+    for (unsigned i = 0; i < 20; i++) {
         check_cached(&hot, other);
         parsed_line pl;
         CHECK(parse_line_cached(&g_arena, &g_rendered, &g_cfg, row, sizeof(row) - 1, &pl, &hot));
-        CHECK_U64(pl.layout_id, hot.id);
+        CHECK_U64(pl.layout_id, layout_in_use(&hot).id);
         CHECK_U64(pl.json_value_bytes, 7);
         CHECK_U64(pl.field_count, 2);
         check_field(&pl, "status", "202");
@@ -603,7 +661,14 @@ static void test_skipped_null_columns(void)
         check_cached(&layout, next[i]);
     }
     g_cfg.lift_nulls = true;
-    check_cached(&hot, row);
+    for (unsigned i = 0; i < 40; i++)
+        check_cached(&hot, row);
+    CHECK(layout_in_use(&hot).id && columns_in_use(&hot) == 5);
+    g_cfg.lift_nulls = false;
+    for (unsigned i = 0; i < 40; i++)
+        check_cached(&hot, row);
+    CHECK_U64(hot.keys.count, 2);
+    CHECK_U64(columns_in_use(&hot), 3);
     setup();
 }
 
@@ -614,9 +679,9 @@ static void test_json_position_limits(void)
     g_cfg.lift_nulls = true;
     const char *row = "{\"msg\":\"abc\",\"status\":202,\"worker\":\"api-22\",\"reason\":null}";
     parse_layout hot = { 0 };
-    for (unsigned i = 0; i < 4; i++)
+    for (unsigned i = 0; i < 20; i++)
         check_cached(&hot, row);
-    CHECK(hot.id && hot.count);
+    CHECK(layout_in_use(&hot).id && columns_in_use(&hot) == 4);
     // Reuse the same role mapping with different projection limits.
     // Both the position shortcut and its key-based fallback must obey them.
     json_parse_config original = g_cfg;
@@ -653,7 +718,7 @@ static void test_json_position_boundaries(void)
         memset(line + 8, 'a', len - 10);
         memcpy(line + len - 2, "\"}", 2);
         parse_layout layout = { 0 };
-        for (unsigned j = 0; j < 5; j++) {
+        for (unsigned j = 0; j < 25; j++) {
             line[len - 3] = (char)('a' + j);
             check_cached_n(&layout, line, len);
         }
@@ -680,7 +745,7 @@ static void test_verified_json_layout(void)
     static const char duplicate[] = "{\"msg\":\"one\",\"alpha\":1,\"alpha\":2}";
 
     check_cached(&layout, original);
-    uint64_t id = layout.id;
+    uint64_t id = layout_in_use(&layout).id;
     CHECK(id != 0);
     for (unsigned i = 0; i < 2; i++) {
         const char *line = i ? changed : escaped;
@@ -719,13 +784,15 @@ static void test_verified_json_layout(void)
         }
     }
 
-    check_cached(&layout, duplicate);
-    CHECK_U64(layout.count, 0);
-    layout = (parse_layout){ 0 };
+    for (unsigned i = 0; i < 100; i++)
+        CHECK_U64(cached_id(&layout, duplicate), 0);
+    CHECK_U64(layout.keys.count, 1);
+    layout.wait = 0;
     check_cached(&layout, changed);
-    CHECK(layout.id && layout.id != id);
-    CHECK(parse_line_cached(&g_arena, &g_rendered, &g_cfg, changed, strlen(changed), &pl, &layout));
-    CHECK_U64(pl.layout_id, layout.id);
+    uint64_t next = layout_in_use(&layout).id;
+    CHECK(next && next != id);
+    CHECK_U64(cached_id(&layout, changed), next);
+    CHECK_U64(cached_id(&layout, original), id);
 
     // Every fallback must forget an earlier verified identity, including
     // a failure after the scanner already matched all the key prefixes.
@@ -764,33 +831,31 @@ static void test_repeated_json_keys(void)
     for (size_t i = 0; i < _Countof(next); i++) {
         parse_layout layout = { 0 };
         check_cached(&layout, first);
-        CHECK(layout.count == 4 && layout.plain);
-        check_cached(&layout, next[i]);
-        if (i < 2)
-            CHECK_U64(layout.count, 4);
+        uint64_t id = cached_id(&layout, first);
+        CHECK(id && columns_in_use(&layout) == 4 && layout_in_use(&layout).plain);
+        for (unsigned again = 0; again < 20; again++)
+            check_cached(&layout, next[i]);
+        CHECK_U64(cached_id(&layout, first), id);
     }
 
     parse_layout layout = { 0 };
-    check_cached(&layout, first);
-    layout.roles[0] = UINT8_MAX;
-    check_cached(&layout, first);
-    CHECK(layout.count == 0 && layout.skip > 0);
-
-    layout = (parse_layout){ 0 };
-    check_cached(&layout, "{\"a\":1,\"b\":2}");
-    check_cached(&layout, "{\"a\":3,\"b\":4}");
-    check_cached(&layout, "{\"a\":3,\"a\":4}");
-    CHECK(layout.count == 0 && layout.skip > 0);
+    CHECK(cached_id(&layout, "{\"a\":1,\"b\":2}") != 0);
+    CHECK(cached_id(&layout, "{\"a\":3,\"b\":4}") != 0);
     for (unsigned i = 0; i < 100; i++)
+        CHECK_U64(cached_id(&layout, "{\"a\":3,\"a\":4}"), 0);
+    CHECK_U64(layout.keys.count, 1);
+    for (unsigned i = 0; i < 20; i++)
         check_cached(&layout, "{\"a.b\":3,\"c\":4}");
-    CHECK(layout.count == 2 && !layout.plain);
+    CHECK(columns_in_use(&layout) == 2 && !layout_in_use(&layout).plain);
+    CHECK_U64(layout.keys.count, 2);
 
     setup();
     g_cfg.message_keys[0] = "level";
     parse_config_index(&g_cfg);
     layout = (parse_layout){ 0 };
-    check_cached(&layout, "{\"level\":\"info\",\"x\":1}");
-    CHECK_U64(layout.count, 0);
+    for (unsigned i = 0; i < 100; i++)
+        CHECK_U64(cached_id(&layout, "{\"level\":\"info\",\"x\":1}"), 0);
+    CHECK_U64(layout.keys.count, 0);
     setup();
 }
 
@@ -801,69 +866,97 @@ static void test_json_prefix_fallback(void)
     for (int len = 1; len <= 32; len++) {
         char line[64];
         snprintf(line, sizeof(line), "{\"%.*s\":1}", len, "abcdefghijklmnopqrstuvwxyz012345");
-        parse_layout prefix = { 0 };
-        check_cached(&prefix, line);
-        CHECK_U64(prefix.prefix_count, 1);
-        check_cached(&prefix, line);
+        parse_layout known = { 0 };
+        check_cached(&known, line);
+        CHECK(cached_id(&known, line) != 0);
         for (int i = 0; i < len; i++) {
-            parse_layout changed = prefix;
+            parse_layout changed = known;
             char save = line[i + 2];
             line[i + 2] = 'X';
-            check_cached(&changed, line);
-            CHECK_U64(changed.prefix_count, 0);
+            CHECK_U64(cached_id(&changed, line), 0);
             line[i + 2] = save;
         }
     }
 
     static const char first[] = "{\"level\":\"info\",\"msg\":\"ok\",\"a\":1}";
-    static const char *const next[] = {
-        " \t{\"level\":\"warn\",\"msg\":\"test\",\"a\":2} \n",
-        "{\"level\": \"info\", \"msg\":\"ok\",\"a\":1}",
-        "{\"level\":\"info\",\"msg\" :\"ok\",\"a\":1}",
-        "{\"level\":\"info\",\"msg\":\"ok\",\"a\":1,\"b\":2}",
-        "{\"level\":\"info\",\"msg\":\"a\\tb\",\"a\":-1.25e-2}",
-        "{\"level\":\"info\",\"msg\":\"ok\",\"a\":[1,2],\"b\":true}",
-        "{\"level\":\"info\",\"msg\":\"ok\",\"a\":01}",
-        "{\"level\":\"info\",\"msg\":\"ok\",\"a\":}",
-        "{\"level\":\"info\",\"msg\":\"ok\" \"a\":1}",
-        "{\"level\":\"info\",\"msg\":\"ok\",\"a\":1,}",
-        "{\"level\":\"info\",\"msg\":\"unfinished",
-        "{\"level\":\"info\",\"msg\":",
-        "{\"level\":\"info\",\"msg\":\"ok\",\"a\":1",
+    static const struct { const char *line; bool known; } next[] = {
+        { " \t{\"level\":\"warn\",\"msg\":\"test\",\"a\":2} \n", true },
+        { "{\"level\": \"info\", \"msg\":\"ok\",\"a\":1}", false },
+        { "{\"level\":\"info\",\"msg\" :\"ok\",\"a\":1}", true },
+        { "{\"level\":\"info\",\"msg\":\"ok\",\"a\":1,\"b\":2}", false },
+        { "{\"level\":\"info\",\"msg\":\"a\\tb\",\"a\":-1.25e-2}", true },
+        { "{\"level\":\"info\",\"msg\":\"ok\",\"a\":[1,2],\"b\":true}", false },
+        { "{\"level\":\"info\",\"msg\":\"ok\",\"a\":01}", false },
+        { "{\"level\":\"info\",\"msg\":\"ok\",\"a\":}", false },
+        { "{\"level\":\"info\",\"msg\":\"ok\" \"a\":1}", false },
+        { "{\"level\":\"info\",\"msg\":\"ok\",\"a\":1,}", false },
+        { "{\"level\":\"info\",\"msg\":\"unfinished", false },
+        { "{\"level\":\"info\",\"msg\":", false },
+        { "{\"level\":\"info\",\"msg\":\"ok\",\"a\":1", false },
     };
     for (size_t i = 0; i < _Countof(next); i++) {
         parse_layout layout = { 0 };
         check_cached(&layout, first);
-        CHECK_U64(layout.prefix_count, 3);
-        check_cached(&layout, next[i]);
+        CHECK_U64(columns_in_use(&layout), 3);
+        parsed_line pl;
+        check_cached(&layout, next[i].line);
+        (void)parse_line_cached(&g_arena, &g_rendered, &g_cfg, next[i].line,
+                                strlen(next[i].line), &pl, &layout);
+        CHECK_U64(pl.layout_id, next[i].known ? layout_in_use(&layout).id : 0);
+        CHECK_U64(cached_id(&layout, first), layout_in_use(&layout).id);
     }
-
-    parse_layout layout = { 0 };
-    check_cached(&layout, first);
-    check_cached(&layout, "{\"level\":\"info\",\"msg\":\"ok\",\"b\":2}");
-    CHECK(layout.count == 3 && layout.skip == 0);
-    check_cached(&layout, "{\"level\":\"warn\",\"msg\":\"err\",\"level\":\"info\"}");
-    CHECK(layout.count == 0 && layout.prefix_count == 2);
-    check_cached(&layout, "{\"level\":\"warn\",\"x\":3}");
-    CHECK_U64(layout.prefix_count, 1);
-    check_cached(&layout, "{\"y\":4}");
-    CHECK_U64(layout.prefix_count, 0);
 
     static const char *const escaped[] = { "{\"a\\\"b\":1}", "{\"a\\\\b\":2}", "{\"a\\tb\":3}" };
     for (size_t i = 0; i < _Countof(escaped); i++) {
-        layout = (parse_layout){ 0 };
-        check_cached(&layout, escaped[i]);
-        CHECK_U64(layout.prefix_count, 0);
+        parse_layout layout = { 0 };
+        for (unsigned j = 0; j < 100; j++)
+            CHECK_U64(cached_id(&layout, escaped[i]), 0);
+        CHECK_U64(layout.keys.count, 0);
     }
+    setup();
+}
 
-    layout = (parse_layout){ 0 };
-    check_cached(&layout, first);
-    check_cached(&layout, "{\"level\":\"info\",\"msg\":\"ok\",\"a\":1,"
-                          "\"a1\":1,\"a2\":2,\"a3\":3,\"a4\":4,\"a5\":5,\"a6\":6,"
-                          "\"a7\":7,\"a8\":8,\"a9\":9,\"b1\":1,\"b2\":2,\"b3\":3,"
-                          "\"b4\":4,\"b5\":5,\"b6\":6,\"b7\":7,\"b8\":8,\"b9\":9,"
-                          "\"c1\":1,\"c2\":2,\"c3\":3,\"c4\":4,\"c5\":5,\"c6\":6,"
-                          "\"c7\":7,\"c8\":8,\"c9\":9,\"d1\":1,\"d2\":2,\"d3\":3}");
+static void fill_number(char *out, size_t cap, const char *with, int number)
+{
+    size_t n = 0;
+    for (; *with; with++) {
+        int added = *with == '#' ? snprintf(out + n, cap - n, "%d", number)
+                                 : snprintf(out + n, cap - n, "%c", *with);
+        CHECK(added > 0 && n + (size_t)added < cap);
+        n += (size_t)added;
+    }
+}
+
+static void test_rewritten_nested_values_have_layouts(void)
+{
+    setup();
+    parse_config_index(&g_cfg);
+    static const struct { const char *line, *nested; } rows[] = {
+        { "{\"level\": \"INFO\", \"message\": \"m#\", \"request\": {\"id\": #, \"tls\": true}, \"y\": 2}",
+          "{\"id\":#,\"tls\":true}" },
+        { "{\"level\":\"info\",\"message\":\"m#\",\"request\":{\"id\":#,\"q\":\"a\\u0026b\"},\"y\":2}",
+          "{\"id\":#,\"q\":\"a&b\"}" },
+        { "{\"level\":\"info\",\"message\":\"m#\",\"request\":[#, \"\\u00fc\\/\"],\"y\":2}",
+          "[#,\"\xc3\xbc/\"]" },
+    };
+    for (size_t r = 0; r < _Countof(rows); r++) {
+        parse_layout layout = { 0 };
+        uint64_t     id     = 0;
+        for (int i = 10; i < 60; i++) {
+            char line[160], want[64];
+            fill_number(line, sizeof(line), rows[r].line, i);
+            fill_number(want, sizeof(want), rows[r].nested, i);
+            uint64_t now = cached_id(&layout, line);
+            CHECK(i == 10 || (now && (i == 11 || now == id)));
+            id = now;
+            parsed_line pl;
+            CHECK(parse_line_cached(&g_arena, &g_rendered, &g_cfg, line, strlen(line), &pl, &layout));
+            CHECK(!pl.json_in_message && pl.field_count == 2);
+            check_field(&pl, "request", want);
+            check_field(&pl, "y", "2");
+        }
+        CHECK_U64(layout.keys.count, 1);
+    }
     setup();
 }
 
@@ -872,32 +965,420 @@ static void test_changing_json_fields(void)
     setup();
     parse_config_index(&g_cfg);
     static const char first[] = "{\"msg\":\"first\",\"x\":1,\"level\":\"info\",\"y\":2}";
-    parse_layout layout = { 0 };
-    check_cached(&layout, first);
-    check_cached(&layout, "{\"msg\":\"two\",\"user.name\":1,\"level\":\"warn\",\"y\":3}");
-    CHECK_U64(layout.count, 4);
-    check_cached(&layout, "{\"msg\":\"three\",\"a\":2,\"level\":\"err\",\"longer\":4}");
-    CHECK_U64(layout.count, 4);
-    check_cached(&layout, "{\"msg\":\"four\",\"x\":3,\"level\":\"info\",\"z\\u0031\":5}");
-    CHECK_U64(layout.count, 4);
-    check_cached(&layout, first);
-    CHECK(layout.count == 4 && layout.plain);
-
-    static const char *const fallback[] = {
-        "{\"msg\":\"dup\",\"y\":1,\"level\":\"info\",\"y\":2}",
-        "{\"msg\":\"dup\",\"a\":1,\"level\":\"info\",\"a\":2}",
-        "{\"msg\":\"time\",\"ts\":4,\"level\":\"info\",\"b\":2}",
-        "{\"msg\":\"sev\",\"severity\":\"warn\",\"level\":\"info\",\"b\":2}",
-        "{\"msg\":\"role\",\"a\":1,\"new\":\"info\",\"b\":2}",
-        "{\"msg\":\"empty\",\"\":1,\"level\":\"info\",\"y\":2}",
-        "{\"msg\":\"null\",\"a\":null,\"level\":\"info\",\"y\":2}",
-        "{\"msg\":\"object\",\"a\":{\"b\":2},\"level\":\"info\",\"y\":2}",
+    static const struct { const char *line; bool quick; } next[] = {
+        { "{\"msg\":\"two\",\"user_name\":1,\"level\":\"warn\",\"y\":3}", true },
+        { "{\"msg\":\"three\",\"a\":2,\"level\":\"err\",\"longer\":4}", true },
+        { "{\"msg\":\"four\",\"x\":3,\"level\":\"info\",\"z\\u0031\":5}", true },
+        { "{\"msg\":\"two\",\"user.name\":1,\"level\":\"warn\",\"y\":3}", false },
+        { "{\"msg\":\"five\",\"x\":3,\"level\":\"info\",\"y.z\":5}", false },
+        { "{\"msg\":\"dup\",\"y\":1,\"level\":\"info\",\"y\":2}", false },
+        { "{\"msg\":\"dup\",\"a\":1,\"level\":\"info\",\"a\":2}", false },
+        { "{\"msg\":\"dup\",\"x\":1,\"level\":\"info\",\"x\":2}", false },
+        { "{\"msg\":\"time\",\"ts\":4,\"level\":\"info\",\"b\":2}", false },
+        { "{\"msg\":\"sev\",\"severity\":\"warn\",\"level\":\"info\",\"b\":2}", false },
+        { "{\"msg\":\"role\",\"a\":1,\"new\":\"info\",\"b\":2}", false },
+        { "{\"msg\":\"empty\",\"\":1,\"level\":\"info\",\"y\":2}", false },
+        { "{\"msg\":\"empty\",\"x\":1,\"\":\"info\",\"y\":2}", false },
+        { "{\"\":null,\"msg\":\"empty\",\"x\":1,\"level\":\"info\",\"y\":2}", false },
+        { "{\"msg\":\"null\",\"a\":null,\"level\":\"info\",\"y\":2}", false },
+        { "{\"msg\":\"one bit\",\"a\":1,\"level\":\"info\",\"y\":2}", false },
+        { "{\"msg\":\"object\",\"deep\":{\"b\":2},\"level\":\"info\",\"y\":2}", true },
+        { "{\"msg\":\"object\",\"deep\":{\"b\": 2},\"level\":\"info\",\"y\":2}", true },
+        { "{\"msg\":\"object\",\"deep\":{\"b\":\"\xff\"},\"level\":\"info\",\"y\":2}", false },
     };
-    for (size_t i = 0; i < _Countof(fallback); i++) {
-        layout = (parse_layout){ 0 };
+    static const struct { int len; bool quick; } names[] = {
+        { 64, true }, { 65, false }, { 127, false }, { 128, false }, { 129, false }, { 200, false },
+    };
+    CHECK(key_bloom_bit("a", 1) == key_bloom_bit("y", 1));
+    for (size_t i = 0; i < _Countof(next) + _Countof(names); i++) {
+        char        line[320];
+        const char *text  = line;
+        bool        quick = i < _Countof(next) ? next[i].quick : names[i - _Countof(next)].quick;
+        if (i < _Countof(next))
+            text = next[i].line;
+        else
+            snprintf(line, sizeof(line), "{\"msg\":\"long\",\"n%0*d\":1,\"level\":\"info\",\"y\":2}",
+                     names[i - _Countof(next)].len - 1, 7);
+        parse_layout layout = { 0 };
         check_cached(&layout, first);
-        check_cached(&layout, fallback[i]);
-        CHECK(layout.count == 0 && layout.skip > 0);
+        for (unsigned j = 0; j < 2; j++) {
+            parsed_line pl;
+            CHECK_U64(cached_id(&layout, text), 0);
+            CHECK(parse_line_cached(&g_arena, &g_rendered, &g_cfg, text, strlen(text), &pl, &layout));
+            if (pl.layout_id || pl.keys_plain != quick)
+                test_failf(__FILE__, __LINE__, "%s: layout %d, keys plain %d, want 0, %d", text,
+                           pl.layout_id != 0, pl.keys_plain, quick);
+        }
+        CHECK(layout.keys.count == 1 && columns_in_use(&layout) == 4 && layout_in_use(&layout).plain);
+        for (unsigned j = 0; j < 80; j++)
+            check_cached(&layout, text);
+        CHECK(cached_id(&layout, first) != 0);
+    }
+    setup();
+}
+
+static void test_long_values_in_repeated_lines(void)
+{
+    setup();
+    parse_config_index(&g_cfg);
+    static const int widths[] = { 254, 255, 256, 257, 300, 512, 900 };
+    for (size_t k = 0; k < _Countof(widths); k++) {
+        parse_layout layout = { 0 };
+        for (unsigned i = 0; i < 40; i++) {
+            char line[1024];
+            snprintf(line, sizeof(line), "{\"level\":\"info\",\"msg\":\"m%02u\",\"body\":\"%0*u\"}", i,
+                     widths[k], i);
+            CHECK((cached_id(&layout, line) != 0) == (widths[k] <= UINT8_MAX));
+        }
+    }
+    setup();
+}
+
+static void test_more_members_than_columns(void)
+{
+    setup();
+    parse_config_index(&g_cfg);
+    static const unsigned known[] = { 1, 2, 30, 31 };
+    for (size_t k = 0; k < _Countof(known); k++) {
+        parse_layout layout = { 0 };
+        for (unsigned members = known[k]; members <= 70; members++) {
+            buf line = BUF_INIT;
+            for (unsigned i = 0; i < members; i++)
+                MUST_OK(buf_printf(&line, "%c\"f%u\":%u", i ? ',' : '{', i, i * 7));
+            MUST_OK(buf_puts(&line, "}"));
+            MUST_OK(buf_putc(&line, '\0'));
+            layout.unknown = 0;
+            layout.wait    = members == known[k] ? 0 : 255;
+            check_cached(&layout, line.p);
+            CHECK_U64(layout.keys.count, 1);
+            buf_free(&line);
+        }
+    }
+    for (unsigned nulls = 0; nulls <= JSON_KEY_COLUMNS; nulls++) {
+        for (unsigned members = JSON_KEY_COLUMNS - 1; members <= JSON_KEY_COLUMNS + 2; members++) {
+            buf          line   = BUF_INIT;
+            parse_layout layout = { 0 };
+            size_t       skipped = 0;
+            for (unsigned i = 0; i < members; i++) {
+                MUST_OK(buf_printf(&line, i < nulls ? "%c\"n%u\":null" : "%c\"f%u\":1", i ? ',' : '{', i));
+                if (i < nulls)
+                    skipped = line.len;
+            }
+            MUST_OK(buf_puts(&line, "}"));
+            MUST_OK(buf_putc(&line, '\0'));
+            bool fits = nulls < members && members <= JSON_KEY_COLUMNS && skipped + 7 <= UINT8_MAX;
+            CHECK((cached_id(&layout, line.p) != 0) == fits);
+            buf_free(&line);
+        }
+    }
+    setup();
+}
+
+static void make_layout_line(char *line, size_t cap, unsigned layout, unsigned value)
+{
+    static const char *const levels[] = { "info", "warn", "error" };
+    const char *level = levels[value % _Countof(levels)];
+    unsigned    id = value * 7919 % 100000, name = layout / 5;
+    switch (layout % 5) {
+    case 0:
+        snprintf(line, cap, "{\"level\":\"%s\",\"msg\":\"m%u\",\"f%u\":%u}", level, id, name, value);
+        break;
+    case 1:
+        snprintf(line, cap, "{\"level\": \"%s\", \"msg\": \"m%u\", \"f%u\": %u}", level, id, name,
+                 value);
+        break;
+    case 2:
+        snprintf(line, cap, "{\"level\":\"%s\",\"id\":%u,\"f%u\":\"v%u\",\"ok\":true}", level, id,
+                 name, value);
+        break;
+    case 3:
+        snprintf(line, cap, "{\"level\":\"%s\",\"id\":%u,\"gone\":null,\"f%u\":%u}\n", level, id,
+                 name, value);
+        break;
+    default:
+        snprintf(line, cap, "{\"severity\":\"%s\",\"a.b\":%u,\"f%u\":[%u,{}],\"none\":null}", level,
+                 id, name, value);
+    }
+}
+
+static void test_many_json_layouts(void)
+{
+    setup();
+    parse_config_index(&g_cfg);
+    static const unsigned kinds[] = { 1, 2, 5, 16, JSON_KEY_SETS, JSON_KEY_SETS + 1, 200 };
+    for (size_t k = 0; k < _Countof(kinds); k++) {
+        parse_layout layout = { 0 };
+        uint64_t     ids[JSON_KEY_SETS] = { 0 };
+        char         line[128];
+        unsigned     total = kinds[k];
+        for (unsigned round = 0; round < 40; round++) {
+            for (unsigned i = 0; i < total; i++) {
+                make_layout_line(line, sizeof(line), i, round * total + i);
+                if (round < 8)
+                    layout.wait = 0;
+                if (total > JSON_KEY_SETS) {
+                    check_cached(&layout, line);
+                    continue;
+                }
+                uint64_t id = cached_id(&layout, line);
+                CHECK(id != 0 && (!round || id == ids[i]));
+                ids[i] = id;
+                CHECK_U64(layout.known[id % JSON_KEY_SETS].id, id);
+            }
+        }
+        CHECK_U64(layout.keys.count, total < JSON_KEY_SETS ? total : JSON_KEY_SETS);
+        for (unsigned i = 0; i < total && total <= JSON_KEY_SETS; i++)
+            for (unsigned j = 0; j < i; j++)
+                CHECK(ids[i] != ids[j]);
+    }
+    setup();
+}
+
+static void check_least_recent_layout_goes(uint32_t clock)
+{
+    setup();
+    parse_config_index(&g_cfg);
+    parse_layout layout = { .clock = clock };
+    char         line[128];
+    uint64_t     ids[JSON_KEY_SETS];
+    for (unsigned i = 0; i < JSON_KEY_SETS; i++) {
+        layout.wait = 0;
+        make_layout_line(line, sizeof(line), i, i);
+        ids[i] = cached_id(&layout, line);
+    }
+    CHECK_U64(layout.wait, 6);
+    for (unsigned i = JSON_KEY_SETS; i-- > 0;) {
+        make_layout_line(line, sizeof(line), i, i + 3);
+        CHECK_U64(cached_id(&layout, line), ids[i]);
+    }
+    make_layout_line(line, sizeof(line), JSON_KEY_SETS - 1, 1);
+    for (unsigned i = 0; i < 40; i++)
+        CHECK_U64(cached_id(&layout, line), ids[JSON_KEY_SETS - 1]);
+    for (unsigned i = 0; i < JSON_KEY_SETS - 3; i++) {
+        layout.wait = 0;
+        make_layout_line(line, sizeof(line), JSON_KEY_SETS + i, i);
+        CHECK(cached_id(&layout, line) != 0);
+        CHECK_U64(layout.wait, 66);
+        make_layout_line(line, sizeof(line), JSON_KEY_SETS - 1, 1);
+        CHECK_U64(cached_id(&layout, line), ids[JSON_KEY_SETS - 1]);
+    }
+    CHECK_U64(layout.keys.count, JSON_KEY_SETS);
+    for (unsigned i = 0; i < JSON_KEY_SETS; i++) {
+        layout.wait    = 66;
+        layout.unknown = 0;
+        make_layout_line(line, sizeof(line), i, i + 5);
+        uint64_t id = cached_id(&layout, line);
+        CHECK_U64(id, i < 2 || i + 1 == JSON_KEY_SETS ? ids[i] : 0);
+    }
+
+    char often[128];
+    make_layout_line(often, sizeof(often), JSON_KEY_SETS - 1, 1);
+    for (unsigned i = 0; i < 40; i++)
+        check_cached(&layout, often);
+    for (unsigned i = 0; i < 3 * JSON_KEY_SETS; i++) {
+        layout.wait = 0;
+        snprintf(line, sizeof(line), "{\"new%u\":%u,\"text\":\"%070u\"}", i, i, i);
+        CHECK(cached_id(&layout, line) != 0);
+        parsed_line pl;
+        CHECK(parse_line_cached(&g_arena, &g_rendered, &g_cfg, often, strlen(often), &pl, &layout));
+        CHECK(pl.json_in_message && pl.layout_id == ids[JSON_KEY_SETS - 1]);
+    }
+    CHECK(layout.clock - clock < UINT32_MAX / 2 && (layout.clock < clock) == (clock != 0));
+    setup();
+}
+
+static void test_least_recent_layout_goes(void)
+{
+    check_least_recent_layout_goes(0);
+    for (uint32_t before = 1; before <= 2 * JSON_KEY_SETS; before += 21)
+        check_least_recent_layout_goes(UINT32_MAX - before);
+}
+
+static void test_search_stops_and_resumes(void)
+{
+    setup();
+    parse_config_index(&g_cfg);
+    static const char here[]  = "{\"level\":\"info\",\"msg\":\"m\",\"a\":1}";
+    static const char other[] = "{\"b\":1,\"c\":2}";
+    static_assert(sizeof(other) <= sizeof(lanes16));
+    static const char *const strange[][2] = {
+        { "{\"level\":\"info\",\"msg\":\"m\",\"x", "\":1,\"y\":2}" },
+        { "{\"level\":\"info\",\"msg\":\"m\",\"x", "\":1}" },
+        { "{\"x", "\":1,\"level\":\"info\",\"msg\":\"m\"}" },
+        { "{\"x", "\":1," },
+    };
+    parsed_line pl;
+    for (size_t kind = 0; kind < _Countof(strange) + 1; kind++) {
+        parse_layout layout = { 0 };
+        uint64_t     want   = cached_id(&layout, other);
+        layout.wait         = 0;
+        uint64_t id         = cached_id(&layout, here);
+        uint8_t  slot       = layout.start;
+        CHECK(id && want && id != want && !layout.unknown);
+        layout.wait = 255;
+
+        char wide[1024];
+        int  n = snprintf(wide, sizeof(wide), "{\"level\":\"info\"");
+        for (unsigned i = 0; i < JSON_KEY_COLUMNS + 1; i++)
+            n += snprintf(wide + n, sizeof(wide) - (size_t)n, ",\"f%u\":%u", i, i);
+        snprintf(wide + n, sizeof(wide) - (size_t)n, "}");
+        for (unsigned i = 1; i < 70; i++) {
+            char line[128];
+            if (kind)
+                snprintf(line, sizeof(line), "%s%u%s", strange[kind - 1][0], i, strange[kind - 1][1]);
+            const char *text = kind ? line : wide;
+            (void)parse_line_cached(&g_arena, &g_rendered, &g_cfg, text, strlen(text), &pl, &layout);
+            unsigned count = i < 32 ? i : 16 + i % 16;
+            CHECK_U64(layout.unknown, count);
+            CHECK_U64(layout.start, slot);
+
+            parse_layout next = layout;
+            CHECK_U64(cached_id(&next, here), id);
+            CHECK(!next.unknown);
+            next = layout;
+            CHECK(parse_line_cached(&g_arena, &g_rendered, &g_cfg, other, strlen(other), &pl, &next));
+            CHECK_U64(pl.layout_id, count <= 16 ? want : 0);
+            CHECK_U64(next.unknown, count <= 16 ? 0 : count == 31 ? 16 : count + 1);
+        }
+
+        layout.unknown = 20;
+        layout.wait    = 0;
+        CHECK(parse_line_cached(&g_arena, &g_rendered, &g_cfg, other, strlen(other), &pl, &layout));
+        CHECK_U64(pl.layout_id, 0);
+        CHECK(!layout.unknown && layout.keys.count == 2 && layout_in_use(&layout).id == want);
+        CHECK_U64(cached_id(&layout, other), want);
+
+        layout.unknown = 20;
+        layout.wait    = 0;
+        CHECK(parse_line_cached(&g_arena, &g_rendered, &g_cfg, "{\"new\":1}", 9, &pl, &layout));
+        CHECK(layout.unknown == 21 && layout.keys.count == 3);
+
+        for (unsigned i = 0; i < 40; i++)
+            check_cached(&layout, here);
+        layout.unknown = 20;
+        CHECK(parse_line_cached(&g_arena, &g_rendered, &g_cfg, here, strlen(here), &pl, &layout));
+        CHECK(!layout.unknown && pl.layout_id == id);
+    }
+    setup();
+}
+
+static void test_roles_in_every_column(void)
+{
+    setup();
+    parse_config_index(&g_cfg);
+    static const char *const roles[] = { "\"msg\":\"m\"", "\"level\":\"warn\"", "\"ts\":1755766800" };
+    for (unsigned at = 0; at + _Countof(roles) <= JSON_KEY_COLUMNS; at++) {
+        buf          line   = BUF_INIT;
+        parse_layout layout = { 0 };
+        for (unsigned i = 0; i < JSON_KEY_COLUMNS; i++) {
+            MUST_OK(buf_putc(&line, i ? ',' : '{'));
+            if (i >= at && i < at + _Countof(roles))
+                MUST_OK(buf_puts(&line, roles[i - at]));
+            else
+                MUST_OK(buf_printf(&line, "\"f%u\":%u", i, i));
+        }
+        MUST_OK(buf_puts(&line, "}"));
+        MUST_OK(buf_putc(&line, '\0'));
+        for (unsigned i = 0; i < 20; i++)
+            check_cached(&layout, line.p);
+        CHECK(cached_id(&layout, line.p) != 0);
+        CHECK_U64(columns_in_use(&layout), JSON_KEY_COLUMNS);
+        buf_free(&line);
+    }
+    setup();
+}
+
+static void test_wide_json_layouts(void)
+{
+    setup();
+    parse_config_index(&g_cfg);
+    parse_layout layout = { 0 };
+    uint64_t     first  = 0;
+    for (unsigned kind = 0; kind < 40; kind++) {
+        buf line = BUF_INIT;
+        MUST_OK(buf_puts(&line, "{\"msg\":\"x\""));
+        for (unsigned i = 0; i < 20; i++)
+            MUST_OK(buf_printf(&line, ",\"%c%u_%0*u\":%u", 'a' + (int)(kind % 26), kind, 40, i, i));
+        MUST_OK(buf_puts(&line, "}"));
+        MUST_OK(buf_putc(&line, '\0'));
+        layout.wait = 0;
+        uint64_t id = cached_id(&layout, line.p);
+        CHECK(id != 0);
+        if (!kind)
+            first = id;
+        size_t bytes = layout.keys.set[layout.start].bytes;
+        CHECK(bytes > 1000 && layout.keys.used <= JSON_KEY_TEXT);
+        CHECK(layout.keys.count == kind + 1 || layout.keys.used + bytes + 40 > JSON_KEY_TEXT);
+        if (kind == 39)
+            for (unsigned i = 0; i < JSON_KEY_SETS; i++)
+                CHECK(layout.known[i].id != first);
+        buf_free(&line);
+    }
+
+    static const struct { unsigned fields, name; bool fits; uint8_t wait; } sizes[] = {
+        { JSON_KEY_COLUMNS, 3, true, 6 }, { JSON_KEY_COLUMNS + 1, 3, false, 0 }, { 1, 60, true, 6 },
+        { 1, 64, true, 6 }, { 24, 60, false, 64 }, { 20, 60, true, 6 },
+    };
+    for (size_t k = 0; k < _Countof(sizes); k++) {
+        buf line = BUF_INIT;
+        for (unsigned i = 0; i < sizes[k].fields; i++)
+            MUST_OK(buf_printf(&line, "%c\"%0*u\":%u", i ? ',' : '{', (int)sizes[k].name, i, i));
+        MUST_OK(buf_puts(&line, "}"));
+        MUST_OK(buf_putc(&line, '\0'));
+        layout = (parse_layout){ 0 };
+        check_cached(&layout, line.p);
+        CHECK((cached_id(&layout, line.p) != 0) == sizes[k].fits);
+        CHECK_U64(layout.keys.count, sizes[k].fits);
+        CHECK_U64(layout.wait, sizes[k].wait);
+        buf_free(&line);
+    }
+    setup();
+}
+
+static void test_random_json_layouts(void)
+{
+    static const char *const names[] = { "msg", "level", "ts", "a", "b", "user_id", "a.b", "status",
+                                         "time", "message", "request_duration", "", "x\\u0041" };
+    static const char *const values[] = { "1", "\"x\"", "null", "true", "-2.5e3", "\"a\\nb\"", "{}",
+                                          "{\"k\":[1, 2]}", "\"info\"", "1755766800", "0", "404",
+                                          "\"2026-01-02T03:04:05Z\"", "01" };
+    static const char *const spaces[] = { "", "", "", " ", "\t " };
+    uint32_t random = 7;
+    for (unsigned nulls = 0; nulls < 2; nulls++) {
+        setup();
+        g_cfg.lift_nulls = nulls;
+        parse_config_index(&g_cfg);
+        parse_layout layout = { 0 };
+        static char  lines[96][2560];
+        for (unsigned step = 0; step < 60000; step++) {
+            random         = random * 1664525 + 1013904223;
+            char    *line  = lines[(random >> 8) % _Countof(lines)];
+            uint32_t bits  = random * 2654435761u;
+            if (step < _Countof(lines) || !(bits >> 27)) {
+                size_t   n      = 0;
+                bool     wide   = !((bits >> 12) % 8);
+                unsigned fields = 1 + (bits >> 4) % (wide ? 70 : 6), spaced = (bits >> 9) % 5;
+                line            = step < _Countof(lines) ? lines[step] : line;
+                for (unsigned i = 0; i < fields; i++) {
+                    random = random * 1664525 + 1013904223;
+                    char        other[8];
+                    const char *name = names[(random >> 8) % _Countof(names)];
+                    if (wide && (random >> 13) % 8) {
+                        snprintf(other, sizeof(other), "n%u", (random >> 16) % 300);
+                        name = other;
+                    }
+                    n += (size_t)snprintf(line + n, sizeof(lines[0]) - n, "%c%s\"%s\":%s%s",
+                                          i ? ',' : '{', spaces[spaced], name, spaces[spaced],
+                                          values[(random >> 20) % _Countof(values)]);
+                }
+                CHECK(n + 2 < sizeof(lines[0]));
+                snprintf(line + n, sizeof(lines[0]) - n, "%s", bits & 1 ? "}" : "}\n");
+            }
+            if (bits >> 30 == 1)
+                layout.start = (uint8_t)(bits % JSON_KEY_SETS);
+            check_cached(&layout, line);
+        }
+        CHECK_U64(layout.keys.count, JSON_KEY_SETS);
     }
     setup();
 }
@@ -1228,6 +1709,12 @@ void suite_parse(void)
 {
     arena_init(&g_arena, 16 * 1024);
 
+    test_run("parse/many-json-layouts", test_many_json_layouts);
+    test_run("parse/least-recent-layout-goes", test_least_recent_layout_goes);
+    test_run("parse/search-stops-and-resumes", test_search_stops_and_resumes);
+    test_run("parse/roles-in-every-column", test_roles_in_every_column);
+    test_run("parse/wide-json-layouts", test_wide_json_layouts);
+    test_run("parse/random-json-layouts", test_random_json_layouts);
     test_run("parse/verified-json-layout", test_verified_json_layout);
     test_run("parse/json-positions", test_json_positions);
     test_run("parse/skipped-null-columns", test_skipped_null_columns);
@@ -1256,7 +1743,10 @@ void suite_parse(void)
     test_run("parse/indexed-config-agrees", test_indexed_config_agrees);
     test_run("parse/repeated-json-keys", test_repeated_json_keys);
     test_run("parse/json-prefix-fallback", test_json_prefix_fallback);
+    test_run("parse/rewritten-nested-values-have-layouts", test_rewritten_nested_values_have_layouts);
     test_run("parse/changing-json-fields", test_changing_json_fields);
+    test_run("parse/long-values-in-repeated-lines", test_long_values_in_repeated_lines);
+    test_run("parse/more-members-than-columns", test_more_members_than_columns);
     test_run("parse/golden", test_golden);
     test_run("parse/key-candidates-by-prefix", test_key_candidates_by_prefix);
     test_run("parse/empty-candidate-matches-nothing", test_empty_candidate_matches_nothing);

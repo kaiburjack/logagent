@@ -718,6 +718,53 @@ static void test_spring_shares_with_json_queued(void)
     CHECK_U64(record_live_bytes(), before);
 }
 
+static void test_layouts_of_each_stream(void)
+{
+    rig r;
+    if (!rig_up(&r, "sinks: [{name: a, type: loki, url: 'http://loki:3100/loki/api/v1/push'}]\n"
+                    "routes: [{match: {}, sinks: [a]}]\n", nullptr))
+        return;
+    sink a = { 0 };
+    CHECK(sink_init(&a, "a", &keeps, 256, 1u << 20));
+    sink *sinks[] = { &a };
+    pipeline_configure(r.pipe, r.cfg, sinks, 1);
+    source *src[] = { source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 256),
+                      source_new("/var/log/pods/prod_web_uid/app/0.log", 1, 8, 256) };
+    CHECK(src[0] && src[1]);
+    for (unsigned i = 0; src[0] && src[1] && i < 160; i++) {
+        unsigned which = i % 4;
+        char     line[128];
+        if (which == 3)
+            snprintf(line, sizeof(line), "{\"n\":1,\"key%u\":%u,\"msg\":\"m\"}", i, i);
+        else
+            snprintf(line, sizeof(line), "{\"n\":1,\"%c\":%u}", (int)('a' + which), i);
+        CHECK(which == 3 || strlen(line) < sizeof(lanes16));
+        if (i >= 120 && which < 3)
+            src[which / 2]->json_unknown[which % 2] = 20;
+        entry e = { .src          = src[which / 2],
+                    .stream       = which % 2 ? LOG_STREAM_STDERR : LOG_STREAM_STDOUT,
+                    .ts_ns        = 1,
+                    .start_offset = 10 * i,
+                    .end_offset   = 10 * i + 10,
+                    .safe_end     = 10 * i + 10,
+                    .msg          = line,
+                    .msg_len      = strlen(line),
+                    .line_count   = 1 };
+        CHECK(pipeline_emit(r.pipe, &e));
+        CHECK_U64(src[1]->json_unknown[1], i / 4 < 31 ? (i + 1) / 4 : 16 + (i + 1) / 4 % 16);
+        if (i >= 120)
+            CHECK(!src[0]->json_unknown[0] && !src[0]->json_unknown[1] && !src[1]->json_unknown[0]);
+    }
+    if (src[0] && src[1]) {
+        const uint8_t *one = src[0]->json_layout, *two = src[1]->json_layout;
+        CHECK(one[0] != one[1] && one[0] != two[0] && one[1] != two[0]);
+    }
+    rig_down(&r);
+    source_release(src[0]);
+    source_release(src[1]);
+    sink_destroy(&a);
+}
+
 static void test_json_shares_any_names(void)
 {
     rig r;
@@ -2269,6 +2316,7 @@ void suite_matching(void)
     arena_init(&g_arena, 32 * 1024);
     test_run("matching/json-severity-after-layout-change", test_json_severity_after_layout_change);
     test_run("matching/logfmt-severity-after-layout-change", test_logfmt_severity_after_layout_change);
+    test_run("matching/layouts-of-each-stream", test_layouts_of_each_stream);
     test_run("matching/json-shares-any-names", test_json_shares_any_names);
     test_run("matching/json-fields-survive-changes", test_json_fields_survive_changes);
     test_run("matching/raw-json-field-spans", test_raw_json_field_spans);

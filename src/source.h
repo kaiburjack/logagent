@@ -196,6 +196,8 @@ struct source {
     multiline_panic join_panic;
 
     uint8_t text_memo[2];
+    uint8_t json_layout[2];
+    uint8_t json_unknown[2];
     uint16_t format_hint[2];
     uint32_t format_generation;
     uint32_t format_selector;

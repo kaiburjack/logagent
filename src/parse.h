@@ -52,7 +52,6 @@ static inline field_mask field_mask_without(field_mask a, field_mask b)
 
 enum {
     PARSE_ROLE_FIELD, PARSE_ROLE_MESSAGE, PARSE_ROLE_TIME, PARSE_ROLE_SEVERITY,
-    PARSE_ROLE_SKIPPED_NULL,
 };
 static constexpr uint8_t PARSE_SLOT_WALK = 0xff;
 
@@ -182,24 +181,29 @@ static inline log_severity http_status_severity(char first)
 bool parse_line(arena *scratch, buf *rendered, const json_parse_config *cfg, const char *line,
                 size_t len, parsed_line *out);
 
-static constexpr uint32_t PARSE_LAYOUT_MAX = 32;
+typedef struct {
+    uint64_t       id;
+    uint64_t       key_bloom;
+    uint64_t       roles;
+    uint32_t       used;
+    bool           plain;
+    severity_range infer;
+} known_layout;
 
 typedef struct {
-    uint64_t        key_bloom;
-    uint64_t        id;
-    uint64_t        before_last;
-    uint32_t        count;
-    uint8_t         prefix_count;
-    uint8_t         skip;
-    bool            plain;
-    severity_range  infer;
-    uint8_t         roles[PARSE_LAYOUT_MAX];
-    json_key_prefix columns[PARSE_LAYOUT_MAX];
+    uint32_t      clock;
+    uint8_t       start;
+    uint8_t       last;
+    uint8_t       run;
+    uint8_t       wait;
+    uint8_t       unknown;
+    known_layout  known[JSON_KEY_SETS];
+    json_key_sets keys;
 } parse_layout;
 
 // A layout belongs to one indexed role mapping. Clear it when changing
 // the keys or their roles. Projection limits may vary on each call.
 bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *cfg,
-                       const char *line, size_t len, parsed_line *out, parse_layout *layout);
+                       const char *line, size_t len, parsed_line *out, parse_layout *layouts);
 
 #endif

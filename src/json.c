@@ -1115,20 +1115,142 @@ malformed:
     return -1;
 }
 
-bool json_key_prefix_init(json_key_prefix *prefix, const char *key, size_t len, bool first)
+static bool draft_append(json_key_draft *draft, const char *text, size_t width, size_t key_at,
+                         size_t key_len)
 {
-    if (!len || len > sizeof(prefix->text) - 4)
+    if (width > UINT8_MAX || key_len > width ||
+        width + JSON_COLUMN_HEAD > sizeof(draft->text) - draft->bytes)
         return false;
-    for (size_t i = 0; i < len; i++)
-        if ((unsigned char)key[i] < 0x20 || key[i] == '"' || key[i] == '\\')
-            return false;
-    prefix->len     = (uint8_t)len;
-    prefix->text[0] = first ? '{' : ',';
-    prefix->text[1] = '"';
-    mem_copy(prefix->text + 2, key, len);
-    prefix->text[len + 2] = '"';
-    prefix->text[len + 3] = ':';
+    char *p = draft->text + draft->bytes;
+    p[0]    = (char)width;
+    p[1]    = (char)key_at;
+    p[2]    = (char)key_len;
+    mem_copy(p + JSON_COLUMN_HEAD, text, width);
+    draft->bytes = (uint16_t)(draft->bytes + JSON_COLUMN_HEAD + width);
     return true;
+}
+
+bool json_draft_column(json_key_draft *draft, const char *text, size_t width, size_t key_at,
+                       size_t key_len)
+{
+    if (draft->count == JSON_KEY_COLUMNS || width < sizeof(uint32_t) ||
+        !draft_append(draft, text, width, key_at, key_len))
+        return false;
+    draft->count++;
+    return true;
+}
+
+bool json_draft_end(json_key_draft *draft, const char *text, size_t width)
+{
+    return draft->count && draft_append(draft, text, width, 0, 0);
+}
+
+static const char *ordered_text(const json_key_sets *keys, unsigned at)
+{
+    return keys->text + keys->set[keys->order[at]].at;
+}
+
+static int byte_order(char c)
+{
+    unsigned char byte = (unsigned char)c;
+    return byte <= ' ' ? 512 - byte : byte == 'n' ? 256 : byte;
+}
+
+static int text_order(const char *a, size_t a_len, const char *b, size_t b_len)
+{
+    size_t least = a_len < b_len ? a_len : b_len;
+    size_t same  = mem_same(a, b, least);
+    if (same < least)
+        return byte_order(a[same]) - byte_order(b[same]);
+    return (a_len > b_len) - (a_len < b_len);
+}
+
+static int set_order(const char *a, const char *b)
+{
+    for (;; a = json_column_next(a), b = json_column_next(b)) {
+        int order = text_order(a + JSON_COLUMN_HEAD, (uint8_t)a[0], b + JSON_COLUMN_HEAD,
+                               (uint8_t)b[0]);
+        if (order || !a[1])
+            return order;
+    }
+}
+
+static void join_sets(json_key_sets *keys, unsigned at)
+{
+    uint64_t    bit  = UINT64_C(1) << at;
+    const char *b    = ordered_text(keys, at);
+    const char *a    = at ? ordered_text(keys, at - 1) : b;
+    bool        same = at > 0;
+    for (unsigned n = 0; n < JSON_KEY_COLUMNS; n++) {
+        same = same && a[1] && *a == *b && mem_eq(a, b, JSON_COLUMN_HEAD + (uint8_t)*a);
+        keys->joined[n] = (keys->joined[n] & ~bit) | (same ? bit : 0);
+        if (same) {
+            a = json_column_next(a);
+            b = json_column_next(b);
+        }
+    }
+}
+
+static void rank_sets(json_key_sets *keys, unsigned at)
+{
+    for (; at < keys->count; at++)
+        keys->rank[keys->order[at]] = (uint8_t)at;
+}
+
+int json_keys_put(json_key_sets *keys, const json_key_draft *draft)
+{
+    unsigned slot = 0, at = 0, end = keys->count;
+    while (at < end) {
+        unsigned mid = (at + end) / 2;
+        if (set_order(ordered_text(keys, mid), draft->text) < 0)
+            at = mid + 1;
+        else
+            end = mid;
+    }
+    if (at < keys->count && set_order(ordered_text(keys, at), draft->text) == 0)
+        return keys->order[at];
+    if (keys->count == JSON_KEY_SETS || draft->bytes > JSON_KEY_TEXT - keys->used)
+        return -1;
+    while (keys->set[slot].count)
+        slot++;
+    memcpy(keys->text + keys->used, draft->text, draft->bytes);
+    keys->set[slot] = (json_key_set){ .at = keys->used, .bytes = draft->bytes,
+                                      .count = draft->count, .skips_null = draft->skips_null };
+    keys->used      = (uint16_t)(keys->used + draft->bytes);
+
+    uint64_t below = (UINT64_C(1) << at) - 1;
+    for (unsigned n = 0; n < JSON_KEY_COLUMNS; n++)
+        keys->joined[n] = (keys->joined[n] & below) | (keys->joined[n] & ~below) << 1;
+    mem_shift_up((char *)keys->order + at, keys->count - at, 1);
+    keys->order[at] = (uint8_t)slot;
+    keys->count++;
+    join_sets(keys, at);
+    if (at + 1 < keys->count)
+        join_sets(keys, at + 1);
+    rank_sets(keys, at);
+    return (int)slot;
+}
+
+void json_keys_drop(json_key_sets *keys, unsigned slot)
+{
+    json_key_set gone = keys->set[slot];
+    size_t       end  = (size_t)gone.at + gone.bytes;
+    unsigned     at   = keys->rank[slot];
+    mem_shift_down(keys->text + end, keys->used - end, gone.bytes);
+    keys->used = (uint16_t)(keys->used - gone.bytes);
+    for (unsigned i = 0; i < JSON_KEY_SETS; i++)
+        if (keys->set[i].at > gone.at)
+            keys->set[i].at = (uint16_t)(keys->set[i].at - gone.bytes);
+    keys->set[slot] = (json_key_set){ 0 };
+
+    uint64_t below = (UINT64_C(1) << at) - 1;
+    for (unsigned n = 0; n < JSON_KEY_COLUMNS; n++)
+        keys->joined[n] = (keys->joined[n] & below) | (keys->joined[n] >> 1 & ~below);
+    keys->count--;
+    mem_shift_down((char *)keys->order + at + 1, keys->count - at, 1);
+    if (at < keys->count)
+        join_sets(keys, at);
+    rank_sets(keys, at);
 }
 
 static inline bool prefix_matches(const char *a, const char *b, size_t width)
@@ -1140,46 +1262,152 @@ static inline bool prefix_matches(const char *a, const char *b, size_t width)
     return mem_eq(a, b, width);
 }
 
-int json_scan_prefixed(json_scan *sc, json_scan_member *restrict out, uint32_t max, uint32_t *count,
-                       const json_key_prefix *prefixes, uint32_t expected, uint32_t *matched)
+static inline bool end_matches(const char *end, const char *s, size_t left)
 {
-    *matched = 0;
-    if (!sc->open || !sc->first || !expected || expected >= max)
-        return json_scan_batch(sc, out, max, count);
+    return left == (uint8_t)end[0] && mem_eq(end + JSON_COLUMN_HEAD, s, left);
+}
 
-    const char  *s  = sc->s;
-    size_t       i  = sc->i - 1;
-    uint32_t     n  = 0;
-    json_special sp = sc->special;
-    for (; n < expected; n++) {
-        const json_key_prefix *prefix = &prefixes[n];
-        size_t                 width  = (size_t)prefix->len + 4;
-        if (sc->len - i <= width || !prefix_matches(prefix->text, s + i, width) ||
-            (unsigned char)s[i + width] <= ' ')
-            break;
-        out[n].key     = s + i + 2;
-        out[n].key_len = prefix->len;
-        if (!scan_value_at(sc, &sp, i + width, &out[n].val, &i)) {
-            sc->open = false;
-            *count   = n;
-            return -1;
-        }
-    }
+static inline size_t equal_bytes(uint64_t diff)
+{
+    if (!diff)
+        return sizeof(diff);
+    bool little = __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__;
+    return (size_t)(little ? __builtin_ctzll(diff) : __builtin_clzll(diff)) >> 3;
+}
+
+[[gnu::noinline]] static bool other_set(const json_key_sets *keys, uint8_t *slot, uint32_t n,
+                                        size_t offset, const char *s, size_t left, bool nulls)
+{
+    unsigned low = 0, high = keys->count;
     if (n) {
-        *matched    = n;
-        sc->first   = false;
-        sc->i       = i;
-        sc->special = sp;
-        if (n == expected && sc->len - i == 1 && s[i] == '}') {
-            sc->open = false;
-            sc->i++;
-            *count = n;
-            return 0;
-        }
+        unsigned rank  = keys->rank[*slot];
+        uint64_t apart = ~keys->joined[n - 1], above = apart >> rank >> 1;
+        low = rank - (unsigned)__builtin_clzll(apart << (63 - rank));
+        if (above)
+            high = rank + 1 + (unsigned)__builtin_ctzll(above);
     }
-    int rc = json_scan_batch(sc, out + n, max - n, count);
+    char head[sizeof(uint64_t)] = { 0 };
+    mem_copy(head, s, left < sizeof(head) ? left : sizeof(head));
+    while (low < high) {
+        unsigned            mid   = (low + high) / 2;
+        const json_key_set *set   = &keys->set[keys->order[mid]];
+        const char         *item  = keys->text + set->at + offset;
+        const char         *text  = item + JSON_COLUMN_HEAD;
+        size_t              width = (uint8_t)item[0], least = width < left ? width : left;
+        size_t              same  = equal_bytes(load_u64(text) ^ load_u64(head));
+        if (same == sizeof(head) && least > same)
+            same += mem_same(text + same, s + same, least - same);
+        int order = same < least ? byte_order(text[same]) - byte_order(s[same]) : width > left;
+        if (!order) {
+            unsigned char next = width < left ? (unsigned char)s[width] : 0;
+            if (item[1] ? next > ' ' && (next != 'n' || nulls) : width == left) {
+                if (nulls && set->skips_null)
+                    return false;
+                *slot = keys->order[mid];
+                return true;
+            }
+        }
+        if (order <= 0)
+            low = mid + 1;
+        else
+            high = mid;
+    }
+    return false;
+}
+
+typedef enum { COLUMNS_UNREADABLE = -1, COLUMNS_DONE, COLUMNS_DIFFER } column_walk;
+
+[[gnu::always_inline]] static inline column_walk walk_columns(json_scan *sc,
+                                                              json_scan_member *restrict out,
+                                                              uint32_t *count, const char **column,
+                                                              size_t *at, bool nulls)
+{
+    const char       *s    = sc->s;
+    size_t            len  = sc->len;
+    const char       *p    = *column;
+    size_t            i    = *at;
+    json_scan_member *m    = out + *count;
+    char              skip = nulls ? '\0' : 'n';
+    column_walk       how  = COLUMNS_DIFFER;
+    json_special      sp   = sc->special;
+    for (;; m++) {
+        size_t width = (uint8_t)p[0], key_at = (uint8_t)p[1];
+        if (!key_at) {
+            if (end_matches(p, s + i, len - i))
+                how = COLUMNS_DONE;
+            break;
+        }
+        if (len - i <= width || !prefix_matches(p + JSON_COLUMN_HEAD, s + i, width) ||
+            s[i + width] == skip)
+            break;
+        m->key     = s + i + key_at;
+        m->key_len = (uint8_t)p[2];
+        size_t value = i + width;
+        if (!scan_value_at(sc, &sp, value, &m->val, &i)) {
+            if ((unsigned char)s[value] > ' ')
+                how = COLUMNS_UNREADABLE;
+            break;
+        }
+        p += JSON_COLUMN_HEAD + width;
+    }
+    *count      = (uint32_t)(m - out);
+    *column     = p;
+    *at         = i;
+    sc->special = sp;
+    return how;
+}
+
+static int known_end(json_scan *sc, column_walk how, uint32_t n, uint32_t *count,
+                     uint32_t *matched)
+{
+    sc->open  = false;
+    sc->first = false;
+    sc->i     = sc->len;
+    *count    = n;
+    *matched  = n;
+    return how;
+}
+
+[[gnu::noinline]] static int scan_other(json_scan *sc, json_scan_member *restrict out,
+                                        uint32_t max, uint32_t *count, const json_key_sets *keys,
+                                        json_known *known, const char *p, size_t i)
+{
+    uint32_t n = *count;
+    while (known->search) {
+        size_t offset = n ? (size_t)(p - (keys->text + keys->set[known->slot].at)) : 0;
+        if (!other_set(keys, &known->slot, n, offset, sc->s + i, sc->len - i, known->nulls))
+            break;
+        p               = keys->text + keys->set[known->slot].at + offset;
+        column_walk how = walk_columns(sc, out, &n, &p, &i, known->nulls);
+        if (how != COLUMNS_DIFFER)
+            return known_end(sc, how, n, count, &known->matched);
+    }
+    known->matched = n;
+    sc->first      = !n;
+    sc->i          = n ? i : i + 1;
+    int rc         = json_scan_batch(sc, out + n, max - n, count);
     *count += n;
     return rc;
+}
+
+int json_scan_known(json_scan *sc, json_scan_member *restrict out, uint32_t max, uint32_t *count,
+                    const json_key_sets *keys, json_known *known)
+{
+    known->matched = 0;
+    if (!sc->open || !sc->first || max <= JSON_KEY_COLUMNS)
+        return json_scan_batch(sc, out, max, count);
+
+    const json_key_set *set = &keys->set[known->slot];
+    const char         *p   = keys->text + set->at;
+    size_t              i   = sc->i - 1;
+    uint32_t            n   = 0;
+    column_walk         how = COLUMNS_DIFFER;
+    if (set->count && !(known->nulls && set->skips_null))
+        how = walk_columns(sc, out, &n, &p, &i, known->nulls);
+    if (how != COLUMNS_DIFFER)
+        return known_end(sc, how, n, count, &known->matched);
+    *count = n;
+    return scan_other(sc, out, max, count, keys, known, p, i);
 }
 
 int json_scan_next(json_scan *sc, const char **key, size_t *key_len, json_scalar *val)

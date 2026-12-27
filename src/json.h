@@ -116,15 +116,63 @@ typedef struct {
 
 int json_scan_batch(json_scan *sc, json_scan_member *restrict out, uint32_t max, uint32_t *count);
 
+static constexpr unsigned JSON_KEY_SETS     = 64;
+static constexpr unsigned JSON_KEY_COLUMNS  = 31;
+static constexpr size_t   JSON_KEY_SET_TEXT = 1536;
+static constexpr size_t   JSON_KEY_TEXT     = 12288;
+
 typedef struct {
-    char    text[44];
-    uint8_t len;
-} json_key_prefix;
+    uint16_t bytes;
+    uint8_t  count;
+    bool     skips_null;
+    char     text[JSON_KEY_SET_TEXT];
+} json_key_draft;
 
-bool json_key_prefix_init(json_key_prefix *prefix, const char *key, size_t len, bool first);
+typedef struct {
+    uint16_t at, bytes;
+    uint8_t  count;
+    bool     skips_null;
+} json_key_set;
 
-int json_scan_prefixed(json_scan *sc, json_scan_member *restrict out, uint32_t max, uint32_t *count,
-                       const json_key_prefix *prefixes, uint32_t expected, uint32_t *matched);
+typedef struct {
+    json_key_set set[JSON_KEY_SETS];
+    uint8_t      order[JSON_KEY_SETS];
+    uint8_t      rank[JSON_KEY_SETS];
+    uint64_t     joined[JSON_KEY_COLUMNS];
+    uint16_t     count;
+    uint16_t     used;
+    char         text[JSON_KEY_TEXT + sizeof(uint64_t)];
+} json_key_sets;
+
+bool json_draft_column(json_key_draft *draft, const char *text, size_t width, size_t key_at,
+                       size_t key_len);
+bool json_draft_end(json_key_draft *draft, const char *text, size_t width);
+
+int  json_keys_put(json_key_sets *keys, const json_key_draft *draft);
+void json_keys_drop(json_key_sets *keys, unsigned slot);
+
+static constexpr size_t JSON_COLUMN_HEAD = 3;
+
+static inline const char *json_column_next(const char *column)
+{
+    return column + JSON_COLUMN_HEAD + (uint8_t)column[0];
+}
+
+static inline const char *json_column_key(const char *column, size_t *len)
+{
+    *len = (uint8_t)column[2];
+    return column + JSON_COLUMN_HEAD + (uint8_t)column[1];
+}
+
+typedef struct {
+    uint32_t matched;
+    uint8_t  slot;
+    bool     nulls;
+    bool     search;
+} json_known;
+
+int json_scan_known(json_scan *sc, json_scan_member *restrict out, uint32_t max, uint32_t *count,
+                    const json_key_sets *keys, json_known *known);
 
 double json_number_text_double(const char *raw, size_t raw_len);
 

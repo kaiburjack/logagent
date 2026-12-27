@@ -28658,6 +28658,100 @@ static void scenario_otlp_delivers(void)
     env_done(&e);
 }
 
+static void scenario_repeated_json_names_are_converted(void)
+{
+    env e;
+    env_init(&e);
+    static const char *const NAMES[] = { "loki", "es", "otlp" };
+    it_stub                  stub[3];
+    int                      port[3];
+    for (int i = 0; i < 3; i++) {
+        char dir[512];
+        snprintf(dir, sizeof(dir), "%s/%s", e.root, NAMES[i]);
+        CHECK(it_mkdirs(dir) == 0);
+        port[i] = next_port();
+        CHECK(it_stub_start(&stub[i], port[i], dir, i == 0 ? 204 : 200));
+    }
+    it_stub_set_reply(&stub[1], "{\"took\":3,\"errors\":false}");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "parse:\n"
+               "  multiline:\n"
+               "    rules:\n"
+               "      - { match: {}, mode: java }\n"
+               "sinks:\n"
+               "  - { name: loki, type: loki, url: \"http://127.0.0.1:%d/loki/api/v1/push\", "
+               "batch_entries: 2, batch_timeout: 5s }\n"
+               "  - { name: es, type: elasticsearch, url: \"http://127.0.0.1:%d\", "
+               "index: logs-k8s, batch_entries: 2, batch_timeout: 5s }\n"
+               "  - { name: otlp, type: otlp, url: \"http://127.0.0.1:%d\", compression: none, "
+               "batch_entries: 2, batch_timeout: 5s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki, es, otlp] }\n",
+               port[0], port[1], port[2]);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_start_config(&e);
+
+    enum { ROUNDS = 3 };
+    for (unsigned n = 0; n < ROUNDS; n++) {
+        for (unsigned k = 0; k < 2; k++) {
+            char line[160];
+            snprintf(line, sizeof(line),
+                     "{\"level\":\"info\",\"msg\":\"served\",\"service.name\":\"api\","
+                     "\"statusCode\":%u,\"bad\xffname\":\"kept\"}",
+                     200 + 2 * n + k);
+            it_append_cri(log, TS, "stdout", "F", line);
+        }
+        for (int i = 0; i < 3; i++) {
+            char sent[64];
+            snprintf(sent, sizeof(sent), "logagent_sink_sent_total{sink=\"%s\"}", NAMES[i]);
+            CHECK(it_wait_metric(e.port, sent, 2 * n + 2, 10000));
+        }
+
+        static char push[64 * 1024], bulk[64 * 1024];
+        size_t      len = it_stub_last_body(&stub[0], push, sizeof(push));
+        CHECK(len > 0 && loki_metadata_is(push, len, "service_name", "api"));
+        CHECK(len > 0 && loki_metadata_is(push, len, "bad_name", "kept"));
+        CHECK(!loki_metadata_is(push, len, "service.name", nullptr));
+        CHECK(it_stub_last_body(&stub[1], bulk, sizeof(bulk)) > 0);
+        CHECK(strstr(bulk, "\"labels.service_name\":\"api\"") != nullptr);
+        CHECK(strstr(bulk, "\"labels.bad_name\":\"kept\"") != nullptr);
+        CHECK(strstr(bulk, "service.name") == nullptr);
+        pb_field resource, scope_logs;
+        CHECK(ot_last_request(&stub[2], false));
+        CHECK(ot_group(0, &resource, &scope_logs));
+        CHECK_U64(ot_record_count(&scope_logs), 2);
+        for (unsigned k = 0; k < 2; k++) {
+            char code[8], status[64];
+            snprintf(code, sizeof(code), "%u", 200 + 2 * n + k);
+            snprintf(status, sizeof(status), "\"labels.statusCode\":\"%s\"", code);
+            CHECK(loki_metadata_is(push, len, "statusCode", code));
+            CHECK(strstr(bulk, status) != nullptr);
+            pb_field rec, f;
+            CHECK(ot_record(&scope_logs, k, &rec));
+            CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "service.name", &f) && pb_str_is(&f, "api"));
+            CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "statusCode", &f) && pb_str_is(&f, code));
+            CHECK(ot_attr(rec.data, rec.len, OT_ATTRS, "bad\xEF\xBF\xBDname", &f) &&
+                  pb_str_is(&f, "kept"));
+        }
+    }
+
+    it_append_cri(log, TS, "stdout", "F", "java.lang.IllegalStateException: boom");
+    it_append_cri(log, TS, "stdout", "F", "\tat com.example.Service.handle(Service.java:42)");
+    it_append_cri(log, TS, "stdout", "F", "\tat com.example.Main.main(Main.java:7)");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2 * ROUNDS + 1, 10000));
+    static char last[64 * 1024];
+    size_t      n = it_stub_last_body(&stub[0], last, sizeof(last));
+    CHECK(n > 0 && loki_metadata_is(last, n, "joined_lines", "3"));
+
+    env_stop(&e);
+    for (int i = 0; i < 3; i++)
+        it_stub_stop(&stub[i]);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_otlp_groups_by_source(void)
 {
     env e;
@@ -34148,6 +34242,7 @@ int main(int argc, char **argv)
     test_run("otlp a stop does not acknowledge what waits",
              scenario_otlp_a_stop_does_not_acknowledge_what_waits);
     test_run("otlp what waited goes first", scenario_otlp_what_waited_goes_first);
+    test_run("repeated json names are converted", scenario_repeated_json_names_are_converted);
     test_run("otlp sink groups by source", scenario_otlp_groups_by_source);
     test_run("otlp sink: each record names its own stream and file",
              scenario_otlp_each_record_names_its_own_stream_and_file);

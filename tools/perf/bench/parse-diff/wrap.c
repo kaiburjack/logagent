@@ -43,7 +43,7 @@ void RUN(const dcfg *c, const char *line, size_t len, dres *r)
 #ifdef CACHED
     parse_layout layout = { 0 };
     parse_line_cached(&a, &rendered, &cfg, line, len, &pl, &layout);
-    if (layout.count > 1 && pl.field_count && (len & 1)) {
+    if (layout.keys.count && pl.field_count > 1 && (len & 1)) {
         const char *key = pl.fields[pl.field_count - 1].key;
         if ((uintptr_t)key >= (uintptr_t)line && (uintptr_t)key - (uintptr_t)line < len) {
             char *warm = malloc(len);
@@ -56,7 +56,7 @@ void RUN(const dcfg *c, const char *line, size_t len, dres *r)
             free(warm);
         }
     }
-    if (!layout.count) {
+    if (!layout.keys.count) {
         static const char seed[] = "{\"level\":\"info\",\"msg\":\"ok\",\"a\":1}";
         layout = (parse_layout){ 0 };
         parse_line_cached(&a, &rendered, &cfg, seed, sizeof(seed) - 1, &pl, &layout);

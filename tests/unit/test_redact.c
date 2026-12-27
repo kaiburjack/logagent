@@ -269,12 +269,14 @@ static void test_mask_verified_json(void)
         redact_plan_init(&plan, &rule);
         for (unsigned j = 0; j < 2; j++) {
             for (size_t i = 0; i < _Countof(lines); i++) {
+                if (i)
+                    layout.wait = 1;
                 CHECK(parse_line_cached(scratch(), &rendered, &cfg, lines[i], strlen(lines[i]),
                                         &pl, &layout));
                 if (i == 4)
                     CHECK_U64(pl.layout_id, 0);
                 if (j && i == 0)
-                    CHECK(pl.layout_id && pl.layout_id == layout.id);
+                    CHECK(pl.layout_id && pl.layout_id == layout.known[layout.start].id);
                 uint32_t masked = compare_parsed_mask(&plan, &pl);
                 if (i == 0)
                     CHECK_U64(masked, pass % 2);
@@ -285,6 +287,36 @@ static void test_mask_verified_json(void)
             }
         }
     }
+    buf_free(&rendered);
+}
+
+static void test_masks_by_layout(void)
+{
+    static const char *const rows[] = {
+        "{\"msg\":\"ok\",\"a\":1,\"b\":2}",
+        "{\"msg\":\"ok\",\"a\":1,\"token\":2}",
+        "{\"msg\":\"ok\",\"a\":1,\"c\":2}",
+        "{\"msg\":\"ok\",\"token\":1,\"c\":2}",
+    };
+    json_parse_config cfg;
+    parse_config_defaults(&cfg);
+    parse_config_index(&cfg);
+    static parse_layout same[_Countof(rows)], shared;
+    buf                 rendered = { 0 };
+    redact_plan         plan;
+    redact_rule         rule = { .keys = { "token" }, .key_count = 1 };
+    redact_plan_init(&plan, &rule);
+    for (unsigned pass = 0; pass < 80; pass++) {
+        for (size_t i = 0; i < _Countof(rows); i++) {
+            parsed_line pl;
+            CHECK(parse_line_cached(scratch(), &rendered, &cfg, rows[i], strlen(rows[i]), &pl,
+                                    pass % 2 ? &shared : &same[i]));
+            if (pass > 40)
+                CHECK(pl.layout_id && (pass % 2 || pl.layout_id % JSON_KEY_SETS == 0));
+            CHECK_U64(compare_parsed_mask(&plan, &pl), i % 2);
+        }
+    }
+    CHECK_U64(shared.keys.count, _Countof(rows));
     buf_free(&rendered);
 }
 
@@ -304,6 +336,9 @@ static void test_mask_raw_json(void)
     parse_layout layout = { 0 };
     redact_plan plan;
     buf rendered = { 0 };
+    parsed_line warm;
+    for (unsigned i = 0; i < 20; i++)
+        CHECK(parse_line_cached(scratch(), &rendered, &cfg, rows[0], strlen(rows[0]), &warm, &layout));
     for (unsigned pass = 0; pass < 2; pass++) {
         redact_rule rule = { .keys = { "token", "note" }, .key_count = pass + 1 };
         redact_plan_init(&plan, &rule);
@@ -317,6 +352,41 @@ static void test_mask_raw_json(void)
                 CHECK(!pl.json_in_message);
             uint32_t n = compare_parsed_mask(&plan, &pl);
             CHECK((n != 0) == (pass || i == 3 || i == 4));
+        }
+    }
+    buf_free(&rendered);
+}
+
+static void test_mask_secrets_in_repeated_json(void)
+{
+    static const char *const shapes[][2] = {
+        { "{\"id\":1,\"note\":\"", "\"}" },
+        { "{\"level\":\"info\",\"msg\":\"request served\",\"query\":\"", "\"}" },
+        { "{\"query\":\"", "\",\"level\":\"info\",\"msg\":\"request served\"}" },
+        { "{\"level\":\"info\",\"msg\":\"served ", "\",\"status\":200}" },
+        { "{\"msg\":\"ok\",\"none\":null,\"deep\":{\"q\":\"", "\"},\"status\":200}" },
+        { "{\"a.b\":\"", "\",\"msg\":\"mixed names\",\"statusCode\":200}" },
+    };
+    static const int widths[] = { 8, 20, 240, 249, 250, 300, 700 };
+    json_parse_config cfg;
+    parse_config_defaults(&cfg);
+    parse_config_index(&cfg);
+    buf         rendered = { 0 };
+    redact_plan plan;
+    redact_rule rule = { .keys = { "token" }, .key_count = 1 };
+    redact_plan_init(&plan, &rule);
+    for (size_t s = 0; s < _Countof(shapes); s++) {
+        for (size_t w = 0; w < _Countof(widths); w++) {
+            parse_layout layout = { 0 };
+            for (int i = 0; i < 60; i++) {
+                bool secret = i > 30 && i % 5 == 0;
+                char line[1024];
+                snprintf(line, sizeof(line), "%s%s=%0*d%s", shapes[s][0], secret ? "token" : "value",
+                         widths[w], i, shapes[s][1]);
+                parsed_line pl;
+                CHECK(parse_line_cached(scratch(), &rendered, &cfg, line, strlen(line), &pl, &layout));
+                CHECK((compare_parsed_mask(&plan, &pl) != 0) == secret);
+            }
         }
     }
     buf_free(&rendered);
@@ -1458,7 +1528,9 @@ void suite_redact(void)
 {
     test_run("redact/mask-parsed-text", test_mask_parsed_text);
     test_run("redact/mask-verified-json", test_mask_verified_json);
+    test_run("redact/masks-by-layout", test_masks_by_layout);
     test_run("redact/mask-raw-json", test_mask_raw_json);
+    test_run("redact/secrets-in-repeated-json", test_mask_secrets_in_repeated_json);
     test_run("redact/clean_line_untouched", test_clean_line_untouched);
     test_run("redact/scan_with_no_room", test_scan_with_no_room);
     test_run("redact/logfmt_password", test_logfmt_password);

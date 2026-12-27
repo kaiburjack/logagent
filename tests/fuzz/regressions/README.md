@@ -14,6 +14,7 @@ repository is not a cache.
 | `yaml/nul-escape` | the same split, reached through the `\0` escape after the literal byte was refused |
 | `parse/huge-exponent` | `(uint64_t)6.6e86` -- converting a double that does not fit is undefined, not merely lossy |
 | `parse/huge-exponent-2` | the same, through a different magnitude |
+| `parse/empty-name-beside-a-remembered-layout` | a member with an empty name after the ones that match a remembered key layout: the bit for the name came from its length minus one, an index of −1 |
 | `json/bad-unicode-escape` | `hex4`'s result went unchecked in the unescape pass, so a `\u` the measuring pass had rejected would have been a read of an uninitialised codepoint |
 | `json/lone-surrogate` | the surrogate-pair path, which the above sits in the middle of |
 | `json/bare-null` | when nodes stopped being zeroed at birth, a null's union arm became undefined -- and the fuzz walk was reading `u.b` for null and bool alike |

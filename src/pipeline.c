@@ -72,7 +72,6 @@ struct pipeline {
 
     uint8_t      scratch_ticks;
     arena        scratch;
-    parse_layout layout;
     record_keys *keys;
     record_keys *raw_json_keys;
     record_keys *mixed_json_keys;
@@ -117,6 +116,8 @@ struct pipeline {
     const redact_rule *rmemo_rule;
     redact_plan        rmemo_plan;
     uint32_t           rmemo_plan_gen;
+
+    parse_layout layout;
 };
 
 static const char *reason_of(unsigned which)
@@ -603,7 +604,7 @@ void pipeline_configure(pipeline *p, const config *cfg, sink **sinks, unsigned s
     p->cfg        = cfg;
     p->sinks      = sinks;
     p->sink_count = sink_count;
-    p->layout     = (parse_layout){ 0 };
+    memset(&p->layout, 0, sizeof(p->layout));
     p->tmemo_src  = nullptr;
     p->id_sinks   = 0;
     p->compact_sinks = 0;
@@ -1304,8 +1305,13 @@ static void parse_event(pipeline *p, const entry *e, parsed_line *pl, parse_stat
         buf_reset(&p->rendered);
         parsed_line_reset(pl);
     } else {
+        unsigned stream   = e->stream == LOG_STREAM_STDERR ? 1 : 0;
+        p->layout.start   = e->src->json_layout[stream];
+        p->layout.unknown = e->src->json_unknown[stream];
         parse_line_cached(&p->scratch, &p->rendered, &p->cfg->json, e->msg, e->msg_len, pl,
                           &p->layout);
+        e->src->json_layout[stream]  = p->layout.start;
+        e->src->json_unknown[stream] = p->layout.unknown;
     }
 
     status->json = pl->matched;
