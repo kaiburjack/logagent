@@ -601,55 +601,7 @@ static void drop_head(loki_sink *ls, const char *why)
     batch_settle(ls);
 }
 
-static const unsigned char LABEL_BYTE[256] = {
-    ['0'] = 2, ['1'] = 2, ['2'] = 2, ['3'] = 2, ['4'] = 2, ['5'] = 2, ['6'] = 2,
-    ['7'] = 2, ['8'] = 2, ['9'] = 2,
-    ['A'] = 1, ['B'] = 1, ['C'] = 1, ['D'] = 1, ['E'] = 1, ['F'] = 1, ['G'] = 1,
-    ['H'] = 1, ['I'] = 1, ['J'] = 1, ['K'] = 1, ['L'] = 1, ['M'] = 1, ['N'] = 1,
-    ['O'] = 1, ['P'] = 1, ['Q'] = 1, ['R'] = 1, ['S'] = 1, ['T'] = 1, ['U'] = 1,
-    ['V'] = 1, ['W'] = 1, ['X'] = 1, ['Y'] = 1, ['Z'] = 1, ['_'] = 1,
-    ['a'] = 1, ['b'] = 1, ['c'] = 1, ['d'] = 1, ['e'] = 1, ['f'] = 1, ['g'] = 1,
-    ['h'] = 1, ['i'] = 1, ['j'] = 1, ['k'] = 1, ['l'] = 1, ['m'] = 1, ['n'] = 1,
-    ['o'] = 1, ['p'] = 1, ['q'] = 1, ['r'] = 1, ['s'] = 1, ['t'] = 1, ['u'] = 1,
-    ['v'] = 1, ['w'] = 1, ['x'] = 1, ['y'] = 1, ['z'] = 1,
-};
-
-static size_t sanitize_key(const char *k, size_t len, char *out, size_t cap)
-{
-    size_t n = 0;
-    for (size_t i = 0; i < len && n + 1 < cap; i++) {
-        unsigned char cls = LABEL_BYTE[(unsigned char)k[i]];
-        out[n] = (cls == 1 || (cls == 2 && n > 0)) ? k[i] : '_';
-        n++;
-    }
-    return n;
-}
-
-static bool key_is_label(const char *k, size_t len)
-{
-    if (len == 0 || LABEL_BYTE[(unsigned char)k[0]] != 1)
-        return false;
-    if (len - 1 >= sizeof(uint64_t)) {
-        size_t i = 1;
-        for (; i + sizeof(uint64_t) <= len; i += sizeof(uint64_t)) {
-            uint64_t v;
-            memcpy(&v, k + i, sizeof(v));
-            if (!swar_all_label_bytes(v, true))
-                return false;
-        }
-        if (i < len) {
-            uint64_t v;
-            memcpy(&v, k + (len - sizeof(v)), sizeof(v));
-            if (!swar_all_label_bytes(v, true))
-                return false;
-        }
-        return true;
-    }
-    for (size_t i = 1; i < len; i++)
-        if (LABEL_BYTE[(unsigned char)k[i]] == 0)
-            return false;
-    return true;
-}
+static constexpr size_t LABEL_NAME_MAX = 127;
 
 [[gnu::noinline]] static bool put_large_metadata(buf *b, const char *key, size_t key_len,
                                                const char *val, size_t val_len)
@@ -707,29 +659,25 @@ static bool put_metadata_raw_to(buf *b, const char *key, size_t key_len, const c
     return true;
 }
 
-static bool name_says_something(const char *k, size_t len)
-{
-    for (size_t i = 0; i < len; i++)
-        if (k[i] != '_' && LABEL_BYTE[(unsigned char)k[i]] != 0)
-            return true;
-    return false;
-}
-
 static bool put_metadata(buf *w, const char *key, size_t key_len, const char *val,
                          size_t val_len, bool *cut)
 {
-    char safe[128];
-    if (key_len < sizeof(safe) && key_is_label(key, key_len)) {
-        if (key[0] == '_' && !name_says_something(key, key_len))
-            return true;
-        return put_metadata_raw_to(w, key, key_len, val, val_len);
-    }
-
-    size_t safe_len = sanitize_key(key, key_len, safe, sizeof(safe));
-    if (safe_len == 0 || !name_says_something(safe, safe_len))
+    char   safe[LABEL_NAME_MAX];
+    size_t len   = LA_MIN(key_len, LABEL_NAME_MAX);
+    bool   small = len <= SHORT_PAIR_MAX && val_len <= SHORT_PAIR_MAX - len;
+    if (small && buf_reserve(w, 6 + len + val_len) != 0)
+        return false;
+    char *name = small ? w->p + w->len + 4 : safe;
+    label_copy(name, key, len);
+    if (swar_skip_byte(name, 0, len, '_') == len)
         return true;
-    *cut = safe_len < key_len;
-    return put_metadata_raw_to(w, safe, safe_len, val, val_len);
+    *cut = len < key_len;
+    if (!small)
+        return put_large_metadata(w, name, len, val, val_len);
+    short_headers(w->p + w->len, len, val_len);
+    mem_copy(name + len + 2, val, val_len);
+    w->len += 6 + len + val_len;
+    return true;
 }
 
 #define put_identity_lit(w, key, val)                                                         \
@@ -1125,10 +1073,10 @@ static bool encode_entry(loki_sink *ls, buf *w, const record *r, push_metadata *
     if (r->reassembled && !put_identity_lit(w, RECORD_MARK_REASSEMBLED, "true"))
         return false;
     if (r->joined) {
-        char lines[16];
-        int  n = snprintf(lines, sizeof(lines), "%u", record_origin_of(r).line_count);
-        if (n < 0 || !put_metadata_raw_to(w, "" RECORD_MARK_JOINED,
-                                          sizeof(RECORD_MARK_JOINED) - 1, lines, (size_t)n))
+        char   lines[24];
+        size_t n = u64_decimal(lines, record_origin_of(r).line_count);
+        if (!put_metadata_raw_to(w, "" RECORD_MARK_JOINED, sizeof(RECORD_MARK_JOINED) - 1, lines,
+                                 n))
             return false;
     }
 

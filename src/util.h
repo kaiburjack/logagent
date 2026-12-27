@@ -476,6 +476,49 @@ static inline uint64_t load_u64(const void *p)
     return v;
 }
 
+static inline block16 label_block(block16 b)
+{
+    const lanes16 letters = (lanes16){} + 26, digits = (lanes16){} + 10;
+    lanes16       letter  = (b.v | 0x20) - 'a', digit = b.v - '0';
+    lanes16       keep    = (lanes16)(letter < letters) | (lanes16)(digit < digits);
+    lanes16       other   = '_' & ~keep;
+    return (block16){ .v = (b.v & keep) | other };
+}
+
+static inline void label_copy(char *dst, const char *src, size_t n)
+{
+    if (!n)
+        return;
+    if (n >= sizeof(block16)) {
+        block16 b;
+        for (size_t i = 0; n - i > sizeof(b); i += sizeof(b)) {
+            memcpy(&b, src + i, sizeof(b));
+            b = label_block(b);
+            memcpy(dst + i, &b, sizeof(b));
+        }
+        memcpy(&b, src + (n - sizeof(b)), sizeof(b));
+        b = label_block(b);
+        memcpy(dst + (n - sizeof(b)), &b, sizeof(b));
+    } else if (n >= 8) {
+        block16 b = label_block((block16){ .w = { load_u64(src), load_u64(src + (n - 8)) } });
+        memcpy(dst, &b.w[0], 8);
+        memcpy(dst + (n - 8), &b.w[1], 8);
+    } else if (n >= 4) {
+        block16  b    = label_block((block16){ .w = { load_u32(src), load_u32(src + (n - 4)) } });
+        uint32_t head = (uint32_t)b.w[0], tail = (uint32_t)b.w[1];
+        memcpy(dst, &head, 4);
+        memcpy(dst + (n - 4), &tail, 4);
+    } else {
+        block16 b = label_block((block16){ .b = { (unsigned char)src[0], (unsigned char)src[n / 2],
+                                                  (unsigned char)src[n - 1] } });
+        dst[0]     = (char)b.b[0];
+        dst[n / 2] = (char)b.b[1];
+        dst[n - 1] = (char)b.b[2];
+    }
+    if ((unsigned)(src[0] - '0') < 10)
+        dst[0] = '_';
+}
+
 static inline size_t mem_same(const void *a, const void *b, size_t max)
 {
     const unsigned char *x = a, *y = b;

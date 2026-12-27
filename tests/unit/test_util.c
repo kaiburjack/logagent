@@ -427,6 +427,39 @@ static void test_mem_copy(void)
     CHECK_U64(wrong, 0);
 }
 
+static char label_byte(unsigned char c, bool first)
+{
+    bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    return letter || (c >= '0' && c <= '9' && !first) ? (char)c : '_';
+}
+
+static void test_label_copy(void)
+{
+    unsigned wrong = 0;
+    for (size_t n = 0; n <= 130; n++) {
+        char *src = malloc(n ? n : 1), dst[160], want[160];
+        CHECK(src != nullptr);
+        if (!src)
+            return;
+        for (size_t at = 0; at < (n ? n : 1); at++) {
+            for (unsigned c = 0; c < 256; c++) {
+                for (size_t i = 0; i < n; i++)
+                    src[i] = "aZ_9.-"[(i * 5 + n + at) % 6];
+                if (n)
+                    src[at] = (char)c;
+                memset(dst, 0x5a, sizeof(dst));
+                memset(want, 0x5a, sizeof(want));
+                for (size_t i = 0; i < n; i++)
+                    want[8 + i] = label_byte((unsigned char)src[i], i == 0);
+                label_copy(dst + 8, src, n);
+                wrong += memcmp(dst, want, sizeof(dst)) != 0;
+            }
+        }
+        free(src);
+    }
+    CHECK_U64(wrong, 0);
+}
+
 static void test_rfc3339_parse(void)
 {
     uint64_t ns = 0;
@@ -1743,6 +1776,7 @@ void suite_util(void)
     test_run("swar/helpers", test_swar_helpers);
     test_run("rfc3339/parse", test_rfc3339_parse);
     test_run("util/mem-copy", test_mem_copy);
+    test_run("util/label-copy", test_label_copy);
     test_run("rfc3339/reject", test_rfc3339_reject);
     test_run("rfc3339/format", test_rfc3339_format);
     test_run("rfc3339/parse-two-clocks", test_rfc3339_parse_two_clocks);

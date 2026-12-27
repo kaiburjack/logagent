@@ -26729,12 +26729,15 @@ static void scenario_loki_structured_metadata_keys(void)
     small[sizeof(small) - 1] = '\0';
     memset(large, 'l', sizeof(large) - 1);
     large[sizeof(large) - 1] = '\0';
-    snprintf(line, sizeof(line), "{\"msg\":\"boundary\",\"a\":\"%s\",\"b\":\"%s\"}", small, large);
+    snprintf(line, sizeof(line),
+             "{\"msg\":\"boundary\",\"a\":\"%s\",\"b\":\"%s\",\"4.c\":\"%s\"}", small, large,
+             large);
     it_append_cri(log, TS, "stdout", "F", line);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 5000));
     blen = it_stub_last_body(&stub, body, sizeof(body));
     CHECK(blen > 0 && loki_metadata_is(body, blen, "a", small));
     CHECK(blen > 0 && loki_metadata_is(body, blen, "b", large));
+    CHECK(blen > 0 && loki_metadata_is(body, blen, "__c", large));
 
     for (size_t i = 0; i < keys.len; i++) {
         char c = keys.p[i];
