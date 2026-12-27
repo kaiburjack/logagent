@@ -1261,17 +1261,31 @@ static void test_utf8_cut(void)
 
 static void test_utf8_valid(void)
 {
-    char s[17];
-    for (size_t n = 0; n <= sizeof(s); n++) {
-        memset(s, 'a', sizeof(s));
+    for (size_t n = 0; n <= 40; n++) {
+        char *s = malloc(n ? n : 1);
+        CHECK(s != nullptr);
+        if (!s)
+            return;
+        memset(s, 'a', n);
         CHECK(text_ascii(s, n));
         CHECK(utf8_valid(s, n));
         for (size_t at = 0; at < n; at++) {
-            memset(s, 'a', sizeof(s));
+            memset(s, 'a', n);
             s[at] = (char)0xE9;
             CHECK(!text_ascii(s, n));
             CHECK(!utf8_valid(s, n));
+            if (at + 1 == n)
+                continue;
+            memcpy(s + at, "\xC3\xA9", 2);
+            CHECK(!text_ascii(s, n));
+            CHECK(utf8_valid(s, n));
+            for (size_t bad = at + 2; bad < n; bad++) {
+                s[bad] = (char)0xE9;
+                CHECK(!utf8_valid(s, n));
+                s[bad] = 'a';
+            }
         }
+        free(s);
     }
     CHECK(utf8_valid("caf\xC3\xA9 ok", 8));
     CHECK(utf8_valid("ab\xF0\x9F\x94\xA5" "cd", 8));

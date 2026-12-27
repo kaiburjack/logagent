@@ -124,15 +124,11 @@ static size_t utf8_encode(uint32_t cp, char *out)
 
 static size_t span_scan(const char *s, size_t from, size_t stop)
 {
-    while (stop - from >= sizeof(uint64_t)) {
-        uint64_t v;
-        memcpy(&v, s + from, sizeof(v));
+    for (; stop - from >= sizeof(uint64_t); from += sizeof(uint64_t)) {
+        uint64_t v = load_u64(s + from);
         uint64_t m = swar_has_byte(v, '"') | swar_has_byte(v, '\\') | swar_has_less(v, 0x20);
-        if (m) {
-            from += swar_first(m);
-            break;
-        }
-        from += sizeof(uint64_t);
+        if (m)
+            return from + swar_first(m);
     }
     while (from < stop) {
         unsigned char c = (unsigned char)s[from];
@@ -644,59 +640,103 @@ bool json_lines_feed(json_lines *lines, const char *data, size_t len, size_t max
 }
 
 #if defined(__aarch64__)
-static inline unsigned special16(const char *p)
+static inline uint8x16_t special_bytes(const char *p)
 {
     uint8x16_t v = vld1q_u8((const uint8_t *)p);
-    uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(v, vdupq_n_u8('"')), vceqq_u8(v, vdupq_n_u8('\\'))),
-                            vcltq_u8(v, vdupq_n_u8(0x20)));
-    uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(m), 4)), 0);
-    return bits ? (unsigned)__builtin_ctzll(bits) >> 2 : 16u;
+    return vorrq_u8(vorrq_u8(vceqq_u8(v, vdupq_n_u8('"')), vceqq_u8(v, vdupq_n_u8('\\'))),
+                    vcltq_u8(v, vdupq_n_u8(0x20)));
+}
+
+static inline uint64_t special64(const char *p)
+{
+    const uint8x16_t bit = vreinterpretq_u8_u64(vdupq_n_u64(0x8040201008040201ull));
+    uint8x16_t       a = vandq_u8(special_bytes(p), bit), b = vandq_u8(special_bytes(p + 16), bit);
+    uint8x16_t c = vandq_u8(special_bytes(p + 32), bit), d = vandq_u8(special_bytes(p + 48), bit);
+    uint8x16_t low = vpaddq_u8(a, b), high = vpaddq_u8(c, d);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(vpaddq_u8(low, high), low)), 0);
 }
 #elif defined(__x86_64__)
-static inline unsigned special16(const char *p)
+static inline unsigned special_bits(const char *p)
 {
     __m128i v = _mm_loadu_si128((const __m128i *)(const void *)p);
     __m128i m = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('"')),
                                           _mm_cmpeq_epi8(v, _mm_set1_epi8('\\'))),
                              _mm_cmpeq_epi8(_mm_min_epu8(v, _mm_set1_epi8(0x1f)), v));
-    unsigned bits = (unsigned)_mm_movemask_epi8(m);
-    return bits ? (unsigned)__builtin_ctz(bits) : 16u;
+    return (unsigned)_mm_movemask_epi8(m);
+}
+
+static inline uint64_t special64(const char *p)
+{
+    uint64_t low  = special_bits(p) | special_bits(p + 16) << 16;
+    uint64_t high = special_bits(p + 32) | special_bits(p + 48) << 16;
+    return low | high << 32;
 }
 #else
-static inline unsigned special16(const char *p)
+static inline uint64_t special64(const char *p)
 {
-    for (unsigned k = 0; k < 16; k++) {
+    uint64_t bits = 0;
+    for (unsigned k = 0; k < 64; k++) {
         unsigned char c = (unsigned char)p[k];
-        if (c == '"' || c == '\\' || c < 0x20)
-            return k;
+        bits |= (uint64_t)(c == '"' || c == '\\' || c < 0x20) << k;
     }
-    return 16u;
+    return bits;
 }
 #endif
 
-static inline __attribute__((always_inline)) bool scan_string(json_scan *sc, size_t at,
-                                                              const char **out, size_t *out_len,
-                                                              size_t *next)
+static inline unsigned char byte_at(const char *s, size_t len, size_t i)
 {
-    size_t start = at + 1;
-    for (size_t pos = start;; pos += 16) {
-        const char *w = pos + 16 <= sc->len ? sc->s + pos : sc->pad + (pos - sc->pad_at);
-        unsigned    k = special16(w);
-        if (k == 16)
-            continue;
-        if (w[k] == '"') {
-            *out     = sc->s + start;
-            *out_len = pos + k - start;
-            *next    = pos + k + 1;
-            return true;
+    return i < len ? (unsigned char)s[i] : 0;
+}
+
+static inline uint64_t special_at(const json_scan *sc, size_t at)
+{
+    size_t left = at < sc->len ? sc->len - at : 0;
+    if (left >= 64)
+        return special64(sc->s + at);
+    if (!left)
+        return UINT64_MAX;
+    if (sc->len >= 64)
+        return special64(sc->s + sc->len - 64) >> (64 - left) | UINT64_MAX << left;
+    char tail[64] = {};
+    mem_copy(tail, sc->s + at, left);
+    return special64(tail);
+}
+
+[[gnu::always_inline]] static inline size_t next_special(const json_scan *sc, json_special *sp,
+                                                         size_t pos)
+{
+    for (;;) {
+        size_t into = pos - sp->at, next = sp->at + 64;
+        if (into < 64) {
+            uint64_t left = sp->bits >> into;
+            if (left)
+                return pos + (size_t)__builtin_ctzll(left);
+            pos = next;
+        } else if (into >= 128) {
+            next = pos & ~(size_t)63;
         }
-        if (w[k] != '\\')
-            return false;
-        if (!parse_string_rest(sc, start, pos + k, pos + k + 1, false, out, out_len))
-            return false;
-        *next = sc->i;
+        sp->at   = next;
+        sp->bits = special_at(sc, next);
+    }
+}
+
+[[gnu::always_inline]] static inline bool scan_string(json_scan *sc, json_special *sp, size_t at,
+                                                      const char **out, size_t *out_len,
+                                                      size_t *next)
+{
+    size_t        start = at + 1;
+    size_t        pos   = next_special(sc, sp, start);
+    unsigned char c     = byte_at(sc->s, sc->len, pos);
+    if (c == '"') {
+        *out     = sc->s + start;
+        *out_len = pos - start;
+        *next    = pos + 1;
         return true;
     }
+    if (c != '\\' || !parse_string_rest(sc, start, pos, pos + 1, false, out, out_len))
+        return false;
+    *next = sc->i;
+    return true;
 }
 
 static inline size_t blanks(const char *s, size_t len, size_t i)
@@ -724,14 +764,248 @@ bool json_scan_begin(json_scan *sc, arena *a, const char *text, size_t len)
     sc->pending = nullptr;
     sc->open    = true;
     sc->first   = true;
-    sc->pad_at  = len > 16 ? len - 16 : 0;
-    memset(sc->pad, 0, sizeof(sc->pad));
-    memcpy(sc->pad, text + sc->pad_at, len - sc->pad_at);
+    sc->nested_as_text = false;
+    sc->special = (json_special){.bits = special_at(sc, 0)};
     return true;
 }
 
-static inline __attribute__((always_inline)) bool scan_value_at(json_scan *sc, size_t at,
-                                                                json_scalar *val, size_t *next)
+static inline __attribute__((always_inline)) unsigned char token(const char *s, size_t len,
+                                                                 size_t *i)
+{
+    unsigned char c = byte_at(s, len, *i);
+    if (c > ' ')
+        return c;
+    *i = blanks(s, len, *i);
+    return byte_at(s, len, *i);
+}
+
+static inline bool written_escape(unsigned char c)
+{
+    return c == '"' || c == '\\' || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't';
+}
+
+[[gnu::always_inline]] static inline bool skip_written_string(const json_scan *sc, json_special *sp,
+                                                              size_t *at)
+{
+    for (size_t pos = *at + 1;; pos += 2) {
+        pos             = next_special(sc, sp, pos);
+        unsigned char c = byte_at(sc->s, sc->len, pos);
+        if (c == '"') {
+            *at = pos + 1;
+            return true;
+        }
+        if (c != '\\' || !written_escape(byte_at(sc->s, sc->len, pos + 1))) {
+            *at = pos;
+            return false;
+        }
+    }
+}
+
+[[gnu::always_inline]] static inline size_t scalar_end(json_scan *sc, size_t i, unsigned char c)
+{
+    const char *s    = sc->s + i;
+    size_t      left = sc->len - i;
+    if (c == 't' || c == 'n')
+        return left >= 4 && !memcmp(s, c == 't' ? "true" : "null", 4) ? i + 4 : 0;
+    if (c == 'f')
+        return left >= 5 && !memcmp(s, "false", 5) ? i + 5 : 0;
+    json_scalar number;
+    size_t      end;
+    return c && scan_number_at(sc, i, &number, &end) ? end : 0;
+}
+
+static_assert(JSON_MAX_DEPTH <= 64);
+
+static constexpr size_t NOT_JSON = SIZE_MAX;
+static constexpr size_t NOT_UTF8 = SIZE_MAX - 1;
+
+static size_t written_form_end(json_scan *sc, json_special sp, size_t at)
+{
+    const char *s       = sc->s;
+    size_t      len     = sc->len;
+    size_t      i       = at;
+    uint64_t    objects = 0;
+    int         depth   = 0;
+    bool        key     = false;
+    for (;;) {
+        if (key) {
+            if (byte_at(s, len, i) != '"' || !skip_written_string(sc, &sp, &i) ||
+                byte_at(s, len, i) != ':')
+                break;
+            i++;
+        }
+        unsigned char c = byte_at(s, len, i);
+        if (c == '{' || c == '[') {
+            depth++;
+            objects = objects << 1 | (c == '{');
+            if (byte_at(s, len, ++i) != c + 2) {
+                if (depth == JSON_MAX_DEPTH)
+                    break;
+                key = c == '{';
+                continue;
+            }
+        } else if (c == '"') {
+            if (!skip_written_string(sc, &sp, &i))
+                break;
+        } else {
+            size_t end = scalar_end(sc, i, c);
+            if (!end)
+                break;
+            i = end;
+        }
+        while ((c = byte_at(s, len, i)) == (objects & 1 ? '}' : ']')) {
+            i++;
+            objects >>= 1;
+            if (--depth == 0)
+                return utf8_valid(s + at, i - at) ? i : NOT_UTF8;
+        }
+        if (c != ',')
+            break;
+        i++;
+        key = objects & 1;
+    }
+    char c = (char)byte_at(s, len, i);
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\\' ? 0 : NOT_JSON;
+}
+
+static size_t write_codepoint(uint32_t cp, char *out)
+{
+    static const char SHORT[] = {
+        ['\b'] = 'b', ['\f'] = 'f', ['\n'] = 'n', ['\r'] = 'r', ['\t'] = 't',
+        ['"'] = '"', ['\\'] = '\\',
+    };
+    char name = cp < sizeof(SHORT) ? SHORT[cp] : '\0';
+    if (name) {
+        out[0] = '\\';
+        out[1] = name;
+        return 2;
+    }
+    if (cp >= 0x20)
+        return utf8_encode(cp, out);
+    memcpy(out, "\\u00", 4);
+    out[4] = (char)('0' + (cp >> 4));
+    out[5] = "0123456789abcdef"[cp & 15];
+    return 6;
+}
+
+static bool write_string(const json_scan *sc, json_special *sp, size_t *at, char **out)
+{
+    const char *s    = sc->s;
+    char       *to   = *out;
+    size_t      from = *at;
+    for (size_t pos = from + 1;;) {
+        pos             = next_special(sc, sp, pos);
+        unsigned char c = byte_at(s, sc->len, pos);
+        if (c == '"') {
+            pos++;
+            mem_copy(to, s + from, pos - from);
+            *out = to + (pos - from);
+            *at  = pos;
+            return true;
+        }
+        unsigned char escape = c == '\\' ? byte_at(s, sc->len, pos + 1) : 0;
+        if (written_escape(escape)) {
+            pos += 2;
+            continue;
+        }
+        mem_copy(to, s + from, pos - from);
+        to += pos - from;
+        pos++;
+        uint32_t cp = '/';
+        if (escape != '/' && (escape != 'u' || !escaped_codepoint(s, sc->len, &pos, &cp)))
+            return false;
+        to += write_codepoint(cp, to);
+        from = ++pos;
+    }
+}
+
+[[gnu::noinline]] static size_t write_nested(json_scan *sc, json_special sp, size_t at,
+                                             json_scalar *val)
+{
+    const char *s       = sc->s;
+    size_t      len     = sc->len;
+    char       *text    = arena_tail(sc->a, len - at);
+    char       *to      = text;
+    uint64_t    objects = 0;
+    int         depth   = 0;
+    bool        key     = false;
+    if (!text)
+        return 0;
+    for (size_t i = at;;) {
+        unsigned char c = token(s, len, &i);
+        if (key) {
+            if (c != '"' || !write_string(sc, &sp, &i, &to) || token(s, len, &i) != ':')
+                return NOT_JSON;
+            *to++ = ':';
+            i++;
+            c = token(s, len, &i);
+        }
+        if (c == '{' || c == '[') {
+            depth++;
+            objects = objects << 1 | (c == '{');
+            *to++   = (char)c;
+            i++;
+            if (token(s, len, &i) != c + 2) {
+                if (depth == JSON_MAX_DEPTH)
+                    return NOT_JSON;
+                key = c == '{';
+                continue;
+            }
+        } else if (c == '"') {
+            if (!write_string(sc, &sp, &i, &to))
+                return NOT_JSON;
+        } else {
+            size_t end = scalar_end(sc, i, c);
+            if (!end)
+                return NOT_JSON;
+            mem_copy(to, s + i, end - i);
+            to += end - i;
+            i = end;
+        }
+        while ((c = token(s, len, &i)) == (objects & 1 ? '}' : ']')) {
+            *to++ = (char)c;
+            i++;
+            objects >>= 1;
+            if (--depth)
+                continue;
+            size_t n = (size_t)(to - text);
+            if (!utf8_valid(text, n))
+                return 0;
+            val->s   = arena_alloc(sc->a, n);
+            val->len = n;
+            return i;
+        }
+        if (c != ',')
+            return NOT_JSON;
+        *to++ = ',';
+        i++;
+        key = objects & 1;
+    }
+}
+
+[[gnu::noinline]] static size_t scan_nested(json_scan *sc, json_special sp, size_t at,
+                                            json_scalar *val)
+{
+    val->kind = sc->s[at] == '{' ? JSON_OBJECT : JSON_ARRAY;
+    if (sc->nested_as_text) {
+        size_t end = written_form_end(sc, sp, at);
+        val->s     = sc->s + at;
+        val->len   = end - at;
+        if (!end)
+            end = write_nested(sc, sp, at, val);
+        if (end && end != NOT_UTF8)
+            return end == NOT_JSON ? 0 : end;
+    }
+    sc->i       = at;
+    val->s      = nullptr;
+    val->len    = 0;
+    val->nested = parse_value(sc, 1);
+    return val->nested ? sc->i : 0;
+}
+
+static inline __attribute__((always_inline)) bool scan_value_at(json_scan *sc, json_special *sp,
+                                                                size_t at, json_scalar *val,
+                                                                size_t *next)
 {
     const char *s   = sc->s;
     size_t      len = sc->len;
@@ -744,7 +1018,7 @@ static inline __attribute__((always_inline)) bool scan_value_at(json_scan *sc, s
         return scan_number_at(sc, at, val, next);
     if (s[at] == '"') {
         val->kind = JSON_STRING;
-        return scan_string(sc, at, &val->s, &val->len, next);
+        return scan_string(sc, sp, at, &val->s, &val->len, next);
     }
     switch (s[at]) {
     case 't':
@@ -774,35 +1048,15 @@ static inline __attribute__((always_inline)) bool scan_value_at(json_scan *sc, s
         return true;
     case '{':
     case '[': {
-        sc->i               = at;
-        const json_value *v = parse_value(sc, 1);
-        if (!v)
+        size_t end = scan_nested(sc, *sp, at, val);
+        if (!end)
             return false;
-        val->kind   = v->kind;
-        val->nested = v;
-        val->s      = nullptr;
-        val->len    = 0;
-        *next       = sc->i;
+        *next = end;
         return true;
     }
     default:
         return scan_number_at(sc, at, val, next);
     }
-}
-
-static inline unsigned char byte_at(const char *s, size_t len, size_t i)
-{
-    return i < len ? (unsigned char)s[i] : 0;
-}
-
-static inline __attribute__((always_inline)) unsigned char token(const char *s, size_t len,
-                                                                 size_t *i)
-{
-    unsigned char c = byte_at(s, len, *i);
-    if (c > ' ')
-        return c;
-    *i = blanks(s, len, *i);
-    return byte_at(s, len, *i);
 }
 
 int json_scan_batch(json_scan *sc, json_scan_member *restrict out, uint32_t max, uint32_t *count)
@@ -811,12 +1065,13 @@ int json_scan_batch(json_scan *sc, json_scan_member *restrict out, uint32_t max,
     if (!sc->open)
         return -1;
 
-    const char *s     = sc->s;
-    size_t      len   = sc->len;
-    size_t      i     = sc->i;
-    bool        first = sc->first;
-    uint32_t    n     = 0;
-    int         rc    = 1;
+    const char  *s     = sc->s;
+    size_t       len   = sc->len;
+    size_t       i     = sc->i;
+    bool         first = sc->first;
+    uint32_t     n     = 0;
+    int          rc    = 1;
+    json_special sp    = sc->special;
     while (n < max) {
         unsigned char c = token(s, len, &i);
         if (c == '}') {
@@ -835,20 +1090,21 @@ int json_scan_batch(json_scan *sc, json_scan_member *restrict out, uint32_t max,
 
         json_scan_member *m = &out[n];
         size_t            next;
-        if (c != '"' || !scan_string(sc, i, &m->key, &m->key_len, &next))
+        if (c != '"' || !scan_string(sc, &sp, i, &m->key, &m->key_len, &next))
             goto malformed;
         i = next;
         if (token(s, len, &i) != ':')
             goto malformed;
         i++;
-        if (!token(s, len, &i) || !scan_value_at(sc, i, &m->val, &next))
+        if (!token(s, len, &i) || !scan_value_at(sc, &sp, i, &m->val, &next))
             goto malformed;
         i = next;
         n++;
     }
-    sc->i     = i;
-    sc->first = first;
-    *count    = n;
+    sc->i       = i;
+    sc->first   = first;
+    sc->special = sp;
+    *count      = n;
     return rc;
 
 malformed:
@@ -891,9 +1147,10 @@ int json_scan_prefixed(json_scan *sc, json_scan_member *restrict out, uint32_t m
     if (!sc->open || !sc->first || !expected || expected >= max)
         return json_scan_batch(sc, out, max, count);
 
-    const char *s = sc->s;
-    size_t      i = sc->i - 1;
-    uint32_t    n = 0;
+    const char  *s  = sc->s;
+    size_t       i  = sc->i - 1;
+    uint32_t     n  = 0;
+    json_special sp = sc->special;
     for (; n < expected; n++) {
         const json_key_prefix *prefix = &prefixes[n];
         size_t                 width  = (size_t)prefix->len + 4;
@@ -902,16 +1159,17 @@ int json_scan_prefixed(json_scan *sc, json_scan_member *restrict out, uint32_t m
             break;
         out[n].key     = s + i + 2;
         out[n].key_len = prefix->len;
-        if (!scan_value_at(sc, i + width, &out[n].val, &i)) {
+        if (!scan_value_at(sc, &sp, i + width, &out[n].val, &i)) {
             sc->open = false;
             *count   = n;
             return -1;
         }
     }
     if (n) {
-        *matched  = n;
-        sc->first = false;
-        sc->i     = i;
+        *matched    = n;
+        sc->first   = false;
+        sc->i       = i;
+        sc->special = sp;
         if (n == expected && sc->len - i == 1 && s[i] == '}') {
             sc->open = false;
             sc->i++;

@@ -75,6 +75,7 @@ struct pipeline {
     parse_layout layout;
     record_keys *keys;
     record_keys *raw_json_keys;
+    record_keys *mixed_json_keys;
     record_keys *spring_keys;
     record_keys *logfmt_keys;
     buf          rendered;
@@ -584,6 +585,7 @@ void pipeline_free(pipeline *p)
     free_scratch(p);
     record_keys_release(p->keys);
     record_keys_release(p->raw_json_keys);
+    record_keys_release(p->mixed_json_keys);
     record_keys_release(p->spring_keys);
     record_keys_release(p->logfmt_keys);
     free(p->merge_buf);
@@ -1529,7 +1531,9 @@ bool pipeline_emit(void *ud, const entry *e)
     // A queued record from an unrelated file can pin the general table
     // for an entire burst. Keep the fixed Spring names available throughout.
     record_keys **cache = &p->keys;
-    if (spec.layout == RECORD_KEYS_SPRING)
+    if (!pl.keys_plain)
+        cache = pl.layout == RECORD_KEYS_JSON && pl.layout_id ? &p->mixed_json_keys : nullptr;
+    else if (spec.layout == RECORD_KEYS_SPRING)
         cache = &p->spring_keys;
     else if (spec.layout == RECORD_KEYS_LOGFMT)
         cache = &p->logfmt_keys;
@@ -1537,7 +1541,7 @@ bool pipeline_emit(void *ud, const entry *e)
     bool raw = spec.layout == RECORD_KEYS_JSON && !spec.msg_parsed && spec.layout_id &&
                spec.keys_plain && spec.json_value_bytes + spec.field_count > RECORD_ROW_BYTES;
     record *rec = raw ? record_new_raw_json(&spec, &p->raw_json_keys)
-                      : record_new_cached(&spec, pl.keys_plain ? cache : nullptr);
+                      : record_new_cached(&spec, cache);
     if (!rec) {
         source_ack(e->src, seq);
         metric_inc(pml(p, e->src, PM_DROPPED_OOM, pl.severity));

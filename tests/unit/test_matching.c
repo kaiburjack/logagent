@@ -718,6 +718,84 @@ static void test_spring_shares_with_json_queued(void)
     CHECK_U64(record_live_bytes(), before);
 }
 
+static void test_json_shares_any_names(void)
+{
+    rig r;
+    if (!rig_up(&r, "redact: {keys: [token]}\n"
+                    "sinks: [{name: a, type: loki, url: 'http://loki:3100/loki/api/v1/push'}]\n"
+                    "routes: [{match: {}, sinks: [a]}]\n", nullptr))
+        return;
+    static constexpr unsigned MIXED = 12, LINES = 90;
+    static const char *const NAMES[] = { "service.name", "statusCode", "example.com/labels", "traceId" };
+    uint64_t before = record_live_bytes();
+    sink a = { 0 };
+    CHECK(sink_init(&a, "a", &keeps, 128, 1u << 20));
+    a.accepts_compact = true;
+    sink *sinks[] = { &a };
+    pipeline_configure(r.pipe, r.cfg, sinks, 1);
+    source *mixed = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 128);
+    source *plain = source_new("/var/log/pods/prod_web_uid/app/0.log", 1, 8, 128);
+    CHECK(mixed && plain);
+    if (mixed && plain) {
+        char line[512];
+        for (unsigned i = 0; i < LINES; i++) {
+            if (i < MIXED)
+                snprintf(line, sizeof(line),
+                         "{\"msg\":\"served\",\"service.name\":\"api\",\"statusCode\":%u,"
+                         "\"example.com/labels\":{\"tenant\":\"t%u\",\"tags\":[1,true]},"
+                         "\"traceId\":\"%s\"}",
+                         200 + i, i, i == 9 ? "token=fake" : "0123456789ab");
+            else
+                snprintf(line, sizeof(line), "{\"msg\":\"plain\",\"status\":%u,\"path\":\"/%u\"}",
+                         200 + i, i);
+            CHECK(emit_line(r.pipe, i < MIXED ? mixed : plain, 10 * (i + 1), line));
+        }
+        memset(line, '?', sizeof(line));
+        CHECK(mixed->field_keys && plain->field_keys && mixed->field_keys != plain->field_keys);
+        rig_down(&r);
+        for (unsigned i = 0; i < LINES; i++) {
+            record *rec = rqueue_pop(&a.q);
+            CHECK(rec != nullptr);
+            if (!rec)
+                break;
+            CHECK(rec->src == (i < MIXED ? mixed : plain));
+            if ((i && i < MIXED) || i > MIXED + 65)
+                CHECK(rec->shared_keys);
+            if (i < MIXED) {
+                char status[8], labels[64];
+                snprintf(status, sizeof(status), "%u", 200 + i);
+                snprintf(labels, sizeof(labels), "{\"tenant\":\"t%u\",\"tags\":[1,true]}", i);
+                const char *want[] = { "api", status, labels,
+                                       i == 9 ? "token=" REDACT_MASK : "0123456789ab" };
+                CHECK(!rec->keys_plain);
+                CHECK_U64(rec->field_count, _Countof(NAMES));
+                record_field_iter it;
+                log_field         f;
+                record_fields_begin(rec, &it);
+                size_t bytes = 0;
+                for (unsigned k = 0; k < _Countof(NAMES); k++) {
+                    bool next = record_field_next(&it, &f);
+                    CHECK(next);
+                    if (!next)
+                        break;
+                    CHECK_MEM(f.key, f.key_len, NAMES[k]);
+                    CHECK_MEM(f.val, f.val_len, want[k]);
+                    bytes += f.key_len + f.val_len;
+                }
+                CHECK(!record_field_next(&it, &f));
+                CHECK_U64(record_field_data_bytes(rec), bytes);
+            }
+            record_release(rec);
+        }
+    } else {
+        rig_down(&r);
+    }
+    source_release(mixed);
+    source_release(plain);
+    sink_destroy(&a);
+    CHECK_U64(record_live_bytes(), before);
+}
+
 static void test_json_fields_survive_changes(void)
 {
 #define JSON_CONFIG                                                                             \
@@ -1096,7 +1174,7 @@ static void test_idle_pipeline_releases_scratch(void)
     source *src = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 8);
     CHECK(src != nullptr);
     if (src) {
-        static const char line[] = "{\"msg\":\"token=secret\",\"data\":{\"n\":1}}";
+        static const char line[] = "{\"msg\":\"token=secret\",\"data\":{\"n\": 1}}";
         CHECK(emit_line(r.pipe, src, 10, line));
         pipeline_rest(r.pipe);
         pipeline_rest(r.pipe);
@@ -2191,6 +2269,7 @@ void suite_matching(void)
     arena_init(&g_arena, 32 * 1024);
     test_run("matching/json-severity-after-layout-change", test_json_severity_after_layout_change);
     test_run("matching/logfmt-severity-after-layout-change", test_logfmt_severity_after_layout_change);
+    test_run("matching/json-shares-any-names", test_json_shares_any_names);
     test_run("matching/json-fields-survive-changes", test_json_fields_survive_changes);
     test_run("matching/raw-json-field-spans", test_raw_json_field_spans);
     test_run("matching/spring-shares-with-json-queued", test_spring_shares_with_json_queued);

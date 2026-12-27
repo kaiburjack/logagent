@@ -77,16 +77,21 @@ bool json_lines_feed(json_lines *lines, const char *data, size_t len, size_t max
 const json_value *json_object_get(const json_value *v, const char *key);
 
 typedef struct {
-    arena      *a;
-    const char *s;
-    size_t      len;
-    size_t      i;
-    bool        failed;
-    json_value *pending;
-    bool        open;
-    bool        first;
-    size_t pad_at;
-    char   pad[32];
+    size_t   at;
+    uint64_t bits;
+} json_special;
+
+typedef struct {
+    arena       *a;
+    const char  *s;
+    size_t       len;
+    size_t       i;
+    bool         failed;
+    json_value  *pending;
+    bool         open;
+    bool         first;
+    bool         nested_as_text;
+    json_special special;
 } json_scan;
 
 typedef struct {
@@ -112,7 +117,7 @@ typedef struct {
 int json_scan_batch(json_scan *sc, json_scan_member *restrict out, uint32_t max, uint32_t *count);
 
 typedef struct {
-    char    text[36];
+    char    text[44];
     uint8_t len;
 } json_key_prefix;
 

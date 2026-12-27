@@ -65,6 +65,36 @@ static void check_lines(const uint8_t *data, size_t size)
     buf_free(&split);
 }
 
+static void check_nested_text(arena *a, const char *text, size_t len, const json_value *obj)
+{
+    json_scan sc;
+    if (!json_scan_begin(&sc, a, text, len))
+        return;
+    sc.nested_as_text    = true;
+    const json_member *m = obj ? obj->u.obj.first : nullptr;
+    const char        *key;
+    size_t             key_len;
+    json_scalar        v;
+    int                rc;
+    while ((rc = json_scan_next(&sc, &key, &key_len, &v)) > 0) {
+        if (!obj || (v.kind != JSON_OBJECT && v.kind != JSON_ARRAY)) {
+            m = m ? m->next : nullptr;
+            continue;
+        }
+        FUZZ_ASSERT(m && m->value->kind == v.kind, "the kind of a nested value changed");
+        FUZZ_ASSERT(!v.s != !v.nested, "a nested value is neither text nor a tree, or both");
+        if (v.s) {
+            buf written = BUF_INIT;
+            json_write(&written, m->value);
+            FUZZ_ASSERT(written.len == v.len && !memcmp(written.p, v.s, v.len),
+                        "the text of a nested value differs from its written form");
+            buf_free(&written);
+        }
+        m = m->next;
+    }
+    FUZZ_ASSERT((rc == 0) == (obj != nullptr), "text for nested values changed what is accepted");
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     check_lines(data, size);
@@ -136,6 +166,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     } else {
         FUZZ_ASSERT(obj == nullptr, "the scanner declined a line the tree took");
     }
+    check_nested_text(a, (const char *)data, size, obj);
 
     buf b = { 0 };
     if (obj)

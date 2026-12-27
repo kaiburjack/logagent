@@ -382,7 +382,7 @@ static void test_writer(void)
     buf_free(&b);
 }
 
-static bool scan_agrees(const char *text, size_t len)
+static bool scan_of_copy_agrees(const char *text, size_t len)
 {
     arena_reset(&g_arena);
     const json_value *obj = json_parse_object(&g_arena, text, len);
@@ -415,11 +415,23 @@ static bool scan_agrees(const char *text, size_t len)
     }
 }
 
-static void test_scan_windows_and_pad(void)
+static bool scan_agrees(const char *text, size_t len)
 {
-    char text[256];
-    for (unsigned len = 0; len <= 40; len++) {
-        char run[48];
+    char *copy = malloc(len ? len : 1);
+    CHECK(copy != nullptr);
+    if (!copy)
+        return false;
+    memcpy(copy, text, len);
+    bool agrees = scan_of_copy_agrees(copy, len);
+    free(copy);
+    return agrees;
+}
+
+static void test_scan_blocks_and_ends(void)
+{
+    char text[512];
+    for (unsigned len = 0; len <= 200; len++) {
+        char run[208];
         memset(run, 'x', len);
         run[len] = '\0';
         size_t n = (size_t)snprintf(text, sizeof(text), "{\"a\":\"%s\"}", run);
@@ -438,12 +450,24 @@ static void test_scan_windows_and_pad(void)
         CHECK(scan_agrees(text, n));
         n = (size_t)snprintf(text, sizeof(text), "{\"a\":%u%s}", len, len % 2 ? ".5" : "");
         CHECK(scan_agrees(text, n));
+        n = (size_t)snprintf(text, sizeof(text), "{\"%s\":\"\",\"b\":\"\\\\\",\"c\":\"%.7s\"}", run,
+                             run);
+        CHECK(scan_agrees(text, n));
+        for (size_t cut = n - 24; cut < n; cut++)
+            CHECK(scan_agrees(text, cut));
+        n = (size_t)snprintf(text, sizeof(text), "{\"a\":1%0*u,\"b\":\"c\",\"d\":\"%.9s\"}",
+                             (int)len + 1, 0u, run);
+        CHECK(scan_agrees(text, n));
+        n = (size_t)snprintf(text, sizeof(text), "{\"a\":[ \"%s\"],\"b\":\"c\",\"d\":\"%.9s\"}",
+                             run, run);
+        CHECK(scan_agrees(text, n));
         if (len) {
+            static const char ODD[] = { '\0', '\t', '\x1f', ' ', '\x7f' };
             n = (size_t)snprintf(text, sizeof(text), "{\"a\":\"%s\"}", run);
-            text[6 + len / 2] = '\t';
-            CHECK(scan_agrees(text, n));
-            text[6 + len / 2] = '\0';
-            CHECK(scan_agrees(text, n));
+            for (size_t i = 0; i < _Countof(ODD); i++) {
+                text[6 + len / 2] = ODD[i];
+                CHECK(scan_agrees(text, n));
+            }
         }
     }
     static const char *const SHORT[] = {
@@ -703,11 +727,290 @@ static void check_prefixed(const char *text, size_t len, const json_key_prefix *
     } while (rc > 0);
 }
 
+typedef enum { NESTED_REFUSED, NESTED_TREE, NESTED_COPY, NESTED_SPAN } nested_form;
+
+static nested_form scan_nested(const char *text, size_t len, bool as_text, buf *out)
+{
+    buf_reset(out);
+    json_scan sc;
+    if (!json_scan_begin(&sc, &g_arena, text, len))
+        return NESTED_REFUSED;
+    sc.nested_as_text = as_text;
+    json_scan_member m[2];
+    uint32_t         n;
+    if (json_scan_batch(&sc, m, _Countof(m), &n) != 0)
+        return NESTED_REFUSED;
+    const json_scalar *v = &m[0].val;
+    CHECK_U64(n, 1);
+    CHECK((v->s != nullptr) != (v->nested != nullptr));
+    CHECK(v->kind == JSON_OBJECT || v->kind == JSON_ARRAY);
+    if (v->s)
+        MUST_OK(buf_append(out, v->s, v->len));
+    else
+        MUST_OK(json_write(out, v->nested));
+    CHECK(out->p[0] == (v->kind == JSON_OBJECT ? '{' : '['));
+    if (!v->s)
+        return NESTED_TREE;
+    bool inside = (uintptr_t)v->s - (uintptr_t)text < len;
+    CHECK(!inside || v->s + v->len < text + len);
+    return inside ? NESTED_SPAN : NESTED_COPY;
+}
+
+static void check_nested(const char *text, size_t len, nested_form want)
+{
+    buf tree = BUF_INIT, direct = BUF_INIT;
+    arena_reset(&g_arena);
+    CHECK(arena_alloc(&g_arena, 1) != nullptr);
+    CHECK(scan_nested(text, len, false, &tree) == (want ? NESTED_TREE : NESTED_REFUSED));
+    nested_form got = scan_nested(text, len, true, &direct);
+    if (got != want || direct.len != tree.len || (tree.len && memcmp(direct.p, tree.p, tree.len)))
+        test_failf(__FILE__, __LINE__, "%.*s has form %d, expected %d: %.*s instead of %.*s",
+                   (int)len, text, got, want, (int)direct.len, direct.len ? direct.p : "",
+                   (int)tree.len, tree.len ? tree.p : "");
+    buf_free(&tree);
+    buf_free(&direct);
+}
+
+static void test_nested_values_in_written_form(void)
+{
+    static const struct {
+        const char *value;
+        nested_form form;
+    } CASES[] = {
+        { "{}", NESTED_SPAN },
+        { "[]", NESTED_SPAN },
+        { "[{},[],{\"a\":{}}]", NESTED_SPAN },
+        { "[{\"a\":1},{\"b\":2}]", NESTED_SPAN },
+        { "{\"a\":[1,2],\"b\":3}", NESTED_SPAN },
+        { "{\"file\":\"main.go\",\"line\":\"7\",\"function\":\"main.handle\"}", NESTED_SPAN },
+        { "[0,-1,1.5,-2e10,3E-2,123456789012345678901234567890,true,false,null,\"\"]", NESTED_SPAN },
+        { "{\"a\":[1,{\"b\":[true,{\"c\":\"0123456789abcdef0123456789\"}]}],\"a\":2}", NESTED_SPAN },
+        { "{\"gr\xc3\xbc\xc3\x9f\x65\":\"\xe6\x97\xa5\xf0\x9f\x98\x80\"}", NESTED_SPAN },
+        { "{\"del\":\"\x7f\"}", NESTED_SPAN },
+        { "{\"a\": 1}", NESTED_COPY },
+        { "[1, 2]", NESTED_COPY },
+        { "[ ]", NESTED_COPY },
+        { "{\"a\":1\t}", NESTED_COPY },
+        { "{\"a\\u0062\":1}", NESTED_COPY },
+        { "[\"a\\\"b\"]", NESTED_SPAN },
+        { "{\"a\":\"line\\nnext\"}", NESTED_SPAN },
+        { "{\"\\\"\\\\\\b\\f\\n\\r\\t\":\"\\\\\"}", NESTED_SPAN },
+        { "{\"stack\":\"Error: no\\n    at main (/app/index.js:1:2)\\n    at run\\n\"}", NESTED_SPAN },
+        { "{\"etag\":\"W/\\\"0123456789\\\"\",\"ua\":\"\\\"Chromium\\\";v=\\\"99\\\"\"}", NESTED_SPAN },
+        { "[\"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"]", NESTED_SPAN },
+        { "[\"a\\/b\"]", NESTED_COPY },
+        { "[\"\\u001b[0m\"]", NESTED_COPY },
+        { "[\"\\n\\u00e9\"]", NESTED_COPY },
+        { "[\"\\x\"]", NESTED_REFUSED },
+        { "[\"\\\"]", NESTED_REFUSED },
+        { "[\"\xc3\\n\"]", NESTED_TREE },
+        { "[\"\xff\"]", NESTED_TREE },
+        { "{\"cut\xc3\":1}", NESTED_TREE },
+        { "[1,]", NESTED_REFUSED },
+        { "[,1]", NESTED_REFUSED },
+        { "{\"a\":1,}", NESTED_REFUSED },
+        { "{\"a\"}", NESTED_REFUSED },
+        { "{\"a\",1}", NESTED_REFUSED },
+        { "{1:2}", NESTED_REFUSED },
+        { "[1:2]", NESTED_REFUSED },
+        { "[1}", NESTED_REFUSED },
+        { "{\"a\":1]", NESTED_REFUSED },
+        { "[01]", NESTED_REFUSED },
+        { "[1.]", NESTED_REFUSED },
+        { "[1e]", NESTED_REFUSED },
+        { "[-]", NESTED_REFUSED },
+        { "[tru]", NESTED_REFUSED },
+        { "[nulll]", NESTED_REFUSED },
+        { "[\"a\x01\"]", NESTED_REFUSED },
+        { "{ \"a\" : [ 1 , { } , [\t] , \"b c\" ] , \"d\" : null }", NESTED_COPY },
+        { "{\"a\":1,\n \"b\":{\r\"c\":-1.5e+3}}", NESTED_COPY },
+        { "{\"method\": \"GET\", \"path\": \"/a/b\", \"tls\": true, \"via\": [\"x\", \"y\"]}", NESTED_COPY },
+        { "{\"\\u0041\\/\":\"\\\"\\u0022\\\\\\u005c\\u000a\\u0000\\u007f\"}", NESTED_COPY },
+        { "[\"\\ud83d\\ude00\",\"\\ud83d\",\"\\ude00\",\"\\ud83d\\u0041\",\"\\ud83d\\ud83d\\ude00\"]", NESTED_COPY },
+        { "[\"\\u00e9\\u20ac\", \"0123456789abcdef\\/0123456789abcdef\\n\"]", NESTED_COPY },
+        { "[ \"\xe6\x97\xa5\"]", NESTED_COPY },
+        { "{\"a\": \"a plain text of more than sixteen bytes\"}", NESTED_COPY },
+        { "[ \"0123456789abcde\\\"\",\"0123456789abcde\\u0041\"]", NESTED_COPY },
+        { "[ \"\xe6\x97\"]", NESTED_TREE },
+        { "[\"\\u00e9\xff\"]", NESTED_TREE },
+        { "[\"\\ud83d\\ude0\"]", NESTED_REFUSED },
+        { "[\"\\u12g4\"]", NESTED_REFUSED },
+        { "[\"\\/\x01\"]", NESTED_REFUSED },
+        { "[ \"a\"b ]", NESTED_REFUSED },
+        { "{ \"a\" 1 }", NESTED_REFUSED },
+        { "{ \"a\" : }", NESTED_REFUSED },
+        { "{ \"a\" : 1 , }", NESTED_REFUSED },
+        { "{ 1 : 1 }", NESTED_REFUSED },
+        { "[ 1 2 ]", NESTED_REFUSED },
+        { "[1 :2]", NESTED_REFUSED },
+        { "{\"a\": 1;\"b\": 2}", NESTED_REFUSED },
+        { "[ 1 , ]", NESTED_REFUSED },
+        { "[ 1 }", NESTED_REFUSED },
+        { "[ tru ]", NESTED_REFUSED },
+        { "[ 1. ]", NESTED_REFUSED },
+        { "[ \v1 ]", NESTED_REFUSED },
+        { "{\r\"a\":1}", NESTED_COPY },
+        { "{\"a\":1\r}", NESTED_COPY },
+        { "[1,\n2]", NESTED_COPY },
+        { "{a\":1}", NESTED_REFUSED },
+        { "{ a\":1}", NESTED_REFUSED },
+        { "{ \"b\":1,a\":1}", NESTED_REFUSED },
+        { "[\"a\x01n\"]", NESTED_REFUSED },
+        { "[ \"a\x01n\"]", NESTED_REFUSED },
+        { "[ \"a\x01/\"]", NESTED_REFUSED },
+        { "[\"a\nn\"]", NESTED_REFUSED },
+    };
+    char text[256];
+    for (size_t i = 0; i < _Countof(CASES); i++) {
+        size_t n = (size_t)snprintf(text, sizeof(text), "{\"k\":%s}", CASES[i].value);
+        for (size_t len = 1; len < n; len++)
+            check_nested(text, len, NESTED_REFUSED);
+        check_nested(text, n, CASES[i].form);
+        n = (size_t)snprintf(text, sizeof(text), "{ \"k\" : %s \t }", CASES[i].value);
+        check_nested(text, n, CASES[i].form);
+    }
+    for (int depth = 1; depth <= JSON_MAX_DEPTH + 4; depth++) {
+        for (int kind = 0; kind < 8; kind++) {
+            bool filled = kind & 1, object = kind & 2, blank = kind & 4;
+            buf  b      = BUF_INIT;
+            MUST_OK(buf_puts(&b, "{\"k\":"));
+            for (int i = 0; i < depth; i++) {
+                MUST_OK(buf_puts(&b, i + 1 < depth && object ? "{\"k\":" : "["));
+                if (blank)
+                    MUST_OK(buf_putc(&b, ' '));
+            }
+            if (filled)
+                MUST_OK(buf_putc(&b, '1'));
+            for (int i = depth; i-- > 0;)
+                MUST_OK(buf_putc(&b, i + 1 < depth && object ? '}' : ']'));
+            MUST_OK(buf_putc(&b, '}'));
+            check_nested(b.p, b.len, depth + filled > JSON_MAX_DEPTH ? NESTED_REFUSED
+                                     : blank                         ? NESTED_COPY
+                                                                     : NESTED_SPAN);
+            buf_free(&b);
+        }
+    }
+}
+
+static void test_every_escape_in_a_nested_value(void)
+{
+    char text[96];
+    for (unsigned c = 1; c < 256; c++) {
+        size_t n = (size_t)snprintf(text, sizeof(text), "{\"k\":[\"ab\\%cd\"]}", (int)c);
+        check_nested(text, n, c == '/' ? NESTED_COPY : c != 'u' && strchr("\"\\bfnrt", (int)c)
+                                                     ? NESTED_SPAN : NESTED_REFUSED);
+        n = (size_t)snprintf(text, sizeof(text), "{\"k\":[ \"ab\\%cd\"]}", (int)c);
+        check_nested(text, n, c != 'u' && strchr("/\"\\bfnrt", (int)c) ? NESTED_COPY : NESTED_REFUSED);
+    }
+    for (unsigned c = 0; c <= 0xFFFF; c += c < 0x900 || c - 0xD7F0 < 0x830 ? 1 : 61) {
+        size_t n = (size_t)snprintf(text, sizeof(text), "{\"k\":{\"a\\u%04x\":\"\\uD83D\\u%04X.\"}}", c, c);
+        check_nested(text, n, NESTED_COPY);
+    }
+}
+
+static void test_nested_values_side_by_side(void)
+{
+    static const char line[] = "{\"a\":{\"x\": 1},\"b\":[\"\\u0041\"],\"c\":\"d\\/e\",\"f\":{\"y\":2},\"g\":[ ]}";
+    static const char *const WANT[] = { "{\"x\":1}", "[\"A\"]", "d/e", "{\"y\":2}", "[]" };
+    json_scan        sc;
+    json_scan_member m[8];
+    uint32_t         n;
+    arena_reset(&g_arena);
+    CHECK(arena_alloc(&g_arena, 1) != nullptr);
+    CHECK(json_scan_begin(&sc, &g_arena, line, sizeof(line) - 1));
+    sc.nested_as_text = true;
+    CHECK(json_scan_batch(&sc, m, _Countof(m), &n) == 0);
+    CHECK_U64(n, _Countof(WANT));
+    for (uint32_t i = 0; i < n; i++)
+        CHECK_MEM(m[i].val.s, m[i].val.len, WANT[i]);
+}
+
+static void check_nested_then_string(const char *text, size_t len, const char *after)
+{
+    char *copy = malloc(len);
+    CHECK(copy != nullptr);
+    if (!copy)
+        return;
+    memcpy(copy, text, len);
+    arena_reset(&g_arena);
+    CHECK(arena_alloc(&g_arena, 1) != nullptr);
+    const json_value *obj = json_parse_object(&g_arena, copy, len);
+    CHECK((obj != nullptr) == (after != nullptr));
+    json_scan        sc;
+    json_scan_member m[3];
+    uint32_t         n;
+    CHECK(json_scan_begin(&sc, &g_arena, copy, len));
+    sc.nested_as_text = true;
+    int rc            = json_scan_batch(&sc, m, _Countof(m), &n);
+    CHECK(rc == (after ? 0 : -1));
+    if (obj && !rc) {
+        buf want = BUF_INIT;
+        MUST_OK(json_write(&want, json_object_get(obj, "k")));
+        CHECK_U64(n, 2);
+        CHECK_MEM(m[1].val.s, m[1].val.len, after);
+        if (m[0].val.len != want.len || memcmp(m[0].val.s, want.p, want.len))
+            test_failf(__FILE__, __LINE__, "%.*s became %.*s instead of %.*s", (int)len, text,
+                       (int)m[0].val.len, m[0].val.s, (int)want.len, want.p);
+        buf_free(&want);
+    }
+    free(copy);
+}
+
+static void test_nested_values_across_blocks(void)
+{
+    static const char *const AROUND[][2] = {
+        { "[\"", "\",\"\\\\\"]" },
+        { "[\"", "\", \"\\u0041\\\"\"]" },
+        { "{\"", "\":{\"x\":\"\\n\\\"\"},\"y\":[]}" },
+        { "{\"", "\":{\"x\":\"\\/\"},\"y\":[ ]}" },
+        { "[\"\\\"", "\\\\\",-1.5e3,null]" },
+    };
+    static const size_t AFTER[] = { 0, 1, 40, 70 };
+    char                text[512], run[208], after[80];
+    for (size_t len = 0; len <= 200; len++) {
+        memset(run, 'x', len);
+        run[len] = '\0';
+        for (size_t f = 0; f < _Countof(AROUND); f++) {
+            for (size_t a = 0; a < _Countof(AFTER); a++) {
+                memset(after, 'y', AFTER[a]);
+                after[AFTER[a]] = '\0';
+                size_t n = (size_t)snprintf(text, sizeof(text), "{\"k\":%s%s%s,\"b\":\"%s\"}",
+                                            AROUND[f][0], run, AROUND[f][1], after);
+                check_nested_then_string(text, n, after);
+                check_nested_then_string(text, n - 1 - len % 12, nullptr);
+            }
+        }
+    }
+}
+
+static void test_nested_value_without_room(void)
+{
+    static const char spaced[] = "{\"k\":{\"a\": [1, 2, 3], \"b\": \"\\u00e9\\/\"}}";
+    buf         want = BUF_INIT, got = BUF_INIT;
+    nested_form first = NESTED_COPY;
+    arena_reset(&g_arena);
+    CHECK(arena_alloc(&g_arena, 1) != nullptr);
+    CHECK(scan_nested(spaced, sizeof(spaced) - 1, true, &want) == NESTED_COPY);
+    CHECK_MEM(want.p, want.len, "{\"a\":[1,2,3],\"b\":\"\xc3\xa9/\"}");
+    unsigned rounds = 0;
+    for (; first == NESTED_COPY && rounds < 1u << 20; rounds++) {
+        arena_mark mark = arena_save(&g_arena);
+        first           = scan_nested(spaced, sizeof(spaced) - 1, true, &got);
+        CHECK_MEM(got.p, got.len, "{\"a\":[1,2,3],\"b\":\"\xc3\xa9/\"}");
+        arena_rewind(&g_arena, mark);
+        CHECK(arena_alloc(&g_arena, 16) != nullptr);
+    }
+    CHECK(first == NESTED_TREE && rounds > 1);
+    buf_free(&want);
+    buf_free(&got);
+}
+
 static void test_prefix_scanner_boundaries(void)
 {
     json_key_prefix keys[3];
     CHECK(!json_key_prefix_init(keys, "", 0, true));
-    CHECK(!json_key_prefix_init(keys, "123456789012345678901234567890123", 33, true));
+    CHECK(json_key_prefix_init(keys, "1234567890123456789012345678901234567890", 40, true));
+    CHECK(!json_key_prefix_init(keys, "12345678901234567890123456789012345678901", 41, true));
     CHECK(!json_key_prefix_init(keys, "a\0b", 3, true));
     CHECK(!json_key_prefix_init(keys, "a\"b", 3, true));
     CHECK(!json_key_prefix_init(keys, "a\\b", 3, true));
@@ -752,10 +1055,15 @@ void suite_json(void)
     test_run("json/object-only", test_parse_object_only);
     test_run("json/depth-limit", test_depth_limit);
     test_run("json/writer", test_writer);
-    test_run("json/scan-windows-and-pad", test_scan_windows_and_pad);
+    test_run("json/scan-blocks-and-ends", test_scan_blocks_and_ends);
     test_run("json/escaped-runs", test_escaped_runs);
     test_run("json/unicode-escape-digits", test_unicode_escape_digits);
     test_run("json/escaped-arena-space", test_escaped_arena_space);
+    test_run("json/nested-values-in-written-form", test_nested_values_in_written_form);
+    test_run("json/every-escape-in-a-nested-value", test_every_escape_in_a_nested_value);
+    test_run("json/nested-values-side-by-side", test_nested_values_side_by_side);
+    test_run("json/nested-values-across-blocks", test_nested_values_across_blocks);
+    test_run("json/nested-value-without-room", test_nested_value_without_room);
     test_run("json/scan-batch-boundaries", test_scan_batch_boundaries);
     test_run("json/prefix-scanner-boundaries", test_prefix_scanner_boundaries);
 

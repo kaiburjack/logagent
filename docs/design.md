@@ -261,9 +261,9 @@ an open group. A changed join program closes the old group before the next
 line, while a format change applies when an event is emitted. See
 [reload and recovery](join.md#reload-and-recovery).
 
-**Repeated JSON keys can share one layout.** The pipeline uses 1,256 bytes on a 64-bit build
-to remember the ordered names and roles of a complete, flat object with fewer than 32 members.
-Each name must fit in 32 bytes and be safe to write between quotes without escaping. The scanner
+**Repeated JSON keys can share one layout.** The pipeline uses 1,512 bytes on a 64-bit build
+to remember the ordered names and roles of a complete object with fewer than 32 members.
+Each name must fit in 40 bytes and be safe to write between quotes without escaping. The scanner
 compares each key together with its quotes, colon and opening brace or comma. For prefixes up
 to 16 bytes, two word comparisons cover the whole prefix, overlapping when necessary.
 It parses every value anew. If a comparison fails, ordinary scanning resumes at that member.
@@ -291,6 +291,15 @@ pattern. Each pattern is tied to a layout ID and checks the whole line,
 including whitespace, punctuation, digit ranges, unescaped strings and skipped
 nulls. The parser reads levels and timestamps from the current input and checks
 the current field limits. A mismatch falls back to the ordinary JSON scanner.
+**A nested value becomes text without a tree.** The parser lifts an object or array as compact
+JSON text. When the line already holds that text, without whitespace and with no escapes other than
+`\"`, `\\`, `\b`, `\f`, `\n`, `\r` and `\t`, one pass checks the grammar and the depth, a second one
+checks the UTF-8 encoding, and the field borrows the bytes. A value that differs only in whitespace
+or other escapes is copied to scratch memory in one more pass, which drops the whitespace and
+decodes those escapes. A line with such values can use a remembered layout. If a pass ends at a byte
+that no JSON value can have there, for example because the line is cut or contains `NaN`, the line is
+not JSON and nothing is read again. Only a value with invalid UTF-8, or one in a line longer than
+the free part of the scratch block, is parsed into a tree and written anew.
 
 **Redaction can skip short strings.** A key in a message needs room for a separator
 and at least one byte of value. The shortest token shape is `Basic ` followed by four
@@ -380,15 +389,21 @@ until its last reference drains, including across a sink replacement. Batch
 limits still use the full message length.
 
 **Queued records can share field names, values and message prefixes.** Each pipeline allocates
-up to four tables on demand. Logfmt, the fixed four-field Spring layout and
-large raw JSON objects each have their own table. Other records use the general
-table. This lets a Spring batch share repeated fields even while another file's
-queued JSON records use the general table. Each table holds up to 512 bytes
-of length-prefixed names. Records with at least two plain keys and
-one-byte field lengths can use the table through their source. The source holds one pointer
-and counts its queued records using the table. The table counts those sources. The first
-such record from a file connects the two and the last one released disconnects them, even
-if the file was removed or its read position reset in the meantime.
+up to five tables on demand. Logfmt, the fixed four-field Spring layout,
+large raw JSON objects and JSON objects with mixed names each have their own table.
+Other records use the general table. This lets a Spring batch share repeated fields
+even while another file's queued JSON records use the general table. Each table holds
+up to 512 bytes of length-prefixed names. A plain name has at most 64 bytes, starts with
+a lower-case letter and continues with lower-case letters, digits and underscores. Names
+such as `log.level`, `statusCode` or `_id` make an object mixed, and it uses a table only
+if its layout is verified. Encoders still convert such a name for every record where the
+destination requires it.
+
+Records with at least two keys and one-byte field lengths can use a table through their
+source. The source holds one pointer and counts its queued records using the table.
+The table counts those sources. The first such record from a file connects the two and
+the last one released disconnects them, even if the file was removed or its read position
+reset in the meantime.
 
 The table keeps the total number of name bytes used when sizing outgoing requests. Every
 name and length must match in order. The Spring parser can identify the fixed sequence

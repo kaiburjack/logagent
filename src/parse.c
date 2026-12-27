@@ -650,6 +650,7 @@ bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *c
     json_scan sc;
     if (!json_scan_begin(&sc, scratch, line, len))
         return false;
+    sc.nested_as_text = true;
 
     role_state rs = { .msg_rank = UINT32_MAX, .ts_rank = UINT32_MAX, .sev_rank = UINT32_MAX };
 

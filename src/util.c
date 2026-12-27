@@ -670,8 +670,18 @@ bool utf8_valid_walk(const char *s, size_t n)
 {
     const unsigned char *p = (const unsigned char *)s;
     for (size_t i = 0;;) {
-        while (i < n && p[i] < 0x80)
-            i++;
+        if (i < n && p[i] < 0x80) {
+            uint64_t high = 0;
+            for (; n - i >= 8; i += 8) {
+                high = load_u64(p + i) & SWAR_HIGHS;
+                if (high)
+                    break;
+            }
+            if (high)
+                i += swar_first(high);
+            while (!high && i < n && p[i] < 0x80)
+                i++;
+        }
         if (i >= n)
             return true;
         size_t seq = utf8_seq_len(p + i, n - i);
