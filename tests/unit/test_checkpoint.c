@@ -3476,9 +3476,10 @@ static void test_a_file_of_a_format_past_counting_is_a_newer_one(void)
 static void test_a_newer_file_outlives_a_start_that_writes_nothing(void)
 {
     fresh_copy_texts();
-    char path[512], aside[540];
+    char path[512], aside[540], linking[548];
     scratch_path(path, sizeof(path));
     snprintf(aside, sizeof(aside), "%s.v3", path);
+    snprintf(linking, sizeof(linking), "%s.tmp", aside);
     static const char newer[] = "logagent-positions 3\n1 2 3 4 5 /var/log/pods/x/app/0.log\n";
     FILE *f = fopen(path, "w");
     CHECK(f != nullptr);
@@ -3500,6 +3501,7 @@ static void test_a_newer_file_outlives_a_start_that_writes_nothing(void)
     CHECK(checkpoint_existed(next));
     const char *kept = slurp(aside);
     CHECK(kept != nullptr && strcmp(kept, newer) == 0);
+    CHECK(access(linking, F_OK) != 0);
 
     CHECK(checkpoint_flush(next) == 0);
     const char *own = slurp(path);
@@ -3511,6 +3513,7 @@ static void test_a_newer_file_outlives_a_start_that_writes_nothing(void)
     checkpoint_close(next);
     unlink(path);
     unlink(aside);
+    unlink(linking);
 }
 
 void suite_checkpoint(void)

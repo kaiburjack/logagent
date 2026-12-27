@@ -274,6 +274,7 @@ static void load(checkpoint *cp)
                       cp->path, version);
             cp->load_incomplete = true;
         } else {
+            (void)unlink(linking.p);
             log_error("checkpoint: %s was written by a newer version (format %d); it is kept "
                       "as %s, and every file is read from its start",
                       cp->path, version, aside.p);
