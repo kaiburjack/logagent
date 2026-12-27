@@ -5,6 +5,7 @@
 #include <netinet/in.h>
 #include <limits.h>
 #include <netdb.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -3514,6 +3515,18 @@ static void loki_config(env *e, int stub_port, const char *extra)
                "routes:\n"
                "  - { match: {}, sinks: [loki] }\n",
                stub_port, extra);
+}
+
+static void remove_pod_of(const char *log)
+{
+    char pod[400];
+    snprintf(pod, sizeof(pod), "%s", log);
+    for (int up = 0; up < 2; up++) {
+        char *slash = strrchr(pod, '/');
+        if (slash)
+            *slash = '\0';
+    }
+    it_rmtree(pod);
 }
 
 static void write_lines(const char *log, int n, const char *msg)
@@ -9728,14 +9741,7 @@ static void scenario_a_stop_sends_what_was_written_before_it(void)
     env_start_config(&e);
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 100, 10000));
 
-    char pod[400];
-    snprintf(pod, sizeof(pod), "%s", b);
-    for (int up = 0; up < 2; up++) {
-        char *slash = strrchr(pod, '/');
-        if (slash)
-            *slash = '\0';
-    }
-    it_rmtree(pod);
+    remove_pod_of(b);
 
     env_stop(&e);
     CHECK_U64(it_stub_counted(&g.api), 2000);
@@ -9815,14 +9821,7 @@ static void scenario_a_stop_counts_what_a_deleted_file_takes_with_it(void)
     g_agent_level = level;
     CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"loki\"}", 1, 10000));
 
-    char pod[400];
-    snprintf(pod, sizeof(pod), "%s", b);
-    for (int up = 0; up < 2; up++) {
-        char *slash = strrchr(pod, '/');
-        if (slash)
-            *slash = '\0';
-    }
-    it_rmtree(pod);
+    remove_pod_of(b);
 
     env_stop(&e);
     CHECK_U64(agent_count(&e, "was deleted, and"), 1);
@@ -9836,6 +9835,363 @@ static void scenario_a_stop_counts_what_a_deleted_file_takes_with_it(void)
     it_stub_stop(&loki);
     free(b);
     free(stays);
+    env_done(&e);
+}
+
+static void stop_with_every_sink_failing(int back_after_ms)
+{
+    env e;
+    env_init(&e);
+
+    enum { LOKI, ES, OTLP, SINKS };
+    it_stub stub[SINKS];
+    int     port[SINKS];
+    for (int i = 0; i < SINKS; i++)
+        port[i] = next_port();
+    char dir[2][512];
+    for (int i = 0; i < 2; i++) {
+        snprintf(dir[i], sizeof(dir[i]), "%s/stub%d", e.root, i);
+        CHECK(it_mkdirs(dir[i]) == 0);
+    }
+    CHECK(it_stub_start(&stub[LOKI], port[LOKI], dir[0], 503));
+    es_stub_start(&stub[ES], port[ES], &e, 503);
+    CHECK(it_stub_start(&stub[OTLP], port[OTLP], dir[1], 503));
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 503);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batches_in_flight: 3\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: es\n"
+               "    type: elasticsearch\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    index: logs-k8s\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: otlp\n"
+               "    type: otlp\n"
+               "    url: \"http://127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "  - name: gcp\n"
+               "    type: cloud_logging\n"
+               "    url: \"http://127.0.0.1:%d/v2/entries:write\"\n"
+               "    metadata_endpoint: \"127.0.0.1:%d\"\n"
+               "    batch_timeout: 100ms\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki, es, otlp, gcp] }\n"
+               "shutdown: { drain_timeout: 3s }\n",
+               port[LOKI], port[ES], port[OTLP], g.api_port, g.meta_port);
+    const char *level = g_agent_level;
+    g_agent_level     = "info";
+    env_start_config(&e);
+    g_agent_level = level;
+
+    write_lines(log, 3, "written while nothing accepts");
+    for (int i = 0; i < SINKS; i++)
+        CHECK(it_stub_wait_requests(&stub[i], 5, 20000));
+    CHECK(it_stub_wait_requests(&g.api, 5, 20000));
+
+    remove_pod_of(log);
+    if (back_after_ms) {
+        it_signal(&e.proc, SIGTERM);
+        it_sleep_ms(back_after_ms);
+    }
+    it_stub_respond(&stub[LOKI], 204);
+    it_stub_respond(&stub[ES], 200);
+    it_stub_respond(&stub[OTLP], 200);
+    it_stub_respond(&g.api, 200);
+    if (!back_after_ms)
+        it_signal(&e.proc, SIGTERM);
+    CHECK(it_wait(&e.proc, 10000) == 0);
+
+    CHECK_U64(agent_count(&e, "sink loki: recovered after"), 1);
+    CHECK_U64(agent_count(&e, "sink es: recovered after"), 1);
+    CHECK_U64(agent_count(&e, "sink otlp: recovered after"), 1);
+    CHECK_U64(agent_count(&e, "sink gcp: recovered after"), 1);
+    CHECK_U64(agent_count(&e, "was deleted, and"), 0);
+    CHECK_U64(agent_count(&e, "giving up on the queues"), 0);
+
+    for (int i = 0; i < SINKS; i++)
+        it_stub_stop(&stub[i]);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_a_stop_tries_every_failing_sink_at_once(void)
+{
+    stop_with_every_sink_failing(0);
+}
+
+static void scenario_a_stop_keeps_trying_every_failing_sink(void)
+{
+    stop_with_every_sink_failing(1800);
+}
+
+static void stop_without_a_token(int back_after_ms)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+    it_stub_respond(&g.meta, 503);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "shutdown: { drain_timeout: 3s }\n");
+    env_start_config(&e);
+    write_lines(log, 3, "written without a token");
+    CHECK(it_stub_wait_requests(&g.meta, 5, 15000));
+    CHECK_U64(it_stub_requests(&g.api), 0);
+
+    remove_pod_of(log);
+    it_signal(&e.proc, SIGTERM);
+    if (back_after_ms)
+        it_sleep_ms(back_after_ms);
+    it_stub_respond(&g.meta, 200);
+    CHECK(it_wait(&e.proc, 10000) == 0);
+
+    CHECK_U64(it_stub_requests(&g.api), 1);
+    CHECK_U64(agent_count(&e, "was deleted, and"), 0);
+
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_a_stop_asks_for_the_token_at_once(void)
+{
+    stop_without_a_token(0);
+}
+
+static void scenario_a_stop_keeps_asking_for_the_token(void)
+{
+    stop_without_a_token(1800);
+}
+
+static size_t fill_the_backlog_of(int port, int *held, size_t most)
+{
+    struct sockaddr_in a  = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
+    int                on = 1;
+    size_t             n  = 0;
+    a.sin_addr.s_addr     = htonl(INADDR_LOOPBACK);
+    held[n++]             = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (held[0] < 0 || setsockopt(held[0], SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) != 0 ||
+        bind(held[0], (struct sockaddr *)&a, sizeof(a)) != 0 || listen(held[0], 0) != 0)
+        return 0;
+    while (n < most) {
+        held[n] = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (held[n] < 0)
+            break;
+        (void)connect(held[n], (struct sockaddr *)&a, sizeof(a));
+        struct pollfd w = { .fd = held[n++], .events = POLLOUT };
+        if (poll(&w, 1, 100) == 0)
+            break;
+    }
+    return n;
+}
+
+static void scenario_a_stop_gives_a_hanging_connect_up(void)
+{
+    env e;
+    env_init(&e);
+    int    port = next_port();
+    int    held[8];
+    size_t n = fill_the_backlog_of(port, held, _Countof(held));
+    CHECK(n > 1 && n < _Countof(held));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    loki_config(&e, port, "shutdown: { drain_timeout: 4s }\n");
+    env_start_config(&e);
+    write_lines(log, 3, "written while the destination takes no connection");
+    CHECK(it_wait_metric(e.port, "logagent_lines_read_total", 3, 5000));
+    it_sleep_ms(1500);
+    env_stop(&e);
+    CHECK(agent_count(&e, "timed out after") >= 1);
+
+    for (size_t i = 0; i < n; i++)
+        close(held[i]);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_a_stop_reads_as_long_as_there_is_time(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start_parallel(&g, &e, 200, 20);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines_at_once(log, 60000, "more than can be sent before the end");
+
+    gcp_lanes_config(&e, &g, 1,
+                     "    batch_entries: 100\n"
+                     "    batch_timeout: 1s\n"
+                     "    queue_records: 100\n"
+                     "shutdown: { drain_timeout: 4s }\n");
+    const char *level = g_agent_level;
+    g_agent_level     = "info";
+    env_start_config(&e);
+    g_agent_level = level;
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 100, 10000));
+
+    long long from = it_now_ms();
+    env_stop(&e);
+    CHECK(it_now_ms() - from >= 3500);
+    CHECK_U64(agent_count(&e, "written before the stop are not read"), 1);
+    CHECK_U64(agent_count(&e, "giving up on the queues"), 0);
+
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_a_stop_sends_lines_read_and_waiting_for_room(void)
+{
+    env e;
+    env_init(&e);
+
+    gcp_stubs g;
+    gcp_stubs_start_parallel(&g, &e, 200, 300);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    char longer[2001];
+    memset(longer, 'x', sizeof(longer) - 1);
+    longer[sizeof(longer) - 1] = '\0';
+    write_lines_at_once(log, 100, longer);
+    write_lines_at_once(log, 600, "short enough to be read at once");
+
+    gcp_lanes_config(&e, &g, 1,
+                     "    batch_entries: 100\n"
+                     "    batch_timeout: 1s\n"
+                     "    queue_records: 100\n"
+                     "shutdown: { drain_timeout: 8s }\n");
+    const char *level = g_agent_level;
+    g_agent_level     = "info";
+    env_start_config(&e);
+    g_agent_level = level;
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 100, 10000));
+
+    remove_pod_of(log);
+    env_stop(&e);
+    CHECK_U64(it_stub_counted(&g.api), 700);
+    CHECK_U64(agent_count(&e, "was deleted, and"), 0);
+    CHECK_U64(agent_count(&e, "written before the stop are not read"), 0);
+
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_a_stop_reads_on_once_the_destination_is_back(void)
+{
+    env e;
+    env_init(&e);
+
+    char stubdir[320];
+    snprintf(stubdir, sizeof(stubdir), "%s/stub", e.root);
+    CHECK(it_mkdirs(stubdir) == 0);
+    int     port = next_port();
+    it_stub loki;
+    CHECK(it_stub_start(&loki, port, stubdir, 503));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines_at_once(log, 400, "more than the queue holds");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_entries: 100\n"
+               "    batch_timeout: 200ms\n"
+               "    queue_records: 100\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n"
+               "shutdown: { drain_timeout: 10s }\n",
+               port);
+    const char *level = g_agent_level;
+    g_agent_level     = "info";
+    env_start_config(&e);
+    g_agent_level = level;
+    CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"loki\"}", 1, 10000));
+
+    remove_pod_of(log);
+    it_signal(&e.proc, SIGTERM);
+    it_sleep_ms(8350);
+    it_stub_respond(&loki, 204);
+    CHECK(it_wait(&e.proc, 15000) == 0);
+
+    CHECK_U64(agent_count(&e, "sink loki: recovered after"), 1);
+    CHECK_U64(agent_count(&e, "written before the stop are not read"), 0);
+    CHECK_U64(agent_count(&e, "was deleted, and"), 0);
+
+    it_stub_stop(&loki);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_a_stop_sends_the_last_lines_of_many_closed_files(void)
+{
+    env e;
+    env_init(&e);
+
+    char stubdir[320];
+    snprintf(stubdir, sizeof(stubdir), "%s/stub", e.root);
+    CHECK(it_mkdirs(stubdir) == 0);
+    int     port = next_port();
+    it_stub loki;
+    CHECK(it_stub_start(&loki, port, stubdir, 503));
+
+    char *log[160];
+    for (int i = 0; i < (int)_Countof(log); i++) {
+        char pod[32];
+        snprintf(pod, sizeof(pod), "api-%d", i);
+        log[i] = it_make_container_dir(e.root, "prod", pod, UID_A, "app", "0.log");
+        write_lines_at_once(log[i], 1, "the only line");
+    }
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  rotated_linger: 500ms\n"
+               "parse:\n"
+               "  multiline: { default: indented, flush_timeout: 300ms }\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_entries: 16\n"
+               "    batch_timeout: 200ms\n"
+               "    queue_records: 16\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n"
+               "shutdown: { drain_timeout: 5s }\n",
+               port);
+    const char *level = g_agent_level;
+    g_agent_level     = "info";
+    env_start_config(&e);
+    g_agent_level = level;
+    CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"loki\"}", 1, 10000));
+
+    for (int i = 0; i < (int)_Countof(log); i++)
+        remove_pod_of(log[i]);
+    it_sleep_ms(3000);
+    it_stub_respond(&loki, 204);
+    env_stop(&e);
+    CHECK_U64(agent_count(&e, "was deleted, and"), 0);
+
+    it_stub_stop(&loki);
+    for (int i = 0; i < (int)_Countof(log); i++)
+        free(log[i]);
     env_done(&e);
 }
 
@@ -9875,14 +10231,7 @@ static void scenario_a_stop_counts_a_deleted_file_already_closed(void)
     g_agent_level = level;
     CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"loki\"}", 1, 10000));
 
-    char pod[400];
-    snprintf(pod, sizeof(pod), "%s", b);
-    for (int up = 0; up < 2; up++) {
-        char *slash = strrchr(pod, '/');
-        if (slash)
-            *slash = '\0';
-    }
-    it_rmtree(pod);
+    remove_pod_of(b);
     it_sleep_ms(3000);
 
     env_stop(&e);
@@ -13962,6 +14311,38 @@ static void scenario_a_freeze_does_not_count_against_a_removed_sink(void)
         }
         free(kept);
     }
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_reload_tries_a_removed_sink_at_once(void)
+{
+    env e;
+    env_init(&e);
+
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 503));
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    keep_and_gone_config(&e, port, "2s");
+    const char *level = g_agent_level;
+    g_agent_level     = "info";
+    env_start_config(&e);
+    g_agent_level = level;
+
+    append_numbered(log, "held", 1, 5);
+    CHECK(expect_lines(&e, 5, 6000));
+    CHECK(it_stub_wait_requests(&stub, 4, 15000));
+
+    it_stub_respond(&stub, 204);
+    keep_only_config(&e, "2s");
+    it_signal(&e.proc, SIGHUP);
+    CHECK(wait_said(&e, "sink gone: delivered what it held; closed", 5000));
+    CHECK(!wait_said(&e, "letting go of what it holds", 0));
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -33881,6 +34262,7 @@ int main(int argc, char **argv)
     test_run("reload remakes a changed sink", scenario_reload_remakes_a_changed_sink);
     test_run("reload removes a sink once it has delivered",
              scenario_reload_removes_a_sink_once_it_has_delivered);
+    test_run("reload tries a removed sink at once", scenario_reload_tries_a_removed_sink_at_once);
     test_run("reload lets go of a removed sink that cannot deliver",
              scenario_reload_lets_go_of_a_removed_sink_that_cannot_deliver);
     test_run("sigterm ends the startup wait", scenario_sigterm_ends_the_startup_wait);
@@ -34246,6 +34628,21 @@ int main(int argc, char **argv)
              scenario_a_stop_sends_what_was_written_before_it);
     test_run("a stop counts what a deleted file takes with it",
              scenario_a_stop_counts_what_a_deleted_file_takes_with_it);
+    test_run("a stop tries every failing sink at once",
+             scenario_a_stop_tries_every_failing_sink_at_once);
+    test_run("a stop keeps trying every failing sink",
+             scenario_a_stop_keeps_trying_every_failing_sink);
+    test_run("a stop asks for the token at once", scenario_a_stop_asks_for_the_token_at_once);
+    test_run("a stop keeps asking for the token", scenario_a_stop_keeps_asking_for_the_token);
+    test_run("a stop gives a hanging connect up", scenario_a_stop_gives_a_hanging_connect_up);
+    test_run("a stop reads as long as there is time",
+             scenario_a_stop_reads_as_long_as_there_is_time);
+    test_run("a stop sends lines read and waiting for room",
+             scenario_a_stop_sends_lines_read_and_waiting_for_room);
+    test_run("a stop reads on once the destination is back",
+             scenario_a_stop_reads_on_once_the_destination_is_back);
+    test_run("a stop sends the last lines of many closed files",
+             scenario_a_stop_sends_the_last_lines_of_many_closed_files);
     test_run("a stop counts a deleted file already closed",
              scenario_a_stop_counts_a_deleted_file_already_closed);
     test_run("killed with several batches in flight", scenario_killed_with_batches_in_flight);

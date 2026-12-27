@@ -967,6 +967,7 @@ static const sink_vtable ES_VTABLE = {
     .destroy     = es_destroy,
     .quiet       = netsink_quiet,
     .flush       = netsink_flush,
+    .hurry       = netsink_hurry,
     .retrying    = netsink_retrying,
     .waits       = es_waits,
     .holds_aside = es_holds_aside,

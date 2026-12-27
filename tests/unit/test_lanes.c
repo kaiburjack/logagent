@@ -22,6 +22,7 @@ typedef struct {
     unsigned attempt;
     bool     aside;
     unsigned sends;
+    unsigned hurried;
     uint32_t last_sent;
 } fake;
 
@@ -80,6 +81,11 @@ static void fake_flush(sink *s)
     ((fake *)s)->flush_now = true;
 }
 
+static void fake_hurry(sink *s)
+{
+    ((fake *)s)->hurried++;
+}
+
 static bool fake_retrying(const sink *s)
 {
     return ((const fake *)s)->attempt > 0;
@@ -133,6 +139,7 @@ static const sink_vtable FAKE_VT = {
     .destroy     = fake_destroy,
     .quiet       = fake_quiet,
     .flush       = fake_flush,
+    .hurry       = fake_hurry,
     .retrying    = fake_retrying,
     .waits       = fake_waits,
     .holds_aside = fake_holds_aside,
@@ -902,6 +909,61 @@ static void test_gauges_and_teardown(void)
     done(nullptr);
 }
 
+static void test_hurry_reaches_every_lane(void)
+{
+    sink *s = lanes(4, 4, 1u << 20, 64);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+    CHECK(submit(s, 12));
+    sink_tick(s, 1000);
+    CHECK_U64(g_made, 3);
+    refuse(g_lane[0]);
+    refuse(g_lane[2]);
+
+    sink_hurry(s);
+    for (unsigned i = 0; i < g_made; i++)
+        CHECK_U64(g_lane[i]->hurried, 1);
+
+    for (unsigned i = 0; i < 3; i++)
+        accept(g_lane[i]);
+    CHECK(submit(s, 16));
+    sink_tick(s, 1001);
+    CHECK_U64(g_made, 4);
+    CHECK_U64(g_lane[3] ? g_lane[3]->hurried : 0, 1);
+    done(s);
+}
+
+static void test_a_short_batch_waits_for_no_request_once_hurried(void)
+{
+    sink *s = lanes(3, 4, 1u << 20, 64);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+    CHECK(submit(s, 4));
+    sink_tick(s, 1000);
+    CHECK(submit(s, 2));
+    sink_request_flush(s);
+    sink_tick(s, 1001);
+    CHECK_U64(g_made, 1);
+    CHECK_U64(rqueue_len(&s->q), 2);
+
+    sink_hurry(s);
+    sink_tick(s, 1002);
+    CHECK_U64(g_made, 2);
+    CHECK_U64(rqueue_len(&s->q), 0);
+    CHECK_U64(g_lane[1] ? g_lane[1]->last_sent : 0, 2);
+
+    CHECK(submit(s, 1));
+    sink_tick(s, 1003);
+    CHECK_U64(rqueue_len(&s->q), 1);
+    sink_request_flush(s);
+    sink_tick(s, 1004);
+    CHECK_U64(g_made, 3);
+    CHECK_U64(g_lane[2] ? g_lane[2]->last_sent : 0, 1);
+    done(s);
+}
+
 static void test_a_lane_that_cannot_be_made(void)
 {
     g_fail  = true;
@@ -989,6 +1051,9 @@ void suite_lanes(void)
     test_run("lanes/a-lane-sends-all-it-is-handed", test_a_lane_sends_all_it_is_handed);
     test_run("lanes/a-queue-shallower-than-a-batch", test_a_queue_shallower_than_a_batch);
     test_run("lanes/gauges-and-teardown", test_gauges_and_teardown);
+    test_run("lanes/hurry-reaches-every-lane", test_hurry_reaches_every_lane);
+    test_run("lanes/a-short-batch-waits-for-no-request-once-hurried",
+             test_a_short_batch_waits_for_no_request_once_hurried);
     test_run("lanes/the-delay-is-the-oldest-wherever-it-waits",
              test_the_delay_is_the_oldest_wherever_it_waits);
     test_run("lanes/a-lane-that-cannot-be-made", test_a_lane_that_cannot_be_made);

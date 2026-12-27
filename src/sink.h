@@ -61,6 +61,7 @@ typedef struct {
     int (*local_fd)(const sink *s);
     bool (*quiet)(const sink *s);
     void (*flush)(sink *s);
+    void (*hurry)(sink *s);
     void (*sample)(sink *s, uint64_t now_ms, uint32_t *records, uint64_t *bytes);
     void (*zero)(sink *s);
     bool (*retrying)(const sink *s);
@@ -216,6 +217,8 @@ void sink_attempt_done(sink *s, uint64_t now_ms);
 
 void sink_request_flush(sink *s);
 
+void sink_hurry(sink *s);
+
 bool sink_quiet(const sink *s);
 
 bool sink_retrying(const sink *s);
@@ -318,6 +321,8 @@ typedef struct {
     bool     auth_complained;
 
     uint32_t attempt;
+    bool     hurried;
+    bool     pause_named;
     uint64_t sent_at;
     uint64_t next_try_ms;
     uint64_t batch_started_ms;
@@ -410,6 +415,7 @@ static inline void netsink_idle(netsink *ns)
 
 void     netsink_put_down(sink *s);
 void     netsink_flush(sink *s);
+void     netsink_hurry(sink *s);
 bool     netsink_quiet(const sink *s);
 bool     netsink_retrying(const sink *s);
 unsigned netsink_waits(const sink *s);

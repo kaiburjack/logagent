@@ -1208,6 +1208,7 @@ static const sink_vtable OTLP_VTABLE = {
     .destroy  = otlp_destroy,
     .quiet    = otlp_quiet,
     .flush    = netsink_flush,
+    .hurry    = netsink_hurry,
     .retrying = netsink_retrying,
     .waits    = otlp_waits,
     .oldest   = otlp_oldest,

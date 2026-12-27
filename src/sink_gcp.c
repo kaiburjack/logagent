@@ -2079,6 +2079,14 @@ static bool gcp_tick(sink *s, uint64_t now_ms)
     return false;
 }
 
+static void gcp_hurry(sink *s)
+{
+    gcp_sink *gs = (gcp_sink *)s;
+    if (gs->own_meta)
+        gcemeta_hurry(gs->meta);
+    netsink_hurry(s);
+}
+
 static void gcp_free(gcp_sink *gs)
 {
     netsink_free(&gs->ns);
@@ -2141,6 +2149,7 @@ static const sink_vtable GCP_VTABLE = {
     .destroy  = gcp_destroy,
     .quiet    = gcp_quiet,
     .flush    = netsink_flush,
+    .hurry    = gcp_hurry,
     .retrying = gcp_retrying,
     .waits    = gcp_waits,
     .oldest   = netsink_oldest,

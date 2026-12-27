@@ -372,6 +372,12 @@ void sink_request_flush(sink *s)
         s->vt->flush(s);
 }
 
+void sink_hurry(sink *s)
+{
+    if (s->vt->hurry)
+        s->vt->hurry(s);
+}
+
 bool sink_quiet(const sink *s)
 {
     if (!rqueue_empty(&s->q))
@@ -819,10 +825,13 @@ void netsink_retry(netsink *ns, uint64_t now_ms, uint64_t retry_after_ms, const 
     ns->attempt++;
     metric_inc(ns->m_retries);
 
-    uint64_t delay = retry_after_ms;
+    uint64_t delay  = retry_after_ms;
+    ns->pause_named = delay != 0;
     if (delay == 0) {
-        unsigned shift = ns->attempt - 1 > 6 ? 6 : ns->attempt - 1;
-        delay          = NETSINK_BACKOFF_BASE_MS << shift;
+        unsigned shift = ns->hurried ? 0 : ns->attempt - 1;
+        if (shift > 6)
+            shift = 6;
+        delay = NETSINK_BACKOFF_BASE_MS << shift;
         if (delay > ns->kind->backoff_max_ms)
             delay = ns->kind->backoff_max_ms;
         if (ns->kind->jitter) {
@@ -900,6 +909,15 @@ void netsink_put_down(sink *s)
 void netsink_flush(sink *s)
 {
     ((netsink *)s)->flush_now = true;
+}
+
+void netsink_hurry(sink *s)
+{
+    netsink *ns = (netsink *)s;
+    ns->hurried = true;
+    if (ns->state == NETSINK_BACKOFF && !ns->pause_named)
+        ns->next_try_ms = 0;
+    netsink_arm(ns, 1);
 }
 
 bool netsink_quiet(const sink *s)

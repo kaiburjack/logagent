@@ -26,6 +26,8 @@ const char *gcemeta_token(const gcemeta *g);
 
 uint64_t gcemeta_token_serial(const gcemeta *g);
 
+void gcemeta_hurry(gcemeta *g);
+
 void gcemeta_invalidate_token(gcemeta *g, uint64_t serial);
 
 const char *gcemeta_error(const gcemeta *g);

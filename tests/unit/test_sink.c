@@ -1655,6 +1655,159 @@ static void test_the_wait_is_counted_under_its_cause(void)
     teardown();
 }
 
+static uint64_t until_a_request(int listener, evloop *l, sink *s)
+{
+    uint64_t from = now_mono_ms();
+    for (int i = 0; i < 10000; i++) {
+        (void)sink_tick(s, now_mono_ms());
+        (void)loop_run_once(l, 5);
+        struct pollfd p = { .fd = listener, .events = POLLIN };
+        if (poll(&p, 1, 0) == 1)
+            break;
+    }
+    return now_mono_ms() - from;
+}
+
+static uint64_t refusals_of(const sink *s)
+{
+    return metric_get(s->m.errors[SINK_ERR_SERVER]) + metric_get(s->m.errors[SINK_ERR_THROTTLED]);
+}
+
+static bool refuse_next(int listener, evloop *l, sink *s, const char *answer)
+{
+    uint64_t before = refusals_of(s);
+    int      fd     = take_request(listener, l, s, 0);
+    bool     sent   = fd >= 0 && write(fd, answer, strlen(answer)) == (ssize_t)strlen(answer);
+    for (int i = 0; i < 100 && refusals_of(s) == before; i++)
+        (void)loop_run_once(l, 1);
+    if (fd >= 0)
+        close(fd);
+    return sent && refusals_of(s) == before + 1;
+}
+
+static const char NOT_NOW[] =
+    "HTTP/1.1 503 Stub\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+static void check_pause(int line, uint64_t got, uint64_t base)
+{
+    if (got < base * 3 / 4 || got > base * 5 / 4 + 100)
+        test_failf(__FILE__, line, "a pause of %llu ms, want %llu give or take a quarter",
+                   (unsigned long long)got, (unsigned long long)base);
+}
+
+static void test_hurry_ends_the_pause_and_keeps_the_next_ones_short(void)
+{
+    setup();
+    evloop *l        = loop_new();
+    int     listener = listen_loopback();
+    sink   *s        = l && listener >= 0 ? loki_at(l, listener, 1, 1, 60000) : nullptr;
+    CHECK(s != nullptr);
+    if (s) {
+        record *r = sized_record(g_src, 10, 100);
+        CHECK(r != nullptr && sink_submit(s, r));
+
+        static const uint64_t PAUSES[] = { 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000 };
+        CHECK(refuse_next(listener, l, s, NOT_NOW));
+        for (size_t i = 0; i < _Countof(PAUSES); i++) {
+            check_pause(__LINE__, until_a_request(listener, l, s), PAUSES[i]);
+            CHECK(refuse_next(listener, l, s, NOT_NOW));
+        }
+
+        sink_hurry(s);
+        CHECK(until_a_request(listener, l, s) <= 100);
+        for (int batch = 1; batch <= 2; batch++) {
+            for (int i = 0; i < 10; i++) {
+                CHECK(refuse_next(listener, l, s, NOT_NOW));
+                check_pause(__LINE__, until_a_request(listener, l, s), 500);
+            }
+            CHECK(answer_taken(take_request(listener, l, s, 0), listener, l, s, 0, 204));
+            CHECK(sink_quiet(s));
+            CHECK_U64(metric_get(s->m.sent), batch);
+            r = sized_record(g_src, 10 + 10 * (uint64_t)batch, 100);
+            CHECK(r != nullptr && sink_submit(s, r));
+        }
+    }
+    if (s)
+        sink_destroy(s);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+static void test_hurry_with_a_request_out_shortens_the_next_pauses(void)
+{
+    setup();
+    evloop *l        = loop_new();
+    int     listener = listen_loopback();
+    sink   *s        = l && listener >= 0 ? loki_at(l, listener, 1, 1, 60000) : nullptr;
+    CHECK(s != nullptr);
+    if (s) {
+        record *r = sized_record(g_src, 10, 100);
+        CHECK(r != nullptr && sink_submit(s, r));
+        for (int i = 0; i < 5; i++) {
+            (void)until_a_request(listener, l, s);
+            CHECK(refuse_next(listener, l, s, NOT_NOW));
+        }
+
+        (void)until_a_request(listener, l, s);
+        int fd = take_request(listener, l, s, 0);
+        CHECK(fd >= 0);
+        sink_hurry(s);
+        CHECK(no_request(listener, l, s, now_mono_ms()));
+        CHECK(fd >= 0 && write(fd, NOT_NOW, sizeof(NOT_NOW) - 1) == sizeof(NOT_NOW) - 1);
+        for (int i = 0; i < 3; i++) {
+            check_pause(__LINE__, until_a_request(listener, l, s), 500);
+            CHECK(refuse_next(listener, l, s, NOT_NOW));
+        }
+        if (fd >= 0)
+            close(fd);
+    }
+    if (s)
+        sink_destroy(s);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
+static void test_hurry_leaves_the_time_a_server_names(void)
+{
+    setup();
+    evloop *l        = loop_new();
+    int     listener = listen_loopback();
+    sink   *s        = l && listener >= 0 ? loki_at(l, listener, 1, 1, 60000) : nullptr;
+    CHECK(s != nullptr);
+    if (s) {
+        record *r = sized_record(g_src, 10, 100);
+        CHECK(r != nullptr && sink_submit(s, r));
+        static const char LATER[] = "HTTP/1.1 429 Stub\r\nRetry-After: 12\r\n"
+                                    "Content-Length: 0\r\nConnection: close\r\n\r\n";
+        CHECK(refuse_next(listener, l, s, LATER));
+        sink_hurry(s);
+        uint64_t waited_ms = until_a_request(listener, l, s);
+        CHECK(waited_ms >= 11800 && waited_ms <= 12100);
+
+        CHECK(refuse_next(listener, l, s, NOT_NOW));
+        sink_hurry(s);
+        CHECK(until_a_request(listener, l, s) <= 100);
+        CHECK(answer_taken(take_request(listener, l, s, 0), listener, l, s, 0, 204));
+        CHECK(sink_quiet(s));
+
+        sink_hurry(s);
+        CHECK(no_request(listener, l, s, now_mono_ms()));
+    }
+    if (s)
+        sink_destroy(s);
+    if (listener >= 0)
+        close(listener);
+    if (l)
+        loop_free(l);
+    teardown();
+}
+
 static unsigned fails_on_the_server(const sink *s)
 {
     (void)s;
@@ -2992,6 +3145,11 @@ void suite_sink(void)
              test_the_largest_configuration_fits_one_loop);
     test_run("sink/a-record-keeps-its-plain-mark", test_a_record_keeps_its_plain_mark);
     test_run("sink/the-wait-is-counted-under-its-cause", test_the_wait_is_counted_under_its_cause);
+    test_run("sink/hurry-ends-the-pause-and-keeps-the-next-ones-short",
+             test_hurry_ends_the_pause_and_keeps_the_next_ones_short);
+    test_run("sink/hurry-with-a-request-out-shortens-the-next-pauses",
+             test_hurry_with_a_request_out_shortens_the_next_pauses);
+    test_run("sink/hurry-leaves-the-time-a-server-names", test_hurry_leaves_the_time_a_server_names);
     test_run("sink/a-full-queue-is-counted", test_a_full_queue_is_counted);
     test_run("sink/a-name-waits-once-while-its-old-sink-retires",
              test_a_name_waits_once_while_its_old_sink_retires);

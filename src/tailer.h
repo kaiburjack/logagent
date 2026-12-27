@@ -121,6 +121,8 @@ bool tailer_emit_end(tailer *t, source *src, uint64_t instance, const pod_termin
 
 bool tailer_last_line_open(const source *src);
 
+bool tailer_line_waits(const source *src);
+
 bool tailer_flush(tailer *t, source *src);
 
 bool tailer_has_buffered(const source *src);

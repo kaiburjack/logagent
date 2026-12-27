@@ -7,6 +7,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -181,11 +182,12 @@ static void test_a_name_is_asked_again_past_a_live_connection(void)
 }
 
 static bool g_dns_down = false;
+static bool g_dns_gone = false;
 
 static int resolve_flaky(const char *host, const char *service, const struct addrinfo *hints,
                          struct addrinfo **res)
 {
-    if (strcmp(host, "flaky.conn.test") != 0)
+    if (g_dns_gone || strcmp(host, "flaky.conn.test") != 0)
         return EAI_NONAME;
     if (g_dns_down)
         return EAI_AGAIN;
@@ -872,6 +874,10 @@ static void test_a_slow_lookup_fails_at_the_deadline_and_is_kept(void)
         CHECK(conn_open(c) == 0);
         conn_tick(c, before + cfg.connect_timeout_ms - 1);
         CHECK(conn_state_of(c) == CONN_CONNECTING);
+        conn_hurry(true);
+        conn_tick(c, before + cfg.connect_timeout_ms - 1);
+        CHECK(conn_state_of(c) == CONN_CONNECTING);
+        conn_hurry(false);
         conn_tick(c, now_mono_ms() + cfg.connect_timeout_ms);
         CHECK(conn_state_of(c) == CONN_FAILED);
         CHECK(strstr(conn_error(c), "resolving late.slow.conn.test timed out") != nullptr);
@@ -939,6 +945,400 @@ static void test_a_lookup_failing_here_fails_its_waiters_and_is_asked_again(void
     if (loop)
         loop_free(loop);
     conn_set_resolver(nullptr, nullptr);
+}
+
+static atomic_uint g_flaky_asked;
+
+static int resolve_flaky_counted(const char *host, const char *service,
+                                 const struct addrinfo *hints, struct addrinfo **res)
+{
+    atomic_fetch_add(&g_flaky_asked, 1);
+    return resolve_flaky(host, service, hints, res);
+}
+
+static void test_hurry_forgets_failed_lookups(void)
+{
+    uint16_t port = 0;
+    int      l    = listen_reusable(&port);
+    if (l < 0) {
+        printf("  (skipped: cannot listen on 127.0.0.2)\n");
+        return;
+    }
+    conn_set_resolver(resolve_flaky_counted, nullptr);
+    atomic_store(&g_flaky_asked, 0);
+    g_dns_down = true;
+
+    evloop     *loop = loop_new();
+    conn_config cfg  = { .host = "flaky.conn.test", .port = port, .connect_timeout_ms = 5000 };
+    conn       *c    = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
+    CHECK(c != nullptr);
+    if (c) {
+        for (int i = 0; i < 3; i++) {
+            (void)conn_open(c);
+            CHECK(settle(loop, c) == CONN_FAILED);
+            conn_close(c);
+        }
+        CHECK_U64((uint64_t)atomic_load(&g_flaky_asked), 1);
+
+        conn_hurry(true);
+        for (int i = 0; i < 3; i++) {
+            (void)conn_open(c);
+            CHECK(settle(loop, c) == CONN_FAILED);
+            conn_close(c);
+        }
+        CHECK_U64((uint64_t)atomic_load(&g_flaky_asked), 4);
+
+        g_dns_down = false;
+        for (int i = 0; i < 3; i++) {
+            (void)conn_open(c);
+            CHECK(settle(loop, c) == CONN_READY);
+            conn_close(c);
+        }
+        CHECK_U64((uint64_t)atomic_load(&g_flaky_asked), 5);
+        g_dns_down = true;
+        conn_hurry(true);
+        (void)conn_open(c);
+        CHECK(settle(loop, c) == CONN_READY);
+        conn_close(c);
+        CHECK_U64((uint64_t)atomic_load(&g_flaky_asked), 5);
+        g_dns_down = false;
+
+        close(l);
+        (void)conn_open(c);
+        CHECK(settle(loop, c) == CONN_FAILED);
+        conn_close(c);
+        CHECK_U64((uint64_t)atomic_load(&g_flaky_asked), 5);
+        l = listen_reusable(&port);
+        CHECK(l >= 0);
+        (void)conn_open(c);
+        CHECK(settle(loop, c) == CONN_READY);
+        conn_close(c);
+        CHECK_U64((uint64_t)atomic_load(&g_flaky_asked), 6);
+
+        conn_hurry(false);
+        close(l);
+        l = -1;
+        for (int i = 0; i < 2; i++) {
+            (void)conn_open(c);
+            CHECK(settle(loop, c) == CONN_FAILED);
+            conn_close(c);
+        }
+        CHECK_U64((uint64_t)atomic_load(&g_flaky_asked), 6);
+        conn_hurry(true);
+        conn_hurry(false);
+        (void)conn_open(c);
+        CHECK(settle(loop, c) == CONN_FAILED);
+        CHECK_U64((uint64_t)atomic_load(&g_flaky_asked), 7);
+    }
+    conn_free(c);
+    if (loop)
+        loop_free(loop);
+    conn_set_resolver(nullptr, nullptr);
+    g_dns_down = false;
+    if (l >= 0)
+        close(l);
+}
+
+static void test_hurry_keeps_known_addresses_when_a_lookup_fails(void)
+{
+    uint16_t port = 0;
+    int      l    = listen_reusable(&port);
+    if (l < 0) {
+        printf("  (skipped: cannot listen on 127.0.0.2)\n");
+        return;
+    }
+    conn_set_resolver(resolve_flaky_counted, nullptr);
+    atomic_store(&g_flaky_asked, 0);
+    g_dns_down = false;
+    conn_hurry(true);
+    conn_hurry(false);
+
+    evloop     *loop = loop_new();
+    conn_config cfg  = { .host = "flaky.conn.test", .port = port, .connect_timeout_ms = 5000 };
+    conn       *c    = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK(mono_fake());
+        (void)conn_open(c);
+        CHECK(settle(loop, c) == CONN_READY);
+        conn_close(c);
+
+        conn_hurry(true);
+        g_dns_down = true;
+        for (int i = 0; i < 3; i++) {
+            close(l);
+            (void)conn_open(c);
+            CHECK(settle(loop, c) == CONN_FAILED);
+            CHECK(conn_failure(c) == NET_FAIL_CONNECT);
+            conn_close(c);
+            l = listen_reusable(&port);
+            CHECK(l >= 0);
+            (void)conn_open(c);
+            CHECK(settle(loop, c) == CONN_READY);
+            conn_close(c);
+        }
+
+        mono_advance(61 * 1000);
+        uint64_t before = (uint64_t)atomic_load(&g_flaky_asked);
+        (void)conn_open(c);
+        CHECK(settle(loop, c) == CONN_READY);
+        conn_close(c);
+        CHECK_U64((uint64_t)atomic_load(&g_flaky_asked), before + 1);
+
+        g_dns_gone = true;
+        mono_advance(61 * 1000);
+        for (int i = 0; i < 2; i++) {
+            (void)conn_open(c);
+            CHECK(settle(loop, c) == CONN_FAILED);
+            CHECK(conn_failure(c) == NET_FAIL_RESOLVE);
+            conn_close(c);
+        }
+        g_dns_gone = false;
+        (void)conn_open(c);
+        CHECK(settle(loop, c) == CONN_FAILED);
+        conn_close(c);
+
+        g_dns_down = false;
+        (void)conn_open(c);
+        CHECK(settle(loop, c) == CONN_READY);
+        conn_close(c);
+        conn_hurry(false);
+        g_dns_down = true;
+        mono_advance(61 * 1000);
+        (void)conn_open(c);
+        CHECK(settle(loop, c) == CONN_FAILED);
+        CHECK(conn_failure(c) == NET_FAIL_RESOLVE);
+        mono_real();
+    }
+    conn_free(c);
+    if (loop)
+        loop_free(loop);
+    conn_set_resolver(nullptr, nullptr);
+    g_dns_down = false;
+    if (l >= 0)
+        close(l);
+}
+
+static void test_hurry_does_not_wait_for_a_hanging_lookup(void)
+{
+    uint16_t port = 0;
+    int      l    = listen_at("127.0.0.1", &port);
+    CHECK(l >= 0);
+    if (l < 0)
+        return;
+    conn_set_resolver(resolve_slow, nullptr);
+    atomic_store(&g_slow_asked, 0);
+    atomic_store(&g_answer_held, false);
+
+    evloop *loop = loop_new();
+    CHECK(loop && conn_resolver_start(loop));
+    conn_config known = {
+        .host = "known.slow.conn.test", .port = port, .connect_timeout_ms = 10000
+    };
+    conn_config fresh = {
+        .host = "fresh.slow.conn.test", .port = port, .connect_timeout_ms = 10000
+    };
+    conn       *a     = loop ? conn_new(loop, &known, on_conn, nullptr) : nullptr;
+    conn       *b     = loop ? conn_new(loop, &fresh, on_conn, nullptr) : nullptr;
+    CHECK(a && b);
+    if (a && b) {
+        CHECK(conn_open(a) == 0);
+        CHECK(settle(loop, a) == CONN_READY);
+        conn_close(a);
+
+        CHECK(mono_fake());
+        mono_advance(61 * 1000);
+        atomic_store(&g_answer_held, true);
+        uint64_t t = now_mono_ms();
+        CHECK(conn_open(b) == 0);
+        CHECK(conn_open(a) == 0);
+        conn_tick(a, t + 9999);
+        for (int i = 0; i < 5; i++)
+            loop_run_once(loop, 10);
+        CHECK(conn_state_of(a) == CONN_CONNECTING);
+
+        conn_hurry(true);
+        conn_tick(a, t + 499);
+        for (int i = 0; i < 5; i++)
+            loop_run_once(loop, 10);
+        CHECK(conn_state_of(a) == CONN_CONNECTING);
+        conn_tick(a, t + 500);
+        conn_tick(b, t + 500);
+        CHECK(settle(loop, a) == CONN_READY);
+        CHECK(conn_state_of(b) == CONN_CONNECTING);
+
+        close(l);
+        conn_close(a);
+        CHECK(conn_open(a) == 0);
+        conn_tick(a, now_mono_ms() + 500);
+        CHECK(settle(loop, a) == CONN_FAILED);
+        CHECK(conn_failure(a) == NET_FAIL_CONNECT);
+        conn_hurry(false);
+        mono_real();
+        atomic_store(&g_answer_held, false);
+        CHECK(settle(loop, b) == CONN_FAILED);
+        CHECK(conn_failure(b) == NET_FAIL_CONNECT);
+        l = -1;
+    }
+    atomic_store(&g_answer_held, false);
+    conn_free(a);
+    conn_free(b);
+    conn_resolver_stop();
+    if (loop)
+        loop_free(loop);
+    conn_set_resolver(nullptr, nullptr);
+    if (l >= 0)
+        close(l);
+}
+
+static size_t fill_backlog(int l, uint16_t port, int *held, size_t most)
+{
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
+    size_t             n = 0;
+    if (listen(l, 0) != 0 || inet_pton(AF_INET, "127.0.0.2", &a.sin_addr) != 1)
+        return 0;
+    while (n < most) {
+        held[n] = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        if (held[n] < 0)
+            break;
+        (void)connect(held[n], (struct sockaddr *)&a, sizeof(a));
+        struct pollfd p = { .fd = held[n++], .events = POLLOUT };
+        if (poll(&p, 1, 100) == 0)
+            break;
+    }
+    return n;
+}
+
+static void test_hurry_gives_a_hanging_connect_up_sooner(void)
+{
+    uint16_t port = 0;
+    int      l    = listen_at("127.0.0.2", &port);
+    if (l < 0) {
+        printf("  (skipped: cannot listen on 127.0.0.2)\n");
+        return;
+    }
+    int    held[8];
+    size_t n = fill_backlog(l, port, held, _Countof(held));
+    CHECK(n > 0 && n < _Countof(held));
+
+    evloop     *loop  = loop_new();
+    conn_config slow  = { .host = "127.0.0.2", .port = port, .connect_timeout_ms = 10000 };
+    conn_config quick = { .host = "127.0.0.2", .port = port, .connect_timeout_ms = 1500 };
+    conn       *a     = loop ? conn_new(loop, &slow, on_conn, nullptr) : nullptr;
+    conn       *b     = loop ? conn_new(loop, &quick, on_conn, nullptr) : nullptr;
+    CHECK(a && b);
+    if (a && b) {
+        CHECK(mono_fake());
+        uint64_t t = now_mono_ms();
+        CHECK(conn_open(a) == 0);
+        conn_tick(a, t + 9999);
+        CHECK(conn_state_of(a) == CONN_CONNECTING);
+
+        conn_hurry(true);
+        conn_tick(a, t + 1999);
+        CHECK(conn_state_of(a) == CONN_CONNECTING);
+        conn_tick(a, t + 7300);
+        CHECK(conn_state_of(a) == CONN_FAILED);
+        CHECK(conn_failure(a) == NET_FAIL_CONNECT);
+        CHECK(strstr(conn_error(a), "timed out after 7300ms") != nullptr);
+
+        t = now_mono_ms();
+        CHECK(conn_open(a) == 0);
+        CHECK(conn_open(b) == 0);
+        conn_tick(b, t + 1499);
+        CHECK(conn_state_of(b) == CONN_CONNECTING);
+        conn_tick(b, t + 1500);
+        CHECK(conn_state_of(b) == CONN_FAILED);
+        CHECK(strstr(conn_error(b), "timed out after 1500ms") != nullptr);
+        conn_tick(a, t + 1999);
+        CHECK(conn_state_of(a) == CONN_CONNECTING);
+        conn_tick(a, t + 2000);
+        CHECK(conn_state_of(a) == CONN_FAILED);
+        CHECK(strstr(conn_error(a), "timed out after 2000ms") != nullptr);
+
+        conn_hurry(false);
+        t = now_mono_ms();
+        CHECK(conn_open(a) == 0);
+        conn_tick(a, t + 9999);
+        CHECK(conn_state_of(a) == CONN_CONNECTING);
+        conn_tick(a, t + 10000);
+        CHECK(conn_state_of(a) == CONN_FAILED);
+        CHECK(strstr(conn_error(a), "timed out after 10000ms") != nullptr);
+        mono_real();
+    }
+    conn_free(a);
+    conn_free(b);
+    if (loop)
+        loop_free(loop);
+    for (size_t i = 0; i < n; i++)
+        close(held[i]);
+    close(l);
+}
+
+static void test_hurry_gives_a_hanging_handshake_up_once(void)
+{
+    if (!conn_tls_available()) {
+        printf("  (skipped: a build without TLS)\n");
+        return;
+    }
+    uint16_t port = 0;
+    int      l    = listen_at("127.0.0.2", &port);
+    if (l < 0) {
+        printf("  (skipped: cannot listen on 127.0.0.2)\n");
+        return;
+    }
+    int    held[8];
+    size_t n = fill_backlog(l, port, held, _Countof(held));
+    CHECK(n > 0 && n < _Countof(held));
+
+    evloop     *loop = loop_new();
+    conn_config cfg  = { .host               = "127.0.0.2",
+                         .port               = port,
+                         .tls                = true,
+                         .insecure           = true,
+                         .connect_timeout_ms = 10000 };
+    conn       *c    = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
+    CHECK(c != nullptr);
+    if (c) {
+        CHECK(mono_fake());
+        uint64_t t = now_mono_ms();
+        conn_hurry(true);
+        CHECK(conn_open(c) == 0);
+        conn_tick(c, t + 2000);
+        CHECK(conn_state_of(c) == CONN_FAILED);
+        CHECK(conn_failure(c) == NET_FAIL_CONNECT);
+        conn_hurry(false);
+        CHECK(listen(l, 64) == 0);
+
+        CHECK(conn_open(c) == 0);
+        CHECK(settle(loop, c) == CONN_HANDSHAKING);
+        conn_tick(c, t + 9999);
+        CHECK(conn_state_of(c) == CONN_HANDSHAKING);
+        conn_hurry(true);
+        conn_tick(c, t + 1999);
+        CHECK(conn_state_of(c) == CONN_HANDSHAKING);
+        conn_tick(c, t + 2000);
+        CHECK(conn_state_of(c) == CONN_FAILED);
+        CHECK(conn_failure(c) == NET_FAIL_TLS);
+        CHECK(strstr(conn_error(c), "timed out after 2000ms") != nullptr);
+
+        CHECK(conn_open(c) == 0);
+        CHECK(settle(loop, c) == CONN_HANDSHAKING);
+        conn_tick(c, t + 9999);
+        CHECK(conn_state_of(c) == CONN_HANDSHAKING);
+        conn_tick(c, t + 10000);
+        CHECK(conn_state_of(c) == CONN_FAILED);
+        CHECK(strstr(conn_error(c), "timed out after 10000ms") != nullptr);
+        conn_hurry(false);
+        mono_real();
+    }
+    conn_free(c);
+    if (loop)
+        loop_free(loop);
+    for (size_t i = 0; i < n; i++)
+        close(held[i]);
+    close(l);
+    conn_crypto_free();
 }
 
 static uint64_t series_value(const char *series)
@@ -1221,6 +1621,15 @@ void suite_conn(void)
     test_run("conn/a-peer-nothing-connects-to-gives-its-series-back",
              test_a_peer_nothing_connects_to_gives_its_series_back);
     test_run("conn/a-lookup-does-not-hold-the-loop", test_a_lookup_does_not_hold_the_loop);
+    test_run("conn/hurry-forgets-failed-lookups", test_hurry_forgets_failed_lookups);
+    test_run("conn/hurry-keeps-known-addresses-when-a-lookup-fails",
+             test_hurry_keeps_known_addresses_when_a_lookup_fails);
+    test_run("conn/hurry-does-not-wait-for-a-hanging-lookup",
+             test_hurry_does_not_wait_for_a_hanging_lookup);
+    test_run("conn/hurry-gives-a-hanging-connect-up-sooner",
+             test_hurry_gives_a_hanging_connect_up_sooner);
+    test_run("conn/hurry-gives-a-hanging-handshake-up-once",
+             test_hurry_gives_a_hanging_handshake_up_once);
     test_run("conn/a-slow-lookup-fails-at-the-deadline-and-is-kept",
              test_a_slow_lookup_fails_at_the_deadline_and_is_kept);
     test_run("conn/a-lookup-failing-here-fails-its-waiters-and-is-asked-again",

@@ -986,6 +986,7 @@ static void retire_sink(agent *a, sink *s, sink_lane *lane, sink *successor, con
         log_info("sink %s: removed; it delivers what it holds, then closes", s->name);
     }
     sink_request_flush(s);
+    sink_hurry(s);
 }
 
 static void commit_sinks(agent *a, const config *old, sink_plan *p)
@@ -2765,44 +2766,47 @@ static void register_metrics(agent *a)
     metric_set(start, a->start_real_ns / 1000000000u);
 }
 
-static void drain(agent *a, uint64_t deadline)
+static bool sinks_quiet(const agent *a)
 {
-    loop_set_work(a->loop, nullptr, nullptr);
+    for (unsigned i = 0; i < a->sink_count; i++)
+        if (!sink_quiet(a->sinks[i]))
+            return false;
+    for (unsigned i = 0; i < a->retiring_count; i++)
+        if (!sink_quiet(a->retiring[i].s))
+            return false;
+    return true;
+}
 
+static bool drain(agent *a, uint64_t deadline, uint64_t *able_since)
+{
+    if (sinks_quiet(a))
+        return false;
     for (;;) {
-        for (unsigned i = 0; i < a->sink_count; i++)
-            sink_request_flush(a->sinks[i]);
-        for (unsigned i = 0; i < a->retiring_count; i++)
-            sink_request_flush(a->retiring[i].s);
-
-        bool     busy = false;
-        uint64_t now  = now_mono_ms();
+        uint64_t now = now_mono_ms();
         for (unsigned i = 0; i < a->sink_count; i++) {
+            sink_request_flush(a->sinks[i]);
             sink_tick(a->sinks[i], now);
-            if (!sink_quiet(a->sinks[i]))
-                busy = true;
+            if (sink_retrying(a->sinks[i]))
+                *able_since = now;
         }
         for (unsigned i = 0; i < a->retiring_count; i++) {
+            sink_request_flush(a->retiring[i].s);
             sink_tick(a->retiring[i].s, now);
-            if (!sink_quiet(a->retiring[i].s))
-                busy = true;
         }
-        if (!busy)
-            return;
+        if (sinks_quiet(a))
+            return true;
         if (now_mono_ms() >= deadline) {
             log_warn("shutdown: giving up on the queues after %llums",
                      (unsigned long long)a->cfg->shutdown.drain_timeout_ms);
-            return;
+            return false;
         }
         if (loop_run_once(a->loop, 50) != 0)
-            return;
+            return false;
     }
 }
 
 static void read_to_the_stop(agent *a, uint64_t until)
 {
-    watcher_drain_begin(a->watcher);
-    loop_set_work(a->loop, nullptr, nullptr);
     uint64_t left = watcher_drain_left(a->watcher);
     while (left || watcher_drain_groups(a->watcher, until)) {
         uint64_t now  = now_mono_ms();
@@ -2813,33 +2817,44 @@ static void read_to_the_stop(agent *a, uint64_t until)
         for (unsigned i = 0; i < a->retiring_count; i++)
             sink_tick(a->retiring[i].s, now);
         left = watcher_drain_left(a->watcher);
-        if (!left && !watcher_drain_groups(a->watcher, until))
-            break;
-        if (now_mono_ms() >= until) {
-            if (left)
-                log_warn("shutdown: %llu byte(s) written before the stop are not read; the "
-                         "next start reads them",
-                         (unsigned long long)left);
-            break;
-        }
-        if (loop_run_once(a->loop, more ? 0 : 50) != 0)
+        if ((!left && !watcher_drain_groups(a->watcher, until)) || now_mono_ms() >= until ||
+            loop_run_once(a->loop, more ? 0 : 50) != 0)
             break;
     }
 }
 
+static void hurry_sinks(agent *a)
+{
+    conn_hurry(true);
+    for (unsigned i = 0; i < a->sink_count; i++)
+        sink_hurry(a->sinks[i]);
+}
+
 static void flush_and_drain(agent *a)
 {
-    uint64_t start    = now_mono_ms();
-    uint64_t budget   = a->cfg->shutdown.drain_timeout_ms;
-    uint64_t deadline = start + budget;
-    read_to_the_stop(a, start + budget / 4 * 3);
+    static constexpr uint64_t SPARE_MS = 100;
 
-    for (int round = 0; round < 4; round++) {
-        if (watcher_flush(a->watcher) == 0)
-            break;
-        drain(a, deadline);
-    }
-    drain(a, deadline);
+    loop_set_work(a->loop, nullptr, nullptr);
+    hurry_sinks(a);
+    watcher_drain_begin(a->watcher);
+    uint64_t now      = now_mono_ms();
+    uint64_t deadline = now + a->cfg->shutdown.drain_timeout_ms;
+    uint64_t sending  = (deadline - now) / 4;
+    uint64_t left;
+    do {
+        read_to_the_stop(a, deadline - sending);
+        uint64_t able_since = now_mono_ms();
+        while (watcher_flush(a->watcher) != 0 && drain(a, deadline, &able_since))
+            ;
+        drain(a, deadline, &able_since);
+        left    = watcher_drain_left(a->watcher);
+        now     = now_mono_ms();
+        sending = 2 * (now - able_since) + SPARE_MS;
+    } while (left && now + sending < deadline);
+    if (left)
+        log_warn("shutdown: %llu byte(s) written before the stop are not read; the next start "
+                 "reads them",
+                 (unsigned long long)left);
     watcher_drain_end(a->watcher);
 }
 

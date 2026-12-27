@@ -1749,6 +1749,7 @@ static const sink_vtable LOKI_VTABLE = {
     .destroy  = loki_destroy,
     .quiet    = netsink_quiet,
     .flush    = netsink_flush,
+    .hurry    = netsink_hurry,
     .retrying = netsink_retrying,
     .waits    = netsink_waits,
     .oldest   = netsink_oldest,

@@ -42,6 +42,8 @@ static constexpr int DNS_ADDRS_MAX             = 8;
 static constexpr unsigned DNS_TTL_MS           = 60000u;
 static constexpr unsigned DNS_NEGATIVE_TTL_MS  = 10000u;
 static constexpr unsigned DNS_SLOW_MS          = 250u;
+static constexpr unsigned HURRIED_CONNECT_MS   = 2000u;
+static constexpr unsigned HURRIED_LOOKUP_MS    = 500u;
 
 typedef struct {
     union {
@@ -67,6 +69,8 @@ typedef struct {
 } dns_entry;
 
 static dns_entry      g_dns[DNS_CACHE_SIZE];
+static unsigned       g_dns_failed_ms = DNS_NEGATIVE_TTL_MS;
+static bool           g_hurried;
 static conn_resolver         *g_resolve = getaddrinfo;
 static conn_resolver_release *g_release = freeaddrinfo;
 
@@ -175,10 +179,10 @@ static bool dns_store(const char *host, uint16_t port, int rc, const dns_addr *g
 #ifdef EAI_NODATA
         gone = gone || rc == EAI_NODATA;
 #endif
-        if (e->live && e->count && !gone) {
+        if ((e->live || g_hurried) && e->count && !gone) {
             log_debug("dns: %s; using the addresses its connections stand on", err);
             e->doubted    = true;
-            e->expires_ms = now_mono_ms() + DNS_NEGATIVE_TTL_MS;
+            e->expires_ms = now_mono_ms() + g_dns_failed_ms;
             *out_count    = dns_addrs_of(e, out);
             return true;
         }
@@ -188,7 +192,7 @@ static bool dns_store(const char *host, uint16_t port, int rc, const dns_addr *g
         bool local = rc == EAI_MEMORY || rc == EAI_SYSTEM;
         str_copy(e->err, sizeof(e->err), err);
         e->count      = 0;
-        e->expires_ms = now_mono_ms() + (local ? 0 : DNS_NEGATIVE_TTL_MS);
+        e->expires_ms = now_mono_ms() + (local ? 0 : g_dns_failed_ms);
         return false;
     }
     metric_inc(g_dns_metrics.miss);
@@ -208,7 +212,7 @@ static bool dns_store(const char *host, uint16_t port, int rc, const dns_addr *g
         metric_inc(g_dns_metrics.error);
         snprintf(err, errcap, "cannot resolve %.128s: no IPv4 or IPv6 address", host);
         str_copy(e->err, sizeof(e->err), err);
-        e->expires_ms = now_mono_ms() + DNS_NEGATIVE_TTL_MS;
+        e->expires_ms = now_mono_ms() + g_dns_failed_ms;
         return false;
     }
     e->expires_ms = now_mono_ms() + DNS_TTL_MS;
@@ -280,9 +284,18 @@ static void dns_failed(const char *host, uint16_t port, const dns_addr *a)
         return;
     e->failed      = 0;
     e->doubted     = true;
-    uint64_t sooner = now_mono_ms() + DNS_NEGATIVE_TTL_MS;
+    uint64_t sooner = now_mono_ms() + g_dns_failed_ms;
     if (e->expires_ms > sooner)
         e->expires_ms = sooner;
+}
+
+void conn_hurry(bool on)
+{
+    g_hurried       = on;
+    g_dns_failed_ms = on ? 0 : DNS_NEGATIVE_TTL_MS;
+    for (unsigned i = 0; on && i < DNS_CACHE_SIZE; i++)
+        if (g_dns[i].used && (!g_dns[i].count || g_dns[i].doubted))
+            g_dns[i].expires_ms = 0;
 }
 
 static void dns_worked(dns_entry *e, const dns_addr *a)
@@ -405,6 +418,7 @@ struct conn {
     net_failure failure;
     uint64_t   deadline_ms;
     bool       late_look;
+    bool       handshake_cut;
 
     bool     want_write;
     bool     io_want_read;
@@ -1090,6 +1104,33 @@ int conn_open(conn *c)
     return rc;
 }
 
+static void attempt_over(conn *c)
+{
+    attempt_settle(c);
+    if (c->cb)
+        c->cb(c->ud);
+}
+
+static void connect_to(conn *c, const dns_addr *addrs, uint32_t count)
+{
+    wait_remove(c);
+    memcpy(c->addrs, addrs, sizeof(addrs[0]) * count);
+    c->addr_count  = count;
+    c->deadline_ms = now_mono_ms() + c->connect_timeout_ms;
+    if (connect_from(c, 0) != 0)
+        attempt_over(c);
+}
+
+static bool connect_to_known(conn *c)
+{
+    const dns_entry *e = dns_entry_of(c->host, c->port);
+    if (!e || !e->count)
+        return false;
+    dns_addr addrs[DNS_ADDRS_MAX];
+    connect_to(c, addrs, dns_addrs_of(e, addrs));
+    return true;
+}
+
 static void dns_answered(const dns_job *a)
 {
     if (a->spent_ms >= DNS_SLOW_MS)
@@ -1107,19 +1148,13 @@ static void dns_answered(const dns_job *a)
             c = c->wait_next;
         if (!c)
             return;
-        wait_remove(c);
         if (ok) {
-            memcpy(c->addrs, addrs, sizeof(addrs[0]) * addr_count);
-            c->addr_count  = addr_count;
-            c->deadline_ms = now_mono_ms() + c->connect_timeout_ms;
-            if (connect_from(c, 0) == 0)
-                continue;
-        } else {
-            fail(c, NET_FAIL_RESOLVE, "%s", err);
+            connect_to(c, addrs, addr_count);
+            continue;
         }
-        attempt_settle(c);
-        if (c->cb)
-            c->cb(c->ud);
+        wait_remove(c);
+        fail(c, NET_FAIL_RESOLVE, "%s", err);
+        attempt_over(c);
     }
 }
 
@@ -1254,10 +1289,7 @@ static void on_io(void *ud, uint32_t events)
     }
 
     update_interest(c);
-    attempt_settle(c);
-
-    if (c->cb)
-        c->cb(c->ud);
+    attempt_over(c);
 }
 
 bool conn_has_news(const conn *c)
@@ -1285,14 +1317,24 @@ static void give_up(conn *c, const char *how, uint32_t ms)
 
 void conn_tick(conn *c, uint64_t now_ms)
 {
-    if ((c->state != CONN_CONNECTING && c->state != CONN_HANDSHAKING) || now_ms < c->deadline_ms)
+    if (c->state != CONN_CONNECTING && c->state != CONN_HANDSHAKING)
+        return;
+    if (g_hurried && c->resolving && now_ms >= c->attempt_ms + HURRIED_LOOKUP_MS &&
+        connect_to_known(c))
+        return;
+    bool     shaking = c->state == CONN_HANDSHAKING;
+    uint64_t begun   = c->deadline_ms - c->connect_timeout_ms;
+    bool     slow    = g_hurried && !c->resolving && !(shaking && c->handshake_cut) &&
+                       now_ms < c->deadline_ms && now_ms >= begun + HURRIED_CONNECT_MS;
+    if (now_ms < c->deadline_ms && !slow)
         return;
     if (!c->late_look && conn_has_news(c)) {
         c->late_look   = true;
         c->deadline_ms = now_ms + c->connect_timeout_ms;
         return;
     }
-    give_up(c, "timed out after", c->connect_timeout_ms);
+    c->handshake_cut |= slow && shaking;
+    give_up(c, "timed out after", slow ? (uint32_t)(now_ms - begun) : c->connect_timeout_ms);
     if (c->cb)
         c->cb(c->ud);
 }

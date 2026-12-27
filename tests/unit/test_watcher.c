@@ -4645,6 +4645,32 @@ static void test_turns_after_many_files_close_together(void)
     env_done(&v);
 }
 
+static void test_lines_waiting_for_room_are_left_at_a_stop(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    append_lines(v.log, "line", 1, 4);
+    append_raw(v.log, TS " stdout F half a li");
+    v.room = 2;
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 2);
+
+    watcher_drain_begin(v.w);
+    CHECK(watcher_drain_left(v.w) > 0);
+    v.room = 3;
+    (void)watcher_work(v.w);
+    CHECK_U64((uint64_t)v.n, 3);
+    CHECK(watcher_drain_left(v.w) > 0);
+    v.room = 0;
+    (void)watcher_work(v.w);
+    CHECK_U64((uint64_t)v.n, 4);
+    CHECK_U64(watcher_drain_left(v.w), 0);
+    watcher_drain_end(v.w);
+    env_done(&v);
+}
+
 static size_t mean_line(const source *src)
 {
     return src->line_count ? (size_t)(src->line_bytes / src->line_count) : 0;
@@ -5513,6 +5539,8 @@ static void blocked_truncation(bool periodic)
     pump(&v);
     CHECK(watcher_blocked(v.w));
     CHECK(v.last_src && v.last_src->cut_pending);
+    watcher_drain_begin(v.w);
+    CHECK(watcher_drain_left(v.w) > 0);
     if (periodic)
         watcher_checkpoint(v.w);
     env_crash(&v, true);
@@ -7385,6 +7413,8 @@ void suite_watcher(void)
              test_a_live_file_that_cannot_be_read_is_tried_when_it_changes);
     test_run("watcher/how-far-behind", test_how_far_behind);
     test_run("watcher/room-is-shared", test_room_is_shared);
+    test_run("watcher/lines-waiting-for-room-are-left-at-a-stop",
+             test_lines_waiting_for_room_are_left_at_a_stop);
     test_run("watcher/turns-after-many-files-close-together",
              test_turns_after_many_files_close_together);
     test_run("watcher/a-stop-leaves-a-half-read-rotation-whole",

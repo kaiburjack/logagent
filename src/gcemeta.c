@@ -52,6 +52,7 @@ struct gcemeta {
     bool     inflight;
     unsigned step;
     unsigned attempt;
+    bool     hurried;
     uint64_t next_ms;
 
     char     *raw[GM_FACT_COUNT];
@@ -79,7 +80,7 @@ static void fail(gcemeta *g, uint64_t now_ms, const char *fmt, ...)
     bool first  = !g->have_err;
     g->have_err = true;
 
-    unsigned shift = g->attempt > 6 ? 6 : g->attempt;
+    unsigned shift = g->hurried ? 0 : g->attempt > 6 ? 6 : g->attempt;
     uint64_t delay = (uint64_t)GM_BACKOFF_BASE << shift;
     if (delay > GM_BACKOFF_MAX)
         delay = GM_BACKOFF_MAX;
@@ -332,6 +333,12 @@ uint64_t gcemeta_tick(gcemeta *g, uint64_t now_ms)
         return 100;
     }
     return g->token_refresh_ms - now_ms;
+}
+
+void gcemeta_hurry(gcemeta *g)
+{
+    g->hurried = true;
+    g->next_ms = 0;
 }
 
 const gce_facts *gcemeta_facts(const gcemeta *g)

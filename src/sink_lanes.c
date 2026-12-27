@@ -30,7 +30,8 @@ typedef struct {
 
     bool     gathering;
     uint64_t since_ms;
-    bool flush_now;
+    bool     flush_now;
+    bool     hurried;
 
     bool     make_failed;
     uint64_t make_failed_ms;
@@ -103,6 +104,8 @@ static sink *open_lane(lanes_sink *ls, uint64_t now_ms)
     }
     if (s->vt->adopt)
         s->vt->adopt(s, ls->lane[0].s);
+    if (ls->hurried)
+        sink_hurry(s);
     s->wait.lane = true;
     return s;
 }
@@ -204,7 +207,7 @@ static bool lanes_tick(sink *s, uint64_t now_ms)
         bool part = false;
         if (!rqueue_empty(q) && !whole_batch(ls)) {
             bool timed_out = now_ms - ls->since_ms >= ls->batch_timeout_ms;
-            bool stuck     = ls->flush_now && !busy_lanes(ls);
+            bool stuck     = ls->flush_now && (ls->hurried || !busy_lanes(ls));
             sink *to       = timed_out || stuck ? free_lane(ls, now_ms) : nullptr;
             if (to) {
                 hand(ls, to, now_ms);
@@ -245,6 +248,15 @@ static bool lanes_quiet(const sink *s)
 static void lanes_flush(sink *s)
 {
     ((lanes_sink *)s)->flush_now = true;
+}
+
+static void lanes_hurry(sink *s)
+{
+    lanes_sink *ls = (lanes_sink *)s;
+    ls->hurried    = true;
+    for (uint32_t i = 0; i < ls->cap; i++)
+        if (ls->lane[i].s)
+            sink_hurry(ls->lane[i].s);
 }
 
 static bool lanes_retrying(const sink *s)
@@ -362,6 +374,7 @@ static const sink_vtable LANES_VT = {
     .destroy  = lanes_destroy,
     .quiet    = lanes_quiet,
     .flush    = lanes_flush,
+    .hurry    = lanes_hurry,
     .sample   = lanes_sample,
     .zero     = lanes_zero,
     .retrying    = lanes_retrying,

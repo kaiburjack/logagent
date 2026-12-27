@@ -171,6 +171,12 @@ bool tailer_last_line_open(const source *src)
            (src->partial[1] && src->partial[1]->msg.len > 0);
 }
 
+bool tailer_line_waits(const source *src)
+{
+    return src->pending.len && !src->pending_open &&
+           mem_find(src->pending.p, '\n', src->pending.len);
+}
+
 bool tailer_has_buffered(const source *src)
 {
     return src->join_active || tailer_last_line_open(src) || src->settle_owed != 0;
@@ -577,7 +583,7 @@ bool tailer_flush_expired(tailer *t, source *src, uint64_t now_ms)
         return true;
     if (now_ms < src->join_deadline_ms)
         return true;
-    if (src->pending.len && !src->pending_open && mem_find(src->pending.p, '\n', src->pending.len))
+    if (tailer_line_waits(src))
         return true;
     if (src->fd >= 0 && !src->excluded && (src->maybe_more || !src->eof))
         return true;

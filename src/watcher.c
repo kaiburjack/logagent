@@ -3277,9 +3277,14 @@ uint64_t watcher_drain_left(const watcher *w)
     uint64_t left = 0;
     for (uint32_t i = 0; i < w->count; i++) {
         const source *src = w->sources[i];
-        if (src->drain_capped && src->fd >= 0 && !src->excluded && !src->read_failed &&
-            src->drain_to > src->read_offset)
-            left += src->drain_to - src->read_offset;
+        if (!src->drain_capped || src->fd < 0 || src->excluded || src->read_failed)
+            continue;
+        uint64_t waiting = src->cut_pending         ? src->read_offset
+                           : tailer_line_waits(src) ? src->pending.len
+                                                    : 0;
+        uint64_t taken   = src->read_offset - waiting;
+        if (src->drain_to > taken)
+            left += src->drain_to - taken;
     }
     return left;
 }

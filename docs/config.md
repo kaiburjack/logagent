@@ -3647,10 +3647,20 @@ as usual, so it goes with the rest. It is kept instead, and read whole at the ne
 timeout falls outside the reading's share of the stop, or if the file grew after the stop began
 (what follows may be more of the group).
 
-Reading gets at most three quarters of `shutdown.drain_timeout`; the sinks get the rest to send.
-What they still hold then is dropped (`dropped{reason="shutdown"}`) for the next start to read
-again. Then the positions are written. Lines written after the stop began, or not read in time, wait
-on disk for the next start.
+A sink that is waiting after a failed request sends again as soon as the stop begins, since its
+destination may be back. If that fails too, it tries again every half second. The same applies to a
+missing access token. A time the destination named itself (`Retry-After`) still holds.
+
+A connection that is not established after two seconds is tried anew, and so is a TLS handshake that
+takes that long, but only once: the next one gets its usual ten seconds. A name that could not be
+resolved is looked up again on every attempt. If there is no answer within half a second, or the
+lookup fails, the sink connects to the addresses it last had for that name.
+
+Reading gets three quarters of `shutdown.drain_timeout`, and the sinks get the rest to send. If they
+finish sooner while lines are still unread, reading goes on. It then leaves the sinks a little more
+than twice the time they took last. What they still hold at the end is dropped
+(`dropped{reason="shutdown"}`) for the next start to read again. Then the positions are written.
+Lines written after the stop began, or not read in time, wait on disk for the next start.
 
 At the next start, each file the scan finds is compared with the position file's entry for its
 inode:
@@ -4707,13 +4717,15 @@ get a temporary ID ending in `q<time>-<sequence>`. Retries in the same process r
 that ID. A restart that replays one of those records from disk can produce a duplicate.
 Newly read records use the usual file position.
 
-A leaving sink whose destination accepts nothing for `shutdown.drain_timeout` releases what it
-holds and logs a warning. The records go to the sink that took its name, while it has room.
-The rest are counted in `logagent_sink_dropped_total{reason="removed"}`. File positions then
-move on instead of waiting on a removed destination. Time the agent was not running (stopped,
-frozen by its cgroup, given no CPU) does not count. An agent stopped while a sink is leaving
-drains it with the rest. The next start reads again whatever it could not deliver, and sends it
-where the configuration then says.
+A leaving sink that is waiting after a failed request sends again at once, and then every half
+second, unless the destination named the time itself (`Retry-After`). If its destination accepts
+nothing for `shutdown.drain_timeout`, it releases what it holds and logs a warning. The
+records go to the sink that took its name, while it has room. The rest are counted in
+`logagent_sink_dropped_total{reason="removed"}`. File positions then move on instead of waiting
+on a removed destination. Time the agent was not running (stopped, frozen by its cgroup, given
+no CPU) does not count. An agent stopped while a sink is leaving drains it with the rest. The
+next start reads again whatever it could not deliver, and sends it where the configuration then
+says.
 
 When a reload changes the set of sinks, the agent subscribes to the control plane again to send
 their names. A reload is refused, with the reason, if:

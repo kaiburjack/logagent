@@ -112,6 +112,8 @@ typedef int  conn_resolver(const char *host, const char *service, const struct a
 typedef void conn_resolver_release(struct addrinfo *res);
 void         conn_set_resolver(conn_resolver *fn, conn_resolver_release *release);
 
+void conn_hurry(bool on);
+
 bool conn_resolver_start(evloop *l);
 
 void conn_resolver_stop(void);
