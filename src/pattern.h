@@ -26,6 +26,7 @@ typedef struct {
     bool incomplete;
     bool keys_plain; // Every captured key is already a plain field name.
     bool map; // A captured empty map can have a null fields pointer.
+    uint8_t ts_digits;
     uint16_t count;
     const log_field *fields; // map entries, in input order
 } pat_value;
@@ -166,7 +167,7 @@ bool scan_template(pat_builder *b, pattern *p, const yaml_node *format);
 bool scan_match(const pattern *p, const pat_context *ctx, pat_match *out);
 typedef enum { CLOCK_ISO, CLOCK_AUTO, CLOCK_S, CLOCK_MS, CLOCK_US, CLOCK_NS } clock_type;
 bool scan_clock_kind(const char *layout, clock_type *out);
-bool scan_time(clock_type type, const char *s, size_t n, uint64_t *ts);
+bool scan_time(clock_type type, const char *s, size_t n, uint64_t *ts, uint8_t *digits);
 bool scan_timestamp(const char *layout, const char *s, size_t n, uint64_t *ts);
 void scan_explain(const pattern *p, FILE *out);
 

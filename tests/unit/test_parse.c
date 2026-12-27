@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -194,12 +195,26 @@ static void test_numeric_timestamps(void)
 
 static void check_decimal_timestamp(const char *text)
 {
-    // Keep the old conversion as an independent oracle. A one-bit
-    // difference can move a timestamp by hundreds of nanoseconds.
-    double d = strtod(text, nullptr);
-    double ns = d < 1e11 ? d * 1e9 : d < 1e14 ? d * 1e6 : d < 1e17 ? d * 1e3 : d;
-    // Both the scanner and the cached layout ignore a zero timestamp.
-    bool valid = ns >= 1 && ns < 18446744073709551616.0;
+    const char *dot = strchr(text, '.');
+    uint64_t    ns  = 0;
+    bool        valid;
+    if (dot && dot > text && !strpbrk(text, "-eE")) {
+        size_t whole = (size_t)(dot - text);
+        size_t shift = whole <= 11 ? 9 : whole <= 14 ? 6 : whole <= 17 ? 3 : 0;
+        char   digits[64];
+        int    n = snprintf(digits, sizeof(digits), "%.*s%.*s", (int)whole, text, (int)shift, dot + 1);
+        for (size_t have = strlen(dot + 1); have < shift; have++)
+            digits[n++] = '0';
+        digits[n] = '\0';
+        errno     = 0;
+        ns        = strtoull(digits, nullptr, 10);
+        valid     = ns > 0 && errno == 0;
+    } else {
+        double d   = strtod(text, nullptr);
+        double was = d < 1e11 ? d * 1e9 : d < 1e14 ? d * 1e6 : d < 1e17 ? d * 1e3 : d;
+        valid      = was >= 1 && was < 18446744073709551616.0;
+        ns         = valid ? (uint64_t)was : 0;
+    }
     char line[128];
     snprintf(line, sizeof(line), "{\"ts\":%s,\"msg\":\"event\"}", text);
     parsed_line pl;
@@ -207,7 +222,7 @@ static void check_decimal_timestamp(const char *text)
     if (pl.has_ts != valid)
         test_failf(__FILE__, __LINE__, "unexpected timestamp presence for %s", text);
     if (valid)
-        CHECK_U64(pl.ts_ns, (uint64_t)ns);
+        CHECK_U64(pl.ts_ns, ns);
 }
 
 static void test_fractional_timestamps(void)

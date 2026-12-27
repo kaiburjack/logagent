@@ -32977,6 +32977,66 @@ static void scenario_loki_repeated_timestamps_and_prefixes(void)
     env_done(&e);
 }
 
+static void scenario_loki_lines_of_one_second_stay_apart(void)
+{
+    enum { LINES = 40 };
+    static const struct {
+        const char *time;
+        uint64_t    unit;
+    } kinds[] = { { "2026-08-21T09:00:00Z", 1000000000 }, { "2026-08-21T09:00:00.000Z", 1000000 } };
+    for (size_t k = 0; k < _Countof(kinds); k++) {
+        env e;
+        env_init(&e);
+        it_stub stub;
+        int     port = next_port();
+        CHECK(it_stub_start(&stub, port, e.root, 204));
+        char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+        loki_config(&e, port, "    batch_entries: 40\n");
+        for (int i = 0; i < LINES; i++) {
+            char stamp[48], line[160];
+            snprintf(stamp, sizeof(stamp), "2026-08-21T09:00:00.%09dZ", 40000 + 3000 * i);
+            snprintf(line, sizeof(line),
+                     "{\"time\":\"%s\",\"level\":\"info\",\"msg\":\"request completed\",\"n\":\"%d\"}",
+                     kinds[k].time, i);
+            it_append_cri(log, stamp, "stdout", "F", line);
+        }
+        env_start_config(&e);
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", LINES, 5000));
+        char     body[8192];
+        size_t   n = it_stub_last_body(&stub, body, sizeof(body));
+        uint64_t second = 0, last = 0;
+        CHECK(rfc3339_parse(TS, strlen(TS), &second));
+        buf plain = BUF_INIT;
+        CHECK(snappy_ref_uncompress(body, n, &plain));
+        pb_field stream;
+        CHECK(pb_first(plain.p, plain.len, 1, &stream));
+        pb_reader reader;
+        pb_read_init(&reader, stream.data, stream.len);
+        pb_field entry;
+        int      seen = 0;
+        while (pb_read(&reader, &entry)) {
+            if (entry.field != 2 || entry.wire != PB_WIRE_LEN)
+                continue;
+            pb_field stamp, sec, nano, msg;
+            CHECK(pb_first(entry.data, entry.len, 1, &stamp));
+            CHECK(pb_first(stamp.data, stamp.len, 1, &sec));
+            uint64_t ns = pb_first(stamp.data, stamp.len, 2, &nano) ? nano.varint : 0;
+            ns += sec.varint * 1000000000u;
+            CHECK(ns >= second && ns - second < kinds[k].unit);
+            CHECK(ns > last);
+            last = ns;
+            CHECK(pb_first(entry.data, entry.len, 2, &msg) && pb_str_is(&msg, "request completed"));
+            seen++;
+        }
+        CHECK_U64((uint64_t)seen, LINES);
+        buf_free(&plain);
+        env_stop(&e);
+        it_stub_stop(&stub);
+        free(log);
+        env_done(&e);
+    }
+}
+
 static void scenario_loki_interleaved_json_messages(void)
 {
     env e;
@@ -32999,10 +33059,10 @@ static void scenario_loki_interleaved_json_messages(void)
     for (size_t i = 0; i < _Countof(messages); i++) {
         const char *path = paths[kinds[i / _Countof(workers)]];
         const char *worker = workers[i % _Countof(workers)];
+        unsigned nano = 123456789u + (unsigned)i * 1001;
         char stamp[48];
-        snprintf(stamp, sizeof(stamp), "%llu.%09u", (unsigned long long)(base / 1000000000),
-                 123456789u + (unsigned)i * 1001);
-        stamps[i] = (uint64_t)(strtod(stamp, nullptr) * 1e9);
+        snprintf(stamp, sizeof(stamp), "%llu.%09u", (unsigned long long)(base / 1000000000), nano);
+        stamps[i] = base + nano;
         snprintf(messages[i], sizeof(messages[i]),
                  "upstream http://logdemo:8080%s answered 200 in 12ms\n\tα %0*zu",
                  path, i % 3 ? 8 : 80, i);
@@ -34110,6 +34170,7 @@ int main(int argc, char **argv)
     test_run("loki changing logfmt layouts", scenario_loki_changing_logfmt_layouts);
     test_run("loki shared values across pushes", scenario_loki_shared_values_across_pushes);
     test_run("loki repeated timestamps and prefixes", scenario_loki_repeated_timestamps_and_prefixes);
+    test_run("loki: lines of one second stay apart", scenario_loki_lines_of_one_second_stay_apart);
     test_run("loki interleaved JSON messages", scenario_loki_interleaved_json_messages);
     test_run("loki is sent no name without a letter or digit",
              scenario_loki_is_sent_no_name_without_a_letter_or_digit);

@@ -1,6 +1,5 @@
 #include "parse.h"
 
-#include <float.h>
 #include <string.h>
 
 #include "json.h"
@@ -29,106 +28,78 @@ void parse_config_defaults(json_parse_config *cfg)
     cfg->max_line_bytes  = 64u * 1024u;
 }
 
-// Fractional Unix timestamps commonly carry up to nine decimal places.
-// Preserve the original conversion to double before applying the unit
-// multiplier. Rounding the decimal directly to nanoseconds would change
-// timestamps near a binary rounding boundary.
-static double short_decimal(const char *s, size_t n)
+static uint64_t epoch_unit(uint64_t whole, uint8_t *digits)
 {
-#if FLT_RADIX == 2 && DBL_MANT_DIG == 53
-    // At most 19 digits and a point. Both the combined magnitude and
-    // the power of ten then fit exactly in their integer types.
-    if (n < 3 || n > 20)
-        goto slow;
-    size_t   k = 0;
-    uint64_t whole = 0;
-    while (k + 1 < n && (unsigned)(s[k] - '0') < 10) {
-        whole = whole * 10 + (unsigned)(s[k] - '0');
-        k++;
+    if (whole < 100000000000ULL) {
+        *digits = 0;
+        return 1000000000;
     }
-    if (!k || k + 1 >= n || s[k] != '.' || n - k - 1 > 9)
-        goto slow;
-
-    uint32_t fraction = 0, scale = 1;
-    while (++k < n) {
-        unsigned d = (unsigned)(s[k] - '0');
-        if (d > 9)
-            goto slow;
-        fraction = fraction * 10 + d;
-        scale *= 10;
+    if (whole < 100000000000000ULL) {
+        *digits = 3;
+        return 1000000;
     }
-    uint64_t value = whole * scale + fraction;
-    if (value <= (UINT64_C(1) << 53))
-        return (double)value / (double)scale;
-
-    // Scale to a 53-bit significand and round the fractional part once,
-    // to nearest with ties to even. Limit the shift so the intermediate
-    // product fits even for a nine-digit fraction.
-    if (whole && whole < (UINT64_C(1) << 52)) {
-        unsigned shift = (unsigned)__builtin_clzll(whole) - 11;
-        if (shift <= 33) {
-            uint64_t num   = (uint64_t)fraction << shift;
-            uint64_t sig   = (whole << shift) + num / scale;
-            uint64_t twice = (num % scale) * 2;
-            if (twice > scale || (twice == scale && (sig & 1)))
-                sig++;
-            return (double)sig / (double)(UINT64_C(1) << shift);
-        }
+    if (whole < 100000000000000000ULL) {
+        *digits = 6;
+        return 1000;
     }
-slow:
-#endif
-    return json_number_text_double(s, n);
+    *digits = 9;
+    return 1;
 }
 
-static bool ts_from_number(const json_scalar *v, uint64_t *out_ns)
+static bool ts_from_decimal(const char *s, size_t n, uint64_t *out_ns, uint8_t *digits)
+{
+    size_t   k     = 0;
+    uint64_t whole = 0;
+    while (k < n && k < 19 && (unsigned)(s[k] - '0') < 10)
+        whole = whole * 10 + (unsigned)(s[k++] - '0');
+    if (!k || k + 1 >= n || s[k] != '.')
+        return false;
+    uint64_t unit = epoch_unit(whole, digits), rest = 0;
+    for (uint64_t step = unit / 10; ++k < n; step /= 10) {
+        unsigned d = (unsigned)(s[k] - '0');
+        if (d > 9)
+            return false;
+        rest += d * step;
+        if (step)
+            ++*digits;
+    }
+    if (whole > (UINT64_MAX - rest) / unit)
+        return false;
+    *out_ns = whole * unit + rest;
+    return true;
+}
+
+static bool ts_from_number(const json_scalar *v, uint64_t *out_ns, uint8_t *digits)
 {
     if (v->is_int) {
         if (v->i <= 0)
             return false;
-        uint64_t u = (uint64_t)v->i;
-        if (u < 100000000000ULL) {
-            if (u > UINT64_MAX / 1000000000ULL)
-                return false;
-            *out_ns = u * 1000000000ULL;
-        } else if (u < 100000000000000ULL) {
-            if (u > UINT64_MAX / 1000000ULL)
-                return false;
-            *out_ns = u * 1000000ULL;
-        } else if (u < 100000000000000000ULL) {
-            if (u > UINT64_MAX / 1000ULL)
-                return false;
-            *out_ns = u * 1000ULL;
-        } else {
-            *out_ns = u;
-        }
+        uint64_t u = (uint64_t)v->i, unit = epoch_unit(u, digits);
+        if (u > UINT64_MAX / unit)
+            return false;
+        *out_ns = u * unit;
         return true;
     }
+    if (ts_from_decimal(v->s, v->len, out_ns, digits))
+        return true;
 
-    double d = short_decimal(v->s, v->len);
-    if (!(d > 0))
+    double d = json_number_text_double(v->s, v->len);
+    if (!(d > 0) || !(d < 18446744073709551616.0))
         return false;
-
-    double ns;
-    if (d < 1e11)
-        ns = d * 1e9;
-    else if (d < 1e14)
-        ns = d * 1e6;
-    else if (d < 1e17)
-        ns = d * 1e3;
-    else
-        ns = d;
-
+    double ns = d * (double)epoch_unit((uint64_t)d, digits);
     if (!(ns < 18446744073709551616.0))
         return false;
-
     *out_ns = (uint64_t)ns;
+    *digits = 9;
     return true;
 }
 
-bool parse_ts_from_text(const char *s, size_t len, uint64_t *out_ns)
+bool parse_ts_from_text(const char *s, size_t len, uint64_t *out_ns, uint8_t *digits)
 {
-    if (rfc3339_parse(s, len, out_ns))
+    if (rfc3339_parse(s, len, out_ns)) {
+        *digits = rfc3339_digits(s, len);
         return true;
+    }
     if (len == 0 || len > 20)
         return false;
     uint64_t u = 0;
@@ -142,16 +113,17 @@ bool parse_ts_from_text(const char *s, size_t len, uint64_t *out_ns)
     if (u == 0 || u > (uint64_t)INT64_MAX)
         return false;
     json_scalar v = { .kind = JSON_NUMBER, .s = s, .len = len, .is_int = true, .i = (int64_t)u };
-    return ts_from_number(&v, out_ns);
+    return ts_from_number(&v, out_ns, digits);
 }
 
-[[gnu::noinline]] static bool ts_from_scalar(const json_scalar *v, uint64_t *out_ns)
+[[gnu::noinline]] static bool ts_from_scalar(const json_scalar *v, uint64_t *out_ns,
+                                             uint8_t *digits)
 {
     switch (v->kind) {
     case JSON_STRING:
-        return parse_ts_from_text(v->s, v->len, out_ns);
+        return parse_ts_from_text(v->s, v->len, out_ns, digits);
     case JSON_NUMBER:
-        return ts_from_number(v, out_ns);
+        return ts_from_number(v, out_ns, digits);
     default:
         return false;
     }
@@ -263,9 +235,11 @@ typedef struct {
 
     if (tr < rs->ts_rank) {
         uint64_t ns;
-        if (ts_from_scalar(v, &ns) && ns != 0) {
+        uint8_t  digits;
+        if (ts_from_scalar(v, &ns, &digits) && ns != 0) {
             rs->ts_rank     = tr;
             out->ts_ns      = ns;
+            out->ts_digits  = digits;
             out->has_ts     = true;
             out->ts_key     = key;
             out->ts_key_len = (uint32_t)key_len;
@@ -569,7 +543,7 @@ static bool apply_layout(const parse_layout *layouts, uint8_t slot, const json_s
                 return false;
             break;
         case PARSE_ROLE_TIME:
-            if (!ts_from_scalar(v, &out->ts_ns) || !out->ts_ns)
+            if (!ts_from_scalar(v, &out->ts_ns, &out->ts_digits) || !out->ts_ns)
                 return false;
             out->has_ts     = true;
             out->ts_key     = m->key;
@@ -688,13 +662,15 @@ static void pattern_number(field_pattern *p, const char *s, size_t i, size_t end
         return false;
     if (ts.val) {
         uint64_t stamp;
-        if (!parse_ts_from_text(s + ts.val, ts.val_len, &stamp) || !stamp)
+        uint8_t  digits;
+        if (!parse_ts_from_text(s + ts.val, ts.val_len, &stamp, &digits) || !stamp)
             return false;
         out->ts_key     = s + ts.key;
         out->ts_key_len = ts.key_len;
         out->ts_val     = s + ts.val;
         out->ts_val_len = ts.val_len;
         out->ts_ns      = stamp;
+        out->ts_digits  = digits;
         out->has_ts     = true;
     }
     out->severity = severity;

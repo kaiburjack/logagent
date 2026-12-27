@@ -175,6 +175,14 @@ uint64_t now_real_ns(void);
 
 bool rfc3339_parse(const char *s, size_t len, uint64_t *out_ns);
 
+static inline uint8_t rfc3339_digits(const char *s, size_t len)
+{
+    if (s[19] != '.')
+        return 0;
+    size_t zone = (s[len - 1] | 0x20) == 'z' ? 1 : s[len - 3] == ':' ? 6 : 5;
+    return (uint8_t)LA_MIN(len - 20 - zone, 9);
+}
+
 extern uint64_t rfc3339_dates_worked_out;
 
 extern const char DIGIT_PAIRS[201];

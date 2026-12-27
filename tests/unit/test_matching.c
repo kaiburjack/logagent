@@ -1775,7 +1775,8 @@ static void test_restored_time_field_layout(void)
         bool restore = i == 0 || i == 3 || i == 4;
         e.ts_ns = restore ? stamp + UINT64_C(86400000000001) : stamp + 1;
         parsed_line pl;
-        CHECK_U64(pipeline_preview(r.pipe, &e, &pl), restore ? e.ts_ns : stamp);
+        CHECK_U64(pipeline_preview(r.pipe, &e, &pl), e.ts_ns);
+        CHECK_U64(pl.ts_ns, stamp);
         CHECK(pl.has_ts && pl.matched && !pl.lift_incomplete);
         CHECK_U64(pl.field_count, restore ? 2 : 1);
         CHECK(parsed_line_has_key(&pl, "time", 4, key_bloom_bit("time", 4)) == restore);
@@ -1786,6 +1787,100 @@ static void test_restored_time_field_layout(void)
         } else {
             CHECK(pl.layout_id != 0);
             CHECK_U64(pl.json_value_bytes, 1);
+        }
+    }
+    rig_down(&r);
+}
+
+static uint64_t stored_time(rig *r, const char *line, uint64_t stamp, bool malformed)
+{
+    source src = { .pod = ID };
+    entry e = { .src = &src, .msg = line, .msg_len = strlen(line), .ts_ns = stamp,
+                .malformed = malformed };
+    parsed_line pl;
+    return pipeline_preview(r->pipe, &e, &pl);
+}
+
+static void test_missing_digits_come_from_the_stamp(void)
+{
+    static constexpr uint64_t S = UINT64_C(1780000000000000000);
+    static constexpr uint64_t SECOND = UINT64_C(1000000000);
+    static const struct {
+        const char *line;
+        uint64_t    stamp, want;
+    } CASES[] = {
+        { "{\"time\":1780000000,\"msg\":\"ok\"}", S + 123456789, S + 123456789 },
+        { "{\"time\":\"2026-05-28T20:26:40Z\",\"msg\":\"ok\"}", S + 999999999, S + 999999999 },
+        { "{\"time\":\"2026-05-28T22:26:40+02:00\",\"msg\":\"ok\"}", S + 1, S + 1 },
+        { "{\"time\":\"2026-05-28T20:26:40Z\",\"msg\":\"ok\"}", S, S },
+        { "{\"time\":\"2026-05-28T20:26:40Z\",\"msg\":\"ok\"}", S + SECOND + 20000, S + 990002000 },
+        { "{\"time\":\"2026-05-28T20:26:40Z\",\"msg\":\"ok\"}", S + SECOND + 99999990, S + 999999999 },
+        { "{\"time\":\"2026-05-28T20:26:40Z\",\"msg\":\"ok\"}", S + 7200 * SECOND + 345678901,
+          S + 345678901 },
+        { "{\"time\":\"2026-05-28T20:26:40Z\",\"msg\":\"ok\"}", S - 300000000, S + 7000000 },
+        { "{\"time\":1780000000123,\"msg\":\"ok\"}", S + 123045000, S + 123004500 },
+        { "{\"time\":\"1780000000123\",\"msg\":\"ok\"}", S + 125300000, S + 123230000 },
+        { "{\"time\":\"2026-05-28T20:26:40.123Z\",\"msg\":\"ok\"}", S + 123045000, S + 123004500 },
+        { "{\"time\":\"2026-05-28T22:26:40.123+0200\",\"msg\":\"ok\"}", S + 123045000, S + 123004500 },
+        { "{\"time\":\"2026-05-28T22:26:40.120+02:00\",\"msg\":\"ok\"}", S + 145000000, S + 120500000 },
+        { "{\"time\":\"2026-05-28T20:26:40.12Z\",\"msg\":\"ok\"}", S + 145000000, S + 122500000 },
+        { "{\"time\":\"2026-05-28T20:26:40.000Z\",\"msg\":\"ok\"}", S + 5000000, S + 500000 },
+        { "{\"time\":1780000000000,\"msg\":\"ok\"}", S + 5000000, S + 500000 },
+        { "{\"time\":1780000000.123,\"msg\":\"ok\"}", S + 123045000, S + 123004500 },
+        { "{\"time\":1780000000.000,\"msg\":\"ok\"}", S + 5000000, S + 500000 },
+        { "{\"time\":1780000000123.5,\"msg\":\"ok\"}", S + 123540000, S + 123500400 },
+        { "{\"time\":\"2026-05-28T20:26:40.123456Z\",\"msg\":\"ok\"}", S + 123496756, S + 123456407 },
+        { "{\"time\":1780000000123456,\"msg\":\"ok\"}", S + 123496756, S + 123456407 },
+        { "{\"time\":\"2026-05-28T20:26:40.123456789Z\",\"msg\":\"ok\"}", S + 123496756, S + 123456789 },
+        { "{\"time\":\"2026-05-28T20:26:40.120000000Z\",\"msg\":\"ok\"}", S + 123496756, S + 120000000 },
+        { "{\"time\":1780000000120000000,\"msg\":\"ok\"}", S + 123496756, S + 120000000 },
+        { "time=2026-05-28T20:26:40Z level=info msg=ok", S + 123456789, S + 123456789 },
+        { "time=2026-05-28T20:26:40.000Z level=info msg=ok", S + 5000000, S + 500000 },
+        { "10.0.0.1 - - [28/May/2026:20:26:40 +0000] \"GET / HTTP/1.1\" 200 5 \"-\" \"curl/8.0\"",
+          S + 123456789, S + 123456789 },
+        { "2026-05-28T20:26:40.000Z  INFO 1 --- [main] c.e.App : ok", S + 5000000, S + 500000 },
+        { "2026-05-28T20:26:40.000Z\tinfo\tcontroller\tok", S + 5000000, S + 500000 },
+        { "[2026-05-28T20:26:40.000Z] \"GET / HTTP/1.1\" 200 - via_upstream - \"-\" 0 5 1 0 \"-\" "
+          "\"curl/8.0\" \"0f\" \"a\" \"10.0.0.1:80\" outbound|80||a 10.0.0.1:1 10.0.0.1:80 10.0.0.1:2 - default",
+          S + 5000000, S + 500000 },
+    };
+    rig r;
+    if (!rig_up(&r, "parse: {json: {enabled: true}, text: {default: auto}}\n", nullptr))
+        return;
+    for (size_t i = 0; i < _Countof(CASES); i++) {
+        uint64_t got = stored_time(&r, CASES[i].line, CASES[i].stamp, false);
+        if (got != CASES[i].want)
+            test_failf(__FILE__, __LINE__, "%s: stored %llu, want %llu", CASES[i].line,
+                       (unsigned long long)got, (unsigned long long)CASES[i].want);
+        CHECK_U64(got, CASES[i].want);
+    }
+    CHECK_U64(stored_time(&r, CASES[0].line, S + 123456789, true), S);
+    rig_down(&r);
+}
+
+static void test_filled_times_keep_the_order(void)
+{
+    static constexpr uint64_t S = UINT64_C(1780000000);
+    static const uint64_t     UNITS[] = { 1000000000, 1000000, 1000 };
+    rig r;
+    if (!rig_up(&r, "parse: {json: {enabled: true}}\n", nullptr))
+        return;
+    for (size_t u = 0; u < _Countof(UNITS); u++) {
+        uint64_t unit = UNITS[u], last_own = 0, last = 0;
+        // Within a line's delay of ten milliseconds, of a tenth of one for microseconds.
+        uint64_t delay = unit == 1000 ? 20000 : 1000000, now = S * 1000000000 + 5;
+        for (unsigned i = 0; i < 4000; i++) {
+            now += 1700 + i % 7 * 311;
+            uint64_t own = now / unit * unit, stamp = now + delay + i * 13 % 1000;
+            char     line[96];
+            snprintf(line, sizeof(line), "{\"time\":%llu,\"msg\":\"ok\"}",
+                     (unsigned long long)(own / unit));
+            uint64_t got = stored_time(&r, line, stamp, false);
+            CHECK(got >= own && got - own < unit);
+            CHECK(own != last_own || got > last);
+            CHECK_U64(stored_time(&r, line, stamp, false), got);
+            last_own = own;
+            last     = got;
         }
     }
     rig_down(&r);
@@ -2325,6 +2420,8 @@ void suite_matching(void)
     test_run("matching/custom-selector-precedence", test_custom_selector_precedence);
     test_run("matching/restored-time-field-layout", test_restored_time_field_layout);
     test_run("matching/restored-time-field-key-limit", test_restored_time_field_key_limit);
+    test_run("matching/missing-digits-come-from-the-stamp", test_missing_digits_come_from_the_stamp);
+    test_run("matching/filled-times-keep-the-order", test_filled_times_keep_the_order);
     test_run("matching/rejected-entries-keep-preference",
              test_rejected_entries_keep_parser_preference);
     test_run("matching/idle-pipeline-releases-scratch", test_idle_pipeline_releases_scratch);

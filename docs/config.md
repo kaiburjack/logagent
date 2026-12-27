@@ -1830,7 +1830,7 @@ Each entry is stored with:
 |---|---|
 | `logName` | `projects/<project>/logs/stdout` or `.../stderr` |
 | `resource` | type `k8s_container`, labelled with project, location, cluster, namespace, pod and container |
-| `timestamp` | the line's own time where a parser accepts one, otherwise the container runtime's timestamp |
+| `timestamp` | the line's own time where a parser accepts one, with missing digits [filled in](#json-lifting) from the container runtime's timestamp; otherwise that timestamp |
 | `severity` | the derived severity, in Cloud Logging's spelling; absent when unknown |
 | `insertId` | `<node>-<inode>-<created>-<time>-<offset>` |
 | `labels` | the node as `compute.googleapis.com/resource_name`; the pod's `app`, `instance` and `component`, where set; each of `enrich.fields` with a value; what the agent did to the entry (`truncated`, `reassembled`, `joined_lines`); any lifted field named in `label_fields` |
@@ -3474,6 +3474,15 @@ relative to the line's own CRI stamp, not the clock, so a backlog read days late
 it was written. Lines in Docker's own JSON format have no such stamp and are judged by when they are
 read.
 
+**Digits a line's time leaves out are filled in from the CRI stamp.** Many loggers write whole
+seconds or milliseconds, so lines of the same second or millisecond would share one timestamp.
+Loki keeps only one of several identical entries, up to version 3.6 even if their fields differ,
+and Cloud Logging could not show such lines in their order. The digits in the line never change.
+For whole seconds, the record gets the CRI stamp itself if it falls in that second. Otherwise the
+added digits follow from how much later the runtime read the line, which keeps a container's lines
+in their order. A line read again gets the same timestamp. Lines without a CRI stamp keep their
+time as written.
+
 A non-JSON line passes through untouched and cheaply: one character decides before the parser is
 entered.
 
@@ -4139,8 +4148,7 @@ read twice: acknowledgement is per record, and the saved position always stays
 behind every unconfirmed line. Whether order matters depends on the
 destination:
 
-- Cloud Logging orders entries by their timestamps, which are the container
-  runtime's, whenever they arrive.
+- Cloud Logging orders entries by their timestamps, whenever they arrive.
 - Loki accepts out-of-order entries within a stream by default since 2.4. One
   configured with `unordered_writes: false`, or older, refuses them, and a
   refused entry is dropped: `logagent_sink_dropped_total{reason="rejected"}`.

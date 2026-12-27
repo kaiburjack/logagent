@@ -474,10 +474,12 @@ static void append_detail(arena *scratch, parsed_line *out, const char *line, si
         uint32_t tr = parse_key_rank(cfg->time_keys, cfg->time_key_count, k.s, k.len);
         if (tr < ts_rank) {
             uint64_t ns;
-            if (parse_ts_from_text(v.s, v.len, &ns) && ns != 0) {
+            uint8_t  digits;
+            if (parse_ts_from_text(v.s, v.len, &ns, &digits) && ns != 0) {
                 out->lift_incomplete |= ts_rank != UINT32_MAX;
                 ts_rank         = tr;
                 out->ts_ns      = ns;
+                out->ts_digits  = digits;
                 out->has_ts     = true;
                 out->ts_key     = k.s;
                 out->ts_key_len = (uint32_t)k.len;
@@ -584,6 +586,13 @@ static bool looks_like_pairs(const char *s, size_t len, bool *multiword)
     return seen && !skipped;
 }
 
+static inline void own_time(parsed_line *out, const char *s, size_t len, uint64_t ns)
+{
+    out->ts_ns     = ns;
+    out->ts_digits = rfc3339_digits(s, len);
+    out->has_ts    = true;
+}
+
 static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const char *line,
                              size_t len, parsed_line *out)
 {
@@ -609,8 +618,7 @@ static bool parse_istio_line(arena *scratch, const json_parse_config *cfg, const
     if (!t2)
         return false;
 
-    out->ts_ns  = ts_ns;
-    out->has_ts = true;
+    own_time(out, line, ts_len, ts_ns);
 
     size_t       lvl_len = (size_t)(t2 - rest);
     log_severity sev;
@@ -910,10 +918,8 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
         log_severity_parse(tok[2].s, tok[2].len, &sev)) {
         const char *m = past_bracket(tok[3], end);
         add_named(scratch, out, cfg, "component", tok[3].s, tok[3].len);
-        if (has_ts) {
-            out->ts_ns  = ts_ns;
-            out->has_ts = true;
-        }
+        if (has_ts)
+            own_time(out, tok[0].s, tok[0].len, ts_ns);
         return accept(out, sev, m, (size_t)(end - m));
     }
 
@@ -927,8 +933,7 @@ static bool parse_envoy_line(arena *scratch, const json_parse_config *cfg, const
 
     if (!envoy_request_head(tok, n))
         return false;
-    out->ts_ns  = ts_ns;
-    out->has_ts = true;
+    own_time(out, tok[0].s, tok[0].len, ts_ns);
 
     // Both tables contain only distinct plain names. When the entire
     // header fits, no value needs clipping or duplicate checks.
@@ -1454,8 +1459,8 @@ static bool parse_spring_line(arena *scratch, const json_parse_config *cfg, cons
                           key_bloom_bit(f->key, f->key_len));
         }
     }
-    out->ts_ns  = ts_ns;
-    out->has_ts = zoned;
+    if (zoned)
+        own_time(out, line, ts_len, ts_ns);
     return accept(out, sev, line + i, len - i);
 }
 
@@ -1652,8 +1657,7 @@ static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, con
     if (run < len)
         lift_logfmt(scratch, out, cfg, line + run, len - run);
 
-    out->ts_ns  = ts_ns;
-    out->has_ts = true;
+    own_time(out, line, (size_t)(sp - line), ts_ns);
     accept(out, lvl->sev, line + i, msg_end - i);
     if (head < full)
         append_detail(scratch, out, line, head, full);
@@ -1931,8 +1935,7 @@ static bool parse_node_line(arena *scratch, const json_parse_config *cfg, const 
             size_t i  = find_byte(line, ns, len, ' ');
             if (i > ns && i < len && mem_find(line + ns, ':', i - ns)) {
                 add_named(scratch, out, cfg, "namespace", line + ns, i - ns);
-                out->ts_ns  = ts_ns;
-                out->has_ts = true;
+                own_time(out, line, (size_t)(sp - line), ts_ns);
                 return accept(out, LOG_SEV_DEBUG, line + i + 1, len - i - 1);
             }
         }
@@ -2504,6 +2507,7 @@ typedef struct {
     size_t       msg;
     log_severity sev;
     bool         has_ts;
+    uint8_t      ts_digits;
     uint64_t     ts_ns;
 } pg_head;
 
@@ -2513,7 +2517,7 @@ static constexpr size_t PG_HEAD_MIN   = 26;
 static constexpr size_t PG_STAMP_MAX  = PG_CLOCK_END + sizeof(".123456789 +01:00") - 1;
 static constexpr size_t PG_HEAD_MAX   = PG_STAMP_MAX + PG_PREFIX_MAX + 12;
 
-static bool pg_stamp(const char *line, size_t len, size_t *end, bool *has_ts, uint64_t *ts_ns)
+static bool pg_stamp(const char *line, size_t len, size_t *end, pg_head *h)
 {
     if (len < PG_HEAD_MIN || line[10] != ' ' || !shaped(line, "NNNN-NN-NN NN:NN:NN"))
         return false;
@@ -2526,6 +2530,7 @@ static bool pg_stamp(const char *line, size_t len, size_t *end, bool *has_ts, ui
 
     size_t   i    = PG_CLOCK_END;
     uint32_t frac = 0;
+    h->ts_digits  = 0;
     if (line[i] == '.') {
         static const uint32_t SCALE[9] = { 100000000u, 10000000u, 1000000u, 100000u, 10000u,
                                            1000u,      100u,      10u,      1u };
@@ -2536,6 +2541,7 @@ static bool pg_stamp(const char *line, size_t len, size_t *end, bool *has_ts, ui
         }
         if (i == d)
             return false;
+        h->ts_digits = (uint8_t)(i - d);
     }
     size_t clock_end = i;
 
@@ -2589,12 +2595,12 @@ static bool pg_stamp(const char *line, size_t len, size_t *end, bool *has_ts, ui
             ngx_days_from_civil(year, mon, day) * 86400 + hh * 3600 + mi * 60 + ss - offset;
         if (wall < 0 || wall > 18446744073LL || (wall == 18446744073LL && frac > 709551615u))
             return false;
-        *ts_ns = (uint64_t)wall * 1000000000ull + frac;
+        h->ts_ns = (uint64_t)wall * 1000000000ull + frac;
     } else {
-        *ts_ns = 0;
+        h->ts_ns = 0;
     }
-    *has_ts = believed;
-    *end    = zone_end;
+    h->has_ts = believed;
+    *end      = zone_end;
     return true;
 }
 
@@ -2618,7 +2624,7 @@ static bool pg_head_parse(const char *line, size_t len, pg_head *h)
     size_t stop = len - 2 < PG_HEAD_MAX ? len - 2 : PG_HEAD_MAX;
     size_t at   = pg_tag_end(line, PG_CLOCK_END, stop);
     size_t from;
-    if (at == stop || !pg_stamp(line, len, &from, &h->has_ts, &h->ts_ns))
+    if (at == stop || !pg_stamp(line, len, &from, h))
         return false;
     h->prefix = from;
 
@@ -2861,8 +2867,9 @@ static bool parse_postgres_line(arena *scratch, const json_parse_config *cfg, co
     if (mem_find(m, '\n', mn))
         m = pg_strip_parts(scratch, m, &mn);
 
-    out->ts_ns  = h.ts_ns;
-    out->has_ts = h.has_ts;
+    out->ts_ns     = h.ts_ns;
+    out->ts_digits = h.ts_digits;
+    out->has_ts    = h.has_ts;
     return accept(out, h.sev, m, mn);
 }
 

@@ -1188,6 +1188,7 @@ static void test_high_index_consumption(void)
 static bool equivalent(const parsed_line *a, const parsed_line *b)
 {
     if (a->matched != b->matched || a->has_ts != b->has_ts || a->ts_ns != b->ts_ns ||
+        a->ts_digits != b->ts_digits ||
         a->severity != b->severity || a->field_count != b->field_count ||
         a->lift_incomplete != b->lift_incomplete ||
         !same_bytes(a->ts_key, a->ts_key_len, b->ts_key, b->ts_key_len) ||

@@ -45,7 +45,7 @@ static size_t zone_width(const char *s, size_t n)
     return n >= min + 2 && two_digits(s + min, 59) ? min + 2 : 0;
 }
 
-static bool iso_clock(const char *s, size_t n, size_t *end, uint64_t *ns)
+static bool iso_clock(const char *s, size_t n, size_t *end, uint64_t *ns, uint8_t *digits)
 {
     if (n < 20)
         return false;
@@ -58,16 +58,17 @@ static bool iso_clock(const char *s, size_t n, size_t *end, uint64_t *ns)
     size_t z = zone_width(s + i, n - i);
     if (!z || !rfc3339_parse(s, i + z, ns))
         return false;
-    *end = i + z;
+    *end    = i + z;
+    *digits = rfc3339_digits(s, i + z);
     return true;
 }
 
 static bool read_clock(const clock_layout *layout, const char *s, size_t n,
-                       size_t *end, bool *zoned, uint64_t *ns)
+                       size_t *end, bool *zoned, uint64_t *ns, uint8_t *digits)
 {
     if (!layout) {
         *zoned = true;
-        return iso_clock(s, n, end, ns);
+        return iso_clock(s, n, end, ns, digits);
     }
     // A yearless calendar may include February 29.
     char iso[40] = "2000-01-01T00:00:00";
@@ -137,6 +138,7 @@ static bool read_clock(const clock_layout *layout, const char *s, size_t n,
         }
     }
     *end = at;
+    *digits = (uint8_t)frac;
     *zoned = year && month && day && time && zone;
     if (*zoned) {
         size_t off = frac ? 20 + frac : 19;
@@ -163,12 +165,12 @@ bool scan_clock_kind(const char *layout, clock_type *out)
     return false;
 }
 
-static bool epoch_ns(clock_type type, const char *s, size_t n, uint64_t *ts)
+static bool epoch_ns(clock_type type, const char *s, size_t n, uint64_t *ts, uint8_t *digits)
 {
     if (!n)
         return false;
     if (type == CLOCK_AUTO)
-        return parse_ts_from_text(s, n, ts);
+        return parse_ts_from_text(s, n, ts, digits);
     static const uint32_t units[] = { 1000000000, 1000000, 1000, 1 };
     uint64_t u = units[type - CLOCK_S];
     uint64_t t = 0;
@@ -180,13 +182,19 @@ static bool epoch_ns(clock_type type, const char *s, size_t n, uint64_t *ts)
             return false;
         t = 10 * t + d;
     }
-    *ts = t * u;
+    *ts     = t * u;
+    *digits = (uint8_t)(3 * (type - CLOCK_S));
     return true;
 }
 
-bool scan_time(clock_type type, const char *s, size_t n, uint64_t *ts)
+bool scan_time(clock_type type, const char *s, size_t n, uint64_t *ts, uint8_t *digits)
 {
-    return type == CLOCK_ISO ? rfc3339_parse(s, n, ts) : epoch_ns(type, s, n, ts);
+    if (type != CLOCK_ISO)
+        return epoch_ns(type, s, n, ts, digits);
+    if (!rfc3339_parse(s, n, ts))
+        return false;
+    *digits = rfc3339_digits(s, n);
+    return true;
 }
 
 bool scan_timestamp(const char *layout, const char *s, size_t n, uint64_t *ts)
@@ -194,7 +202,8 @@ bool scan_timestamp(const char *layout, const char *s, size_t n, uint64_t *ts)
     clock_type type = CLOCK_ISO;
     if (layout && !scan_clock_kind(layout, &type))
         return false;
-    return scan_time(type, s, n, ts);
+    uint8_t digits;
+    return scan_time(type, s, n, ts, &digits);
 }
 
 enum { MAX_CLOCK_ITEMS = 128 };
@@ -1574,13 +1583,14 @@ static bool run_steps(cursor *r, const step *first)
             break;
         case OP_TIMESTAMP:
             if (s->u.time.kind == CLOCK_ISO) {
-                if (!read_clock(s->u.time.layout, input, remain, &v.len, &v.has_ts, &v.ts_ns))
+                if (!read_clock(s->u.time.layout, input, remain, &v.len, &v.has_ts, &v.ts_ns,
+                                &v.ts_digits))
                     return false;
                 v.partial_clock = !v.has_ts;
             } else {
                 while (v.len < remain && digit(input[v.len]))
                     v.len++;
-                if (!epoch_ns(s->u.time.kind, input, v.len, &v.ts_ns))
+                if (!epoch_ns(s->u.time.kind, input, v.len, &v.ts_ns, &v.ts_digits))
                     return false;
                 v.has_ts = true;
             }
@@ -1623,6 +1633,7 @@ static bool run_steps(cursor *r, const step *first)
         if (s->role == ROLE_TIME) {
             if (!rfc3339_parse(v.s, v.len, &v.ts_ns))
                 return false;
+            v.ts_digits = rfc3339_digits(v.s, v.len);
             v.has_ts = true;
         } else if (s->role == ROLE_LEVEL) {
             log_severity severity;

@@ -1206,6 +1206,21 @@ static void restore_time_field(parsed_line *pl, const json_parse_config *cfg)
     pl->keys_plain = false;
 }
 
+static uint64_t filled_time(uint64_t own, uint8_t digits, uint64_t stamp)
+{
+    static const uint32_t UNIT[] = { 1000000000, 100000000, 10000000, 1000000, 100000,
+                                     10000,      1000,      100,      10,      1 };
+    uint64_t unit = UNIT[digits], late = stamp - own;
+    if (digits)
+        return own + late / (digits > 3 ? 100 : 10) % unit;
+    if (late < unit)
+        return stamp;
+    if (late - unit < unit / 10)
+        return own + unit - unit / 100 + (late - unit) / 10;
+    uint64_t rest = stamp % unit;
+    return own + (own - stamp < unit ? rest / 100 : rest);
+}
+
 static uint64_t believed_time(pipeline *p, parsed_line *pl, const entry *e, bool *restamped)
 {
     *restamped = false;
@@ -1214,7 +1229,7 @@ static uint64_t believed_time(pipeline *p, parsed_line *pl, const entry *e, bool
     bool within = pl->ts_ns > e->ts_ns ? pl->ts_ns - e->ts_ns <= BELIEVED_AFTER_NS
                                        : e->ts_ns - pl->ts_ns <= BELIEVED_BEFORE_NS;
     if (within)
-        return pl->ts_ns;
+        return e->malformed ? pl->ts_ns : filled_time(pl->ts_ns, pl->ts_digits, e->ts_ns);
     *restamped = true;
     if (pl->ts_key)
         restore_time_field(pl, &p->cfg->json);

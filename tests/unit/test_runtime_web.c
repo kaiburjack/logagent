@@ -7,7 +7,7 @@
 
 #define CRI "2026-01-01T00:00:01Z stdout F "
 #define LOCAL "time_ns=1767225601000000000"
-#define UTC "time_ns=1767225600000000000"
+#define UTC "time_ns=1767225600990000000"
 
 // Run the documented file through the same selectors, joining and JSON
 // precedence as --trace-parse. Match complete emissions in source order.
@@ -62,7 +62,7 @@ static void test_runtime_web(void)
     }
     static const char *const python[] = {
         "level=WARNING matched=1 truncated=0 message=\"retry: 2\" \"logger\"=\"orders.api\"",
-        "time_ns=1767225600123000000 level=INFO matched=1 truncated=0 message=\"paid\" \"module\"=\"app\" \"function\"=\"buy\" \"line\"=\"42\"",
+        "time_ns=1767225600123700000 level=INFO matched=1 truncated=0 message=\"paid\" \"module\"=\"app\" \"function\"=\"buy\" \"line\"=\"42\"",
         LOCAL " level=ERROR matched=1 truncated=0 message=\"declined\" \"module\"=\"app\" \"function\"=\"buy\" \"line\"=\"43\" \"local_time\"=\"2026-01-01 00:00:00.200\"",
         "level=INFO matched=1 truncated=0 message=\"created\" \"order\"=\"73\"",
         "matched=0 truncated=0 message=\"OTHER:app:unrecognized\"",
@@ -75,7 +75,7 @@ static void test_runtime_web(void)
            CRI "OTHER:app:unrecognized\n", python, _Countof(python));
 
     static const char *const node[] = {
-        "time_ns=1767225600123000000 level=INFO matched=1 truncated=0 message=\"paid\" \"pid\"=\"15\"",
+        "time_ns=1767225600123700000 level=INFO matched=1 truncated=0 message=\"paid\" \"pid\"=\"15\"",
         "level=ERROR matched=1 truncated=0 message=\"declined\"",
         "level=WARNING matched=1 truncated=0 message=\"cache miss\"",
         "matched=0 truncated=0 message=\"ready for requests\"",

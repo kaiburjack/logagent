@@ -51,6 +51,7 @@ typedef struct {
     clock_type  clock;
     bool        layout;
     uint64_t    fallback;
+    uint8_t     fallback_digits;
 } time_spec;
 
 typedef struct {
@@ -422,7 +423,8 @@ static bool bind_time(pat_builder *b, yaml_node *n, const pattern *p, time_spec 
         out->from.required = false;
     else if (fallback && (fallback->kind != YAML_SCALAR ||
                           !parse_ts_from_text(fallback->u.scalar.s, fallback->u.scalar.len,
-                                              &out->fallback) || !out->fallback))
+                                              &out->fallback, &out->fallback_digits) ||
+                          !out->fallback))
         return pat_error(b, fallback, "time default must be cri or a timestamp");
     return pat_done(b, n);
 }
@@ -1048,14 +1050,19 @@ static bool read_time(emission *e, const time_spec *time, parsed_line *out)
         if (v.capture && v.capture->partial_clock && (!time->layout || time->clock == CLOCK_AUTO))
             continue;
         uint64_t ts;
-        if (!time->layout && v.capture && v.capture->has_ts)
-            ts = v.capture->ts_ns;
-        else if (!scan_time(time->layout ? time->clock : CLOCK_AUTO, v.item.s, v.item.len, &ts))
+        uint8_t  digits;
+        if (!time->layout && v.capture && v.capture->has_ts) {
+            ts     = v.capture->ts_ns;
+            digits = v.capture->ts_digits;
+        } else if (!scan_time(time->layout ? time->clock : CLOCK_AUTO, v.item.s, v.item.len, &ts,
+                              &digits)) {
             continue;
+        }
         if (!ts)
             continue;
         out->has_ts = true;
         out->ts_ns = ts;
+        out->ts_digits = digits;
         if (time->from.consume && v.field) {
             consume(e, &time->from, i, &v);
             // The pipeline restores the field if it falls outside the CRI window.
@@ -1067,6 +1074,7 @@ static bool read_time(emission *e, const time_spec *time, parsed_line *out)
         return true;
     }
     out->ts_ns = time->fallback;
+    out->ts_digits = time->fallback_digits;
     out->has_ts = time->fallback != 0;
     return out->has_ts || !time->from.required;
 }

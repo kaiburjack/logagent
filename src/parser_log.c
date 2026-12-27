@@ -45,7 +45,8 @@ static bool is_timestamp(const pat_value *a, const pat_value *b)
 {
     (void)b;
     uint64_t ns;
-    return parse_ts_from_text(a->s, line_len(a), &ns);
+    uint8_t  digits;
+    return parse_ts_from_text(a->s, line_len(a), &ns, &digits);
 }
 
 static bool is_rfc3339(const pat_value *a, const pat_value *b)

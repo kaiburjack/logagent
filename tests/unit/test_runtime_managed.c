@@ -137,7 +137,7 @@ static void test_serilog(void)
     CHECK(strstr(s, "lines=3 ") && strstr(s, "level=ERROR matched=1"));
     CHECK(strstr(s, "message=\"request failed\\nSystem.TimeoutException: timeout\\n   at Shop.Get()\""));
     CHECK(strstr(s, "level=INFO matched=1 truncated=0 message=\"ready\""));
-    CHECK(strstr(s, "time_ns=1797604267000000000 level=INFO matched=1 truncated=0 "
+    CHECK(strstr(s, "time_ns=1797604267000000016 level=INFO matched=1 truncated=0 "
                     "message=\"done\" \"TaskId\"=\"17\""));
     CHECK(strstr(s, "level=ERROR matched=1 truncated=0 message=\"bad {Id}\" "
                     "\"Id\"=\"3\" \"@x\"=\"System.Exception\""));

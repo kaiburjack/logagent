@@ -113,8 +113,9 @@ void parse_note_severity(severity_range *range, const char *key, size_t len);
 typedef struct {
     bool         matched;
     bool         has_ts;
-    log_severity severity;
+    uint8_t      ts_digits;
     bool         lift_incomplete;
+    log_severity severity;
     uint32_t     field_count;
     uint64_t     ts_ns;
 
@@ -166,7 +167,7 @@ void parse_config_index(json_parse_config *cfg);
 
 uint32_t parse_key_rank(const char *const *keys, uint32_t count, const char *key, size_t key_len);
 
-bool parse_ts_from_text(const char *s, size_t len, uint64_t *out_ns);
+bool parse_ts_from_text(const char *s, size_t len, uint64_t *out_ns, uint8_t *digits);
 
 bool parse_severity_from_fields(const log_field *fields, uint32_t count, log_severity *out);
 
