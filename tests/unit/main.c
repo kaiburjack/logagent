@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "deflate.h"
@@ -81,6 +82,7 @@ int main(int argc, char **argv)
         { "sandbox", suite_sandbox },
     };
 
+    umask(022);
     if (argc == 3 && strcmp(argv[1], "--suite") == 0) {
         setvbuf(stdout, nullptr, _IOLBF, 0);
         for (size_t i = 0; i < _Countof(suites); i++) {

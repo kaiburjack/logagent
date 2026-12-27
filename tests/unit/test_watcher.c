@@ -430,6 +430,20 @@ static void compress_away(const char *path)
     compress_member(path, false);
 }
 
+static void give_up_rights(void)
+{
+    if (getuid() == 0)
+        CHECK(seteuid(65534) == 0);
+}
+
+static void take_rights_back(void)
+{
+    if (getuid() != 0)
+        return;
+    CHECK(seteuid(0) == 0);
+    CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
+}
+
 static bool make_with_number(const char *path, ino_t want)
 {
     for (int tries = 0; tries < 4096; tries++) {
@@ -1424,10 +1438,9 @@ static void test_an_unreadable_directory_holds_back_only_its_own(void)
 
     CHECK(unlink(v.log) == 0);
     CHECK(chmod(v.root, 0o755) == 0 && chmod(hidden_dir, 0) == 0);
-    CHECK(seteuid(65534) == 0);
+    give_up_rights();
     watcher_scan(v.w);
-    CHECK(seteuid(0) == 0);
-    CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
+    take_rights_back();
     CHECK(chmod(hidden_dir, 0o755) == 0);
 
     watcher_sample_gauges(v.w);
@@ -1460,10 +1473,9 @@ static void test_an_unreadable_directory_keeps_only_its_own_waiting(void)
 
     CHECK(unlink(v.log) == 0);
     CHECK(chmod(v.root, 0o755) == 0 && chmod(hidden_dir, 0) == 0);
-    CHECK(seteuid(65534) == 0);
+    give_up_rights();
     watcher_scan(v.w);
-    CHECK(seteuid(0) == 0);
-    CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
+    take_rights_back();
     CHECK(chmod(hidden_dir, 0o755) == 0);
     CHECK_U64(watcher_deferred_count(v.w), 1);
 
@@ -3468,10 +3480,9 @@ static void copies_judged_when_listed(bool tree)
     const char *locked = tree ? v.pods : side_dir;
     CHECK(chmod(v.root, 0o755) == 0 && chmod(locked, 0) == 0);
     watcher_config cfg = env_cfg(&v, false);
-    CHECK(seteuid(65534) == 0);
+    give_up_rights();
     v.w = watcher_new(v.loop, &cfg, v.cp, collect, &v);
-    CHECK(seteuid(0) == 0);
-    CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
+    take_rights_back();
     CHECK(chmod(locked, 0o755) == 0);
     CHECK(v.w != nullptr);
     if (!v.w)
@@ -3701,9 +3712,9 @@ static void test_a_copy_that_cannot_be_decompressed_waits_a_minute(void)
     v.n  = 0;
     v.cp = checkpoint_open(v.positions);
     CHECK(v.cp != nullptr);
-    CHECK(chmod(v.root, 0o755) == 0);
+    CHECK(chmod(v.root, 0o555) == 0);
     watcher_config cfg = env_cfg(&v, false);
-    CHECK(seteuid(65534) == 0);
+    give_up_rights();
     v.w = watcher_new(v.loop, &cfg, v.cp, collect, &v);
     uint64_t said = log_said_count(LOG_WARN) + log_suppressed_count();
     if (v.w) {
@@ -3711,8 +3722,8 @@ static void test_a_copy_that_cannot_be_decompressed_waits_a_minute(void)
         watcher_scan(v.w);
     }
     uint64_t said_again = log_said_count(LOG_WARN) + log_suppressed_count();
-    CHECK(seteuid(0) == 0);
-    CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
+    take_rights_back();
+    CHECK(chmod(v.root, 0o755) == 0);
     CHECK(v.w != nullptr);
     if (!v.w)
         return;
@@ -6744,10 +6755,9 @@ static void test_a_refusal_is_counted_under_its_cause(void)
 
     CHECK(chmod(v.root, 0o755) == 0 && chmod(locked, 0) == 0 && chmod(shut_dir, 0) == 0);
     CHECK(chmod(rotated, 0) == 0);
-    CHECK(seteuid(65534) == 0);
+    give_up_rights();
     watcher_scan(v.w);
-    CHECK(seteuid(0) == 0);
-    CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
+    take_rights_back();
 
     CHECK_U64(cause_now("logagent_file_open_errors_total", "permission") - open_permission, 2);
     CHECK_U64(rendered_total("logagent_file_open_errors_total") - open_all, 2);
@@ -6809,11 +6819,10 @@ static void test_a_compressed_copy_refused_is_counted_under_its_cause(void)
     const uint64_t permission = cause_now("logagent_file_open_errors_total", "permission");
     const uint64_t all        = rendered_total("logagent_file_open_errors_total");
     CHECK(chmod(v.root, 0o755) == 0 && chmod(gz, 0) == 0);
-    CHECK(seteuid(65534) == 0);
+    give_up_rights();
     watcher_config cfg = env_cfg(&v, false);
     v.w                = watcher_new(v.loop, &cfg, v.cp, collect, &v);
-    CHECK(seteuid(0) == 0);
-    CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
+    take_rights_back();
     CHECK(v.w != nullptr);
     pump(&v);
     CHECK_U64(cause_now("logagent_file_open_errors_total", "permission") - permission, 1);
@@ -6883,10 +6892,9 @@ static uint64_t state_now(const char *family, const char *cause)
 
 static void scan_as_nobody(env *v)
 {
-    CHECK(seteuid(65534) == 0);
+    give_up_rights();
     watcher_scan(v->w);
-    CHECK(seteuid(0) == 0);
-    CHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
+    take_rights_back();
 }
 
 static void test_what_a_scan_could_not_open_is_said_until_one_can(void)

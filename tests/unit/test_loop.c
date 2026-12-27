@@ -9,6 +9,7 @@
 
 #include "loop.h"
 #include "mono.h"
+#include "phase.h"
 #include "suites.h"
 #include "test.h"
 #include "util.h"
@@ -366,9 +367,14 @@ static void test_a_long_stretch_between_waits_is_counted(void)
     loop_free(l);
 }
 
+static volatile sig_atomic_t g_stopped;
+
 static void stopped_for_a_while(int sig)
 {
     (void)sig;
+    if (g_stopped || phase_current != PHASE_IDLE)
+        return;
+    g_stopped = true;
     mono_advance(30000);
 }
 
@@ -383,12 +389,16 @@ static void test_a_wait_a_signal_ended_is_a_wait(void)
     struct sigaction on = { .sa_handler = stopped_for_a_while }, was;
     sigemptyset(&on.sa_mask);
     CHECK(sigaction(SIGALRM, &on, &was) == 0);
-    struct itimerval in = { .it_value = { .tv_usec = 20000 } };
-    CHECK(setitimer(ITIMER_REAL, &in, nullptr) == 0);
+    g_stopped           = false;
+    struct itimerval in = { .it_value    = { .tv_usec = 20000 },
+                            .it_interval = { .tv_usec = 20000 } };
+    struct itimerval left;
+    CHECK(setitimer(ITIMER_REAL, &in, &left) == 0);
 
     uint64_t at = now_mono_ms();
     CHECK(loop_run_once(l, -1) == 0);
     CHECK_U64(now_mono_ms() - at, 30000);
+    CHECK(setitimer(ITIMER_REAL, &left, nullptr) == 0);
     CHECK(sigaction(SIGALRM, &was, nullptr) == 0);
 
     CHECK(loop_run_once(l, 0) == 0);

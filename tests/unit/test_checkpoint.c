@@ -2056,7 +2056,8 @@ static void test_writes_are_counted_and_timed_and_a_failing_one_ages(void)
 
     mono_real();
     CHECK(mkfifo(tmp, 0o600) == 0);
-    pid_t reader = fork();
+    uint64_t forked = now_mono_ms();
+    pid_t    reader = fork();
     if (reader == 0) {
         struct timespec wait = { 0, 80 * 1000 * 1000 };
         nanosleep(&wait, nullptr);
@@ -2082,7 +2083,7 @@ static void test_writes_are_counted_and_timed_and_a_failing_one_ages(void)
     CHECK(waitpid(reader, &status, 0) == reader);
     uint64_t spent = unlabelled("logagent_checkpoint_write_ms_total", METRIC_COUNTER);
     CHECK(spent <= took && spent + 10 >= took);
-    CHECK(took >= 20 && took < 60000);
+    CHECK(began + took - forked >= 80 && took < 60000);
     CHECK_U64(unlabelled("logagent_checkpoint_writes_total", METRIC_COUNTER), 2);
     CHECK_U64(write_failures_in_all(), 1);
     unlink(tmp);

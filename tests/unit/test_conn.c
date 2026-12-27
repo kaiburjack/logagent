@@ -280,7 +280,7 @@ static int resolve_twins(const char *host, const char *service, const struct add
                          struct addrinfo **res)
 {
     (void)hints;
-    if (strcmp(host, "twins.conn.test") != 0)
+    if (!strstr(host, ".twins.conn.test"))
         return EAI_NONAME;
     static const char *const at[] = { "127.0.0.2", "127.0.0.3" };
     struct addrinfo          *head = nullptr, **tail = &head;
@@ -349,7 +349,7 @@ static void test_a_failed_handshake_moves_on_to_the_next_address(void)
     conn_set_resolver(resolve_twins, release_twins);
 
     evloop     *loop = loop_new();
-    conn_config cfg  = { .host               = "twins.conn.test",
+    conn_config cfg  = { .host               = "handshake.twins.conn.test",
                          .port               = port,
                          .tls                = true,
                          .insecure           = true,
@@ -480,7 +480,7 @@ static void test_a_request_deadline_in_the_handshake_moves_on(void)
     conn_set_resolver(resolve_twins, release_twins);
 
     evloop     *loop = loop_new();
-    http_config cfg  = { .host               = "twins.conn.test",
+    http_config cfg  = { .host               = "request.twins.conn.test",
                          .port               = port,
                          .tls                = true,
                          .insecure           = true,
@@ -541,7 +541,7 @@ static void test_a_call_deadline_in_the_handshake_moves_on(void)
     conn_set_resolver(resolve_twins, release_twins);
 
     evloop     *loop = loop_new();
-    grpc_config cfg  = { .host               = "twins.conn.test",
+    grpc_config cfg  = { .host               = "call.twins.conn.test",
                          .port               = port,
                          .tls                = true,
                          .insecure           = true,
@@ -781,24 +781,27 @@ static void test_a_connect_that_finished_during_a_freeze_is_kept(void)
     close(l);
 }
 
-static atomic_int g_slow_asked;
+static atomic_int  g_slow_asked;
+static atomic_bool g_answer_held;
 
 static int resolve_slow(const char *host, const char *service, const struct addrinfo *hints,
                         struct addrinfo **res)
 {
     atomic_fetch_add(&g_slow_asked, 1);
-    struct timespec ts = { .tv_sec = 0, .tv_nsec = 400L * 1000 * 1000 };
-    nanosleep(&ts, nullptr);
-    if (strcmp(host, "slow.conn.test") != 0)
+    for (int i = 0; i < 20000 && atomic_load(&g_answer_held); i++) {
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000L * 1000 };
+        nanosleep(&ts, nullptr);
+    }
+    if (!strstr(host, ".slow.conn.test"))
         return EAI_NONAME;
     struct addrinfo h = *hints;
     h.ai_flags        = AI_NUMERICHOST;
     return getaddrinfo("127.0.0.1", service, &h, res);
 }
 
-static void note_time(void *ud)
+static void note_fired(void *ud)
 {
-    *(uint64_t *)ud = now_mono_ms();
+    *(bool *)ud = true;
 }
 
 static void test_a_lookup_does_not_hold_the_loop(void)
@@ -810,25 +813,29 @@ static void test_a_lookup_does_not_hold_the_loop(void)
         return;
     conn_set_resolver(resolve_slow, nullptr);
     atomic_store(&g_slow_asked, 0);
+    atomic_store(&g_answer_held, true);
 
     evloop *loop = loop_new();
     CHECK(loop && conn_resolver_start(loop));
-    conn_config cfg = { .host = "slow.conn.test", .port = port, .connect_timeout_ms = 5000 };
+    conn_config cfg = { .host = "held.slow.conn.test", .port = port, .connect_timeout_ms = 60000 };
     conn       *a   = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
     conn       *b   = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
     CHECK(a && b);
     if (a && b) {
-        uint64_t fired = 0;
-        uint64_t t0    = now_mono_ms();
-        loop_timer_add(loop, 50, 0, note_time, &fired);
+        bool fired = false;
+        loop_timer_add(loop, 5, 0, note_fired, &fired);
         CHECK(conn_open(a) == 0);
         CHECK(conn_open(b) == 0);
-        CHECK(now_mono_ms() - t0 < 200);
-        for (int i = 0; i < 300 && (conn_state_of(a) == CONN_CONNECTING ||
-                                    conn_state_of(b) == CONN_CONNECTING);
+        for (int i = 0; i < 1000 && !fired; i++)
+            loop_run_once(loop, 10);
+        CHECK(fired);
+        CHECK(conn_state_of(a) == CONN_CONNECTING);
+        CHECK(conn_state_of(b) == CONN_CONNECTING);
+        atomic_store(&g_answer_held, false);
+        for (int i = 0; i < 1000 && (conn_state_of(a) == CONN_CONNECTING ||
+                                     conn_state_of(b) == CONN_CONNECTING);
              i++)
             loop_run_once(loop, 10);
-        CHECK(fired != 0 && fired - t0 < 300);
         CHECK(conn_state_of(a) == CONN_READY);
         CHECK(conn_state_of(b) == CONN_READY);
         CHECK_U64((uint64_t)atomic_load(&g_slow_asked), 1);
@@ -851,31 +858,36 @@ static void test_a_slow_lookup_fails_at_the_deadline_and_is_kept(void)
         return;
     conn_set_resolver(resolve_slow, nullptr);
     atomic_store(&g_slow_asked, 0);
+    atomic_store(&g_answer_held, true);
 
     evloop *loop = loop_new();
     CHECK(loop && conn_resolver_start(loop));
-    conn_config cfg = { .host = "slow.conn.test", .port = port, .connect_timeout_ms = 100 };
-    conn       *c   = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
-    CHECK(c != nullptr);
-    if (c) {
-        uint64_t t0 = now_mono_ms();
+    conn_config cfg  = { .host = "late.slow.conn.test", .port = port, .connect_timeout_ms = 60000 };
+    conn_config next = { .host = "next.conn.test", .port = port, .connect_timeout_ms = 60000 };
+    conn       *c    = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
+    conn       *d    = loop ? conn_new(loop, &next, on_conn, nullptr) : nullptr;
+    CHECK(c && d);
+    if (c && d) {
+        uint64_t before = now_mono_ms();
         CHECK(conn_open(c) == 0);
-        while (conn_state_of(c) == CONN_CONNECTING && now_mono_ms() - t0 < 2000) {
-            loop_run_once(loop, 10);
-            conn_tick(c, now_mono_ms());
-        }
+        conn_tick(c, before + cfg.connect_timeout_ms - 1);
+        CHECK(conn_state_of(c) == CONN_CONNECTING);
+        conn_tick(c, now_mono_ms() + cfg.connect_timeout_ms);
         CHECK(conn_state_of(c) == CONN_FAILED);
-        CHECK(now_mono_ms() - t0 < 300);
-        CHECK(strstr(conn_error(c), "resolving slow.conn.test timed out") != nullptr);
+        CHECK(strstr(conn_error(c), "resolving late.slow.conn.test timed out") != nullptr);
 
-        while (now_mono_ms() - t0 < 800)
-            loop_run_once(loop, 10);
+        CHECK(conn_open(d) == 0);
+        atomic_store(&g_answer_held, false);
+        CHECK(settle(loop, d) == CONN_FAILED);
+        CHECK_U64((uint64_t)atomic_load(&g_slow_asked), 2);
         conn_close(c);
         CHECK(conn_open(c) == 0);
         CHECK(settle(loop, c) == CONN_READY);
-        CHECK_U64((uint64_t)atomic_load(&g_slow_asked), 1);
+        CHECK_U64((uint64_t)atomic_load(&g_slow_asked), 2);
     }
+    atomic_store(&g_answer_held, false);
     conn_free(c);
+    conn_free(d);
     conn_resolver_stop();
     if (loop)
         loop_free(loop);
@@ -1012,16 +1024,16 @@ static void test_attempts_are_counted_by_how_they_end(void)
     conn_set_resolver(resolve_twins, release_twins);
     char opened[128], failed[128], connect_ms[128], tls_ms[128];
     snprintf(opened, sizeof(opened),
-             "logagent_connections_total{peer=\"twins.conn.test:%u\",result=\"opened\"}", port);
+             "logagent_connections_total{peer=\"counted.twins.conn.test:%u\",result=\"opened\"}", port);
     snprintf(failed, sizeof(failed),
-             "logagent_connections_total{peer=\"twins.conn.test:%u\",result=\"failed\"}", port);
+             "logagent_connections_total{peer=\"counted.twins.conn.test:%u\",result=\"failed\"}", port);
     snprintf(connect_ms, sizeof(connect_ms),
-             "logagent_connect_ms_total{peer=\"twins.conn.test:%u\",step=\"connect\"}", port);
+             "logagent_connect_ms_total{peer=\"counted.twins.conn.test:%u\",step=\"connect\"}", port);
     snprintf(tls_ms, sizeof(tls_ms),
-             "logagent_connect_ms_total{peer=\"twins.conn.test:%u\",step=\"tls\"}", port);
+             "logagent_connect_ms_total{peer=\"counted.twins.conn.test:%u\",step=\"tls\"}", port);
 
     evloop     *loop = loop_new();
-    conn_config cfg  = { .host = "twins.conn.test", .port = port, .connect_timeout_ms = 2000 };
+    conn_config cfg  = { .host = "counted.twins.conn.test", .port = port, .connect_timeout_ms = 2000 };
     conn       *c    = loop ? conn_new(loop, &cfg, on_conn, nullptr) : nullptr;
     CHECK(c != nullptr);
     if (c) {

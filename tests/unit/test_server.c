@@ -150,6 +150,19 @@ static int accepted_for(int fd)
     return -1;
 }
 
+static int free_port(void)
+{
+    struct sockaddr_in a = { .sin_family      = AF_INET,
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t          al = sizeof(a);
+    int                fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(fd >= 0 && bind(fd, (struct sockaddr *)&a, al) == 0 &&
+          getsockname(fd, (struct sockaddr *)&a, &al) == 0);
+    if (fd >= 0)
+        close(fd);
+    return ntohs(a.sin_port);
+}
+
 static void test_a_vanished_peer_is_found_out(void)
 {
     metrics_reset();
@@ -157,7 +170,7 @@ static void test_a_vanished_peer_is_found_out(void)
     CHECK(l != nullptr);
     if (!l)
         return;
-    int  port = 21000 + (int)((getpid() + 7) % 2000);
+    int  port = free_port();
     char listen[32];
     snprintf(listen, sizeof(listen), "127.0.0.1:%d", port);
     const http_route   routes[] = { { "/stream", on_stream, nullptr } };
@@ -232,7 +245,7 @@ static void test_a_full_listener(void)
     CHECK(l != nullptr);
     if (!l)
         return;
-    int  port = 21000 + (int)(getpid() % 2000);
+    int  port = free_port();
     char listen[32];
     snprintf(listen, sizeof(listen), "127.0.0.1:%d", port);
     const http_route routes[] = { { "/stream", on_stream, nullptr } };
@@ -308,7 +321,7 @@ static void test_a_probe_queued_before_a_burst(void)
     CHECK(l != nullptr);
     if (!l)
         return;
-    int  port = 21000 + (int)((getpid() + 11) % 2000);
+    int  port = free_port();
     char listen[32];
     snprintf(listen, sizeof(listen), "127.0.0.1:%d", port);
     http_server_config cfg = { .listen    = listen,
@@ -354,7 +367,7 @@ static void test_peers_that_stop_reading(void)
     CHECK(l != nullptr);
     if (!l)
         return;
-    int  port = 23000 + (int)(getpid() % 2000);
+    int  port = free_port();
     char listen[32];
     snprintf(listen, sizeof(listen), "127.0.0.1:%d", port);
     const http_route routes[] = { { "/stream", on_stream, nullptr },
@@ -428,7 +441,7 @@ static void test_what_is_ended_unanswered(void)
     CHECK(l != nullptr);
     if (!l)
         return;
-    int  port = 25000 + (int)(getpid() % 2000);
+    int  port = free_port();
     char listen[32];
     snprintf(listen, sizeof(listen), "127.0.0.1:%d", port);
     const http_route routes[] = { { "/stream", on_stream, nullptr } };
@@ -496,7 +509,7 @@ static void test_request_heads(void)
     CHECK(l != nullptr);
     if (!l)
         return;
-    int  port = 25000 + (int)(getpid() % 2000);
+    int  port = free_port();
     char listen[32];
     snprintf(listen, sizeof(listen), "127.0.0.1:%d", port);
     http_server_config cfg = { .listen = listen, .max_conns = 8, .what = "a test", .name = "test" };

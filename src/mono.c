@@ -11,9 +11,9 @@ static uint64_t kernel_ms(void)
 
 #if defined(LOGAGENT_MONO_FAKE)
 
-static bool     g_stopped;
-static uint64_t g_at;
-static uint64_t g_ahead;
+static _Atomic bool     g_stopped;
+static _Atomic uint64_t g_at;
+static _Atomic uint64_t g_ahead;
 
 uint64_t now_mono_ms(void)
 {
