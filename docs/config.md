@@ -4234,8 +4234,10 @@ share a table of field names store each value and its one-byte length.
 The source file holds the table pointer once. A repeated last value, such as a
 logger name, can also live in the table. If the values and lengths take
 up to 95 bytes after any such saving, a matching record can store a single
-byte for all its fields. A pipeline can allocate separate tables for Spring,
-logfmt and other records. Each reserves 3 KiB for combinations. Short rows
+byte for all its fields. A pipeline allocates up to five tables as records
+need them: for Spring, for logfmt, for large JSON objects, for JSON objects
+with names such as `log.level` or `statusCode`, and for everything else. Each
+reserves 3 KiB for combinations. Short rows
 leave room for 16 to 56 bytes of a repeated message prefix when the record
 goes to a single Loki sink.
 

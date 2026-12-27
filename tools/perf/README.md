@@ -1555,6 +1555,75 @@ median RSS after reassembly fell from 3,280 to 2,500 KiB. With
 subsequent 6,000 writes to one file changed from 44.1 to 46.3 ms and
 49.1 to 45.6 ms respectively.
 
+### Nested JSON, remembered layouts, released pages and a recorded profile
+
+These runs compare `645b41d` with the changes to parsing, record storage,
+Loki encoding and the release build. The arm64 numbers come from a Google
+Axion VM (C4A, Neoverse V2), the amd64 ones from a C2D VM (AMD EPYC 7B13),
+both with Linux 6.12. "Code" is the new code built with `PGO=0` and shows
+the change of the code alone. "Release" is the binary with its recorded
+profile. All runs used synthetic inputs and local receivers.
+
+`drills/cycles.py BEFORE CODE RELEASE --cores 2,3 --lines 30000 --rounds 3`
+counted the agent's user cycles a line on arm64. The C2D VM offers no
+hardware counters. There the tool reports processor time, the kernel's part
+included (`--cores 12,13 --rounds 5`).
+
+| Input | arm64 before | code | release | amd64 before (ns) | code | release |
+|---|---:|---:|---:|---:|---:|---:|
+| JSON in Google Cloud's format | 3,215 | −38.0% | −44.0% | 2,114 | −30.0% | −38.5% |
+| JSON request log, nested context | 3,860 | −38.8% | −39.9% | 2,454 | −33.7% | −39.6% |
+| JSON in ECS format | 1,907 | −25.7% | −36.4% | 1,214 | −32.9% | −41.5% |
+| JSON with a password member | 884 | −22.1% | −35.5% | 490 | −15.7% | −30.8% |
+| JSON of Python services | 1,880 | −14.3% | −21.1% | 977 | −5.1% | −19.3% |
+| JSON of zap services | 1,957 | −9.5% | −14.5% | 1,053 | −4.4% | −16.5% |
+| JSON, short line | 748 | −1.5% | −20.5% | 411 | −2.7% | −17.0% |
+| JSON access log | 1,401 | −3.9% | −14.0% | 748 | +1.3% | −15.4% |
+| JSON without a message | 1,930 | +0.1% | −4.8% | 1,223 | +1.2% | −8.7% |
+| Spring console | 1,050 | −0.1% | −15.8% | 708 | +0.4% | −14.7% |
+| logfmt | 1,291 | +0.3% | −17.3% | 740 | +0.7% | −19.7% |
+| Istio logfmt | 3,185 | +0.2% | −2.1% | 1,807 | +3.7% | −6.1% |
+| nginx access log | 1,956 | +0.1% | −15.3% | 1,461 | −1.8% | −14.9% |
+| nginx error log | 1,812 | −13.0% | −22.9% | 1,392 | −7.9% | −18.4% |
+| PostgreSQL | 1,434 | −3.4% | −23.6% | 867 | +0.9% | −16.5% |
+| klog | 727 | +5.4% | −19.1% | 541 | +3.9% | −20.3% |
+| Python traceback | 649 | −1.8% | −7.2% | 441 | −2.3% | −15.4% |
+| plain text | 630 | −1.4% | −20.2% | 416 | −8.9% | −32.5% |
+
+Over all 44 formats the geometric mean is −6.3% for the code and −19.5% for
+the release binary on arm64, or −5.6% and −16.8% with the kernel's cycles.
+On amd64 processor time falls by 5.7% and 21.3%. Single rows of the code
+column vary by a few percent with where the linker places a function. klog
+runs 1% more instructions.
+
+`callgrind/changing-keys.py` and `callgrind/services.py` show what the
+remembered layouts cost and save on arm64. Lines with a member whose name
+never repeats take 2 to 6% more instructions than with one layout for all
+containers. Twenty services with ten statements each take 5% fewer.
+
+With a stalled Loki receiver, `drills/queued.py BEFORE RELEASE --structured
+--rounds 3` held 65,536 records from 16 files on arm64. The table gives
+medians.
+
+| Queued JSON | Live bytes before | Live bytes after | RSS before (KiB) | RSS after (KiB) |
+|---|---:|---:|---:|---:|
+| Google Cloud's format | 30,528,666 | 18,735,940 | 35,300 | 24,608 |
+| ECS format | 20,556,084 | 10,795,033 | 24,380 | 15,648 |
+| Names with capitals | 10,529,076 | 5,682,030 | 15,204 | 8,848 |
+
+With `--plain` the live bytes are the same and RSS is 230 to 300 KiB higher,
+because more pages of the larger release binary are in use.
+
+`drills/working-set.py --seconds 130 --step 10` ran each binary on arm64 in
+a container of its own, with the logs of 110 containers. From the 70th
+second on, the working set was 1,228 KiB instead of 2,704 without new lines,
+and 1,376 to 1,916 KiB instead of 2,984 to 3,492 with `--rate 50`. The
+resident size was 1,924 KiB instead of 2,236, and 2,496 to 2,540 KiB instead
+of 2,504. The peak while reading the backlog rose from 4,428 to 4,856 KiB.
+
+The release binary has 1,785,712 bytes on arm64 and 1,913,200 on amd64,
+1,558,880 and 1,637,392 with `PGO=0`, and 1,538,592 and 1,612,784 before.
+
 ## experiments/
 
 Changes measured but not taken, each with what it is waiting on.
