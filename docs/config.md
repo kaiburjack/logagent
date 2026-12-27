@@ -1525,10 +1525,12 @@ offset. A record sent again is the same document. A different record is a differ
 document even when it ends at the same offset, as in a file truncated and rewritten
 in place, or one given an earlier file's inode. Elasticsearch responds to a repeated
 `create` with "already there" (`409 version_conflict_engine_exception`, counted as
-delivered), not a copy. This covers a lost response, a proxy's `504` for a write that
-happened, and a replay after a restart. The node is `$NODE_NAME`. Without it the
-host name is used (in a pod, the pod's name), and a replay by the *next* agent pod
-is not recognised.
+delivered), not a copy. This covers a lost response, a proxy's `504` for a write
+that happened, and a replay after a restart. The node is `$NODE_NAME`. Without it
+the host name is used (in a pod, the pod's name), and a replay by the *next* agent
+pod is not recognised. Nor are lines sent just before the agent was killed, if the
+kubelet has compressed their file by the next start: the compressed copy has an
+inode and creation time of its own.
 
 ```yaml
     document_ids: false    # let Elasticsearch assign them
@@ -1828,7 +1830,7 @@ Each entry is stored with:
 |---|---|
 | `logName` | `projects/<project>/logs/stdout` or `.../stderr` |
 | `resource` | type `k8s_container`, labelled with project, location, cluster, namespace, pod and container |
-| `timestamp` | the container runtime's timestamp for the line |
+| `timestamp` | the line's own time where a parser accepts one, otherwise the container runtime's timestamp |
 | `severity` | the derived severity, in Cloud Logging's spelling; absent when unknown |
 | `insertId` | `<node>-<inode>-<created>-<time>-<offset>` |
 | `labels` | the node as `compute.googleapis.com/resource_name`; the pod's `app`, `instance` and `component`, where set; each of `enrich.fields` with a value; what the agent did to the entry (`truncated`, `reassembled`, `joined_lines`); any lifted field named in `label_fields` |
@@ -1935,7 +1937,9 @@ it.
 after a retry whose response was lost. The identifier is built from the node, the file's inode and
 creation time, the runtime's time on the record's first line, and the record's end offset. Both
 copies carry it, and Cloud Logging discards the second. A file offset is used because, unlike a
-counter, it does not start again.
+counter, it does not start again. Lines sent just before the agent was killed are stored twice if
+the kubelet has compressed their file by the next start: the compressed copy has an inode and
+creation time of its own.
 
 **Credentials come from the metadata server.** On GKE with Workload Identity, the pod's
 Kubernetes service account maps to a Google service account. `http://metadata.google.internal`
@@ -2001,11 +2005,16 @@ life of the process. Each refusal logs a warning, each increase an info line. An
 its own is itself too large. It is dropped under `reason="too_large"`, with an error naming its
 namespace, pod and container: in full for the first in a minute, then as a count.
 
-A line the runtime did not write as CRI, usually one torn by a crash, has no timestamp. It gets
-the timestamp of the last line in its file that had one, so its `timestamp` and `insertId` stay
-the same however often the file is read. The `insertId` is built from the node, the file's inode
-and creation time, the runtime's time on the record's first line, and the record's offset. That
-matches an Elasticsearch document's `_id`, whichever run reads the record.
+A line the runtime did not write as CRI, usually one torn by a crash, has no timestamp. It gets the
+timestamp of the last line before it that had one. A torn line at the start of a file gets the
+file's creation time. In both cases `timestamp` and `insertId` stay the same however often the file
+is read. Any other line without a timestamp gets the time at which it is read, so it is stored twice
+if it is read again: further lines before the first timestamp, the first line of a file that was
+truncated and written again, and every line in Docker's own JSON format (cri-dockerd). With JSON
+parsing on, the `timestamp` of such a Docker line is still its own `time`; only its `insertId` is
+built from the time of reading. The `insertId` is built from the node, the file's inode and creation
+time, the runtime's time on the record's first line, and the record's offset. That matches an
+Elasticsearch document's `_id`, whichever run reads the record.
 
 #### Trust anchors
 
@@ -3462,7 +3471,8 @@ milliseconds written as seconds are the year 50000.
 Outside the window, the record keeps the CRI stamp, the member goes back on it as the field it
 was (when fields are lifted), and `logagent_records_restamped_total` counts it. The window is
 relative to the line's own CRI stamp, not the clock, so a backlog read days late is judged by when
-it was written.
+it was written. Lines in Docker's own JSON format have no such stamp and are judged by when they are
+read.
 
 A non-JSON line passes through untouched and cheaply: one character decides before the parser is
 entered.
@@ -3670,9 +3680,14 @@ A record the runtime wrote in pieces works the same. Once a piece is cut, the re
 cut. Later pieces are discarded with the line, not glued on past the gap: the discarded part may
 hold a key or a token's start that redaction relies on.
 
-A line with no CRI time of its own (bytes the runtime did not write) takes the previous line's time.
-After a restart that time is read back from the file, so a line read again carries the time it was
-first sent with, which destinations that drop repeats rely on.
+A line with no CRI time of its own (bytes the runtime did not write) takes the time of the last line
+before it that had one. After a restart that time is read back from the 16 KB before the position,
+so a line read again carries the time it was first sent with, which destinations that drop repeats
+rely on. A torn line at the start of a file takes the file's creation time, which does not change
+either. All others take the time at which they are read: further lines before the first CRI time,
+lines in Docker's own JSON format (cri-dockerd), and the first line of a file that was truncated and
+written again. A destination may already have that file's earlier first line. With JSON parsing on,
+a Docker line's own `time` replaces the time of reading in the record, but not in its ID.
 
 A rotated file is read only for a container that would be read now; the input filter and the rules
 judge it as a live log. A container the filter excludes keeps its position, untouched until the

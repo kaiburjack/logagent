@@ -12,8 +12,8 @@
 
 static constexpr size_t READ_CHUNK = 64u * 1024u;
 static constexpr size_t INPUT_MAX  = 16u * 1024u;
-static constexpr size_t LINE_MAX = 1024u * 1024u;
-static constexpr size_t REC_MAX  = 1024u * 1024u;
+static constexpr size_t LINE_MAX[] = { 1024u * 1024u, 200u };
+static constexpr size_t REC_MAX[]  = { 1024u * 1024u, 600u };
 
 static constexpr uint32_t SEEN_MAX = 4096;
 
@@ -217,7 +217,7 @@ static void check_offsets(const capture *c, size_t len)
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
-    static tailer  t;
+    static tailer  tailers[2];
     static bool    ready;
     static capture whole, split, growing;
 
@@ -225,10 +225,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         return 0;
 
     if (!ready) {
-        if (!tailer_init(&t, READ_CHUNK, LINE_MAX, REC_MAX, collect, nullptr))
-            abort();
+        for (size_t i = 0; i < _Countof(tailers); i++)
+            if (!tailer_init(&tailers[i], READ_CHUNK, LINE_MAX[i], REC_MAX[i], collect, nullptr))
+                abort();
         ready = true;
     }
+    tailer *t = &tailers[data[0] >> 2 & 1];
 
     static const multiline_mode MODES[] = { ML_NONE, ML_TIMESTAMP, ML_INDENTED, ML_AUTO };
     multiline_rule              rule    = {
@@ -237,7 +239,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                         .max_lines        = 16,
                         .max_bytes        = 8192,
     };
-    tailer_set_multiline(&t, rule.mode == ML_NONE ? nullptr : rule_ret, &rule);
+    tailer_set_multiline(t, rule.mode == ML_NONE ? nullptr : rule_ret, &rule);
 
     uint64_t       seed = data[1];
     const uint8_t *body = data + 2;
@@ -252,9 +254,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     memset(&growing, 0, sizeof(growing));
     whole.refusals = split.refusals = growing.refusals = refusals;
 
-    run(&t, &whole, body, len, len + READ_CHUNK, seed, false);
-    run(&t, &split, body, len, 0, seed | 1u, true);
-    run_growing(&t, &growing, body, len, seed | 3u);
+    run(t, &whole, body, len, len + READ_CHUNK, seed, false);
+    run(t, &split, body, len, 0, seed | 1u, true);
+    run_growing(t, &growing, body, len, seed | 3u);
 
     bool grouping = rule.mode != ML_NONE;
     compare(&whole, &split, grouping);

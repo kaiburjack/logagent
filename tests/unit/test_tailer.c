@@ -919,6 +919,82 @@ static void test_a_malformed_line_takes_its_neighbours_time(void)
     tailer_free(&t);
 }
 
+static void test_a_torn_first_line_is_dated_by_its_file(void)
+{
+    static const uint64_t born   = UINT64_C(1787302800123456789);
+    static const char     text[] = "torn by a crash\n" "torn as well\n" TS " stdout F whole\n";
+    uint64_t              before = now_real_ns();
+    for (int known = 0; known < 2; known++) {
+        char   path[sizeof(FEED_PATH)];
+        tailer t;
+        sink   s;
+        tailer_for(&t, &s, nullptr);
+        source *src   = feed_file(&t, "", path);
+        src->birth_ns = known ? born : 0;
+        int fd        = open(path, O_WRONLY | O_APPEND);
+        CHECK(fd >= 0);
+        unlink(path);
+        for (int round = 0; round < 2; round++) {
+            CHECK(ftruncate(fd, 0) == 0);
+            pump_dry(&t, src);
+            CHECK_U64(src->read_offset, 0);
+            CHECK(write(fd, text, sizeof(text) - 1) == (ssize_t)sizeof(text) - 1);
+            pump_dry(&t, src);
+            CHECK_U64((uint64_t)s.n, 3);
+            CHECK(s.malformed[0] && s.malformed[1] && !s.malformed[2]);
+            if (known && !round)
+                CHECK_U64(s.ts_ns[0], born);
+            else
+                CHECK(s.ts_ns[0] >= before && s.ts_ns[0] <= now_real_ns());
+            CHECK(s.ts_ns[1] >= before && s.ts_ns[1] <= now_real_ns());
+            CHECK_U64(s.ts_ns[2], ns_of(TS));
+            s.n = 0;
+        }
+        close(fd);
+        source_release(src);
+        tailer_free(&t);
+    }
+}
+
+static void test_only_a_torn_first_line_takes_its_files_time(void)
+{
+    static const uint64_t born = UINT64_C(1787302800123456789);
+    static const struct {
+        const char *text;
+        uint64_t    from;
+        bool        by_file;
+    } CASES[] = {
+        { "torn by a crash\n", 0, true },
+        { "torn by a crash\ntorn as well\n", 16, false },
+        { "{\"log\":\"up\\n\",\"stream\":\"stdout\",\"time\":\"2026-08-21T09:00:01Z\"}\n", 0, false },
+    };
+    for (size_t i = 0; i < _Countof(CASES); i++) {
+        char     path[sizeof(FEED_PATH)];
+        tailer   t;
+        sink     s;
+        uint64_t before = now_real_ns();
+        tailer_for(&t, &s, nullptr);
+        source *src   = feed_file(&t, "", path);
+        src->birth_ns = born;
+        int fd        = open(path, O_WRONLY | O_APPEND);
+        CHECK(fd >= 0);
+        unlink(path);
+        CHECK(write(fd, CASES[i].text, strlen(CASES[i].text)) == (ssize_t)strlen(CASES[i].text));
+        close(fd);
+        source_seek(src, CASES[i].from);
+        tailer_resume(src, true);
+        pump_dry(&t, src);
+        CHECK_U64((uint64_t)s.n, 1);
+        CHECK(s.malformed[0]);
+        if (CASES[i].by_file)
+            CHECK_U64(s.ts_ns[0], born);
+        else
+            CHECK(s.ts_ns[0] >= before && s.ts_ns[0] <= now_real_ns());
+        source_release(src);
+        tailer_free(&t);
+    }
+}
+
 static void test_auto_locks_node_and_klog(void)
 {
     multiline_rule r = multiline_rule_defaults();
@@ -1562,11 +1638,77 @@ static void test_a_long_line_read_whole_is_cut(void)
     CHECK_U64((uint64_t)s.n, 2);
     CHECK(s.truncated[0]);
     CHECK(s.msg_len[0] < 256);
-    CHECK_U64(s.end[0], strlen(TS " stdout F ") + 1000 + 1);
+    CHECK_U64(s.end[0], 256);
+    CHECK_U64(src->safe_offset, strlen(TS " stdout F ") + 1000 + 1);
     CHECK_STR(s.msg[1], "next");
+    CHECK_U64(s.start[1], src->safe_offset);
     CHECK(!s.truncated[1]);
     source_release(src);
     tailer_free(&t);
+}
+
+static uint64_t feed_in_two_reads(tailer *t, sink *s, const char *text, size_t first)
+{
+    char path[sizeof(FEED_PATH)], head[4096];
+    memcpy(head, text, first);
+    head[first] = '\0';
+    source *src = feed_file(t, head, path);
+    int     fd  = open(path, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    unlink(path);
+    size_t rest = strlen(text) - first;
+    CHECK(write(fd, text + first, rest) == (ssize_t)rest);
+    close(fd);
+    pump_dry(t, src);
+    CHECK(!src->skipping && !src->pending.len);
+    src->retired = true;
+    CHECK(tailer_flush(t, src));
+    CHECK(s->n > 0);
+    uint64_t position = src->safe_offset;
+    source_release(src);
+    return position;
+}
+
+static void test_a_cut_line_has_one_identity(void)
+{
+    multiline_rule joined = multiline_rule_defaults();
+    joined.mode           = ML_AUTO;
+    char wide[701];
+    memset(wide, 'w', sizeof(wide) - 1);
+    wide[sizeof(wide) - 1] = '\0';
+    const char *const HEADS[] = {
+        TS " stdout F ",
+        TS " stdout F before\n" "no timestamp at all ",
+        TS " stdout P first part \n" TS " stdout F ",
+        TS " stderr P other stream \n" TS " stdout F ",
+        TS " stdout F java.lang.IllegalStateException: no\n" TS " stdout F \tat org.example.",
+    };
+    static sink whole, split;
+    char        text[2048];
+    for (size_t i = 0; i < _Countof(HEADS); i++) {
+        for (int end = 0; end < 3; end++) {
+            size_t n = (size_t)snprintf(text, sizeof(text), "%s%s%s\n" TS " stderr F last\n%s", HEADS[i],
+                                        wide, end == 1 ? "\r" : "", end == 2 ? TS " stdout F next\n" : "");
+            tailer t;
+            tailer_for(&t, &whole, &joined);
+            uint64_t position = feed_in_two_reads(&t, &whole, text, 0);
+            tailer_free(&t);
+            CHECK(whole.truncated[0] || whole.truncated[1]);
+            for (size_t first = 1; first < n; first++) {
+                tailer_for(&t, &split, &joined);
+                CHECK_U64(feed_in_two_reads(&t, &split, text, first), position);
+                tailer_free(&t);
+                CHECK(split.n == whole.n);
+                for (int k = 0; k < whole.n && k < split.n; k++) {
+                    CHECK_STR(split.msg[k], whole.msg[k]);
+                    CHECK_U64(split.start[k], whole.start[k]);
+                    CHECK_U64(split.end[k], whole.end[k]);
+                    CHECK_U64(split.ts_ns[k], whole.ts_ns[k]);
+                    CHECK(split.truncated[k] == whole.truncated[k]);
+                }
+            }
+        }
+    }
 }
 
 static void test_an_empty_first_line_is_a_group_like_any_other(void)
@@ -3008,6 +3150,10 @@ void suite_tailer(void)
     test_run("tailer/bracketed-levels-after-go-dump", test_auto_bracketed_levels_after_go_dump);
     test_run("tailer/a-malformed-line-takes-its-neighbours-time",
              test_a_malformed_line_takes_its_neighbours_time);
+    test_run("tailer/a-torn-first-line-is-dated-by-its-file",
+             test_a_torn_first_line_is_dated_by_its_file);
+    test_run("tailer/only-a-torn-first-line-takes-its-files-time",
+             test_only_a_torn_first_line_takes_its_files_time);
     test_run("tailer/auto-node-and-klog", test_auto_locks_node_and_klog);
     test_run("tailer/auto-postgres", test_auto_locks_postgres);
     test_run("tailer/auto-go-panic", test_auto_locks_go_on_a_panic_head);
@@ -3026,6 +3172,7 @@ void suite_tailer(void)
     test_run("tailer/fragmented-line-crosses-cap-before-newline",
              test_fragmented_line_crosses_cap_before_newline);
     test_run("tailer/a-long-line-read-whole-is-cut", test_a_long_line_read_whole_is_cut);
+    test_run("tailer/a-cut-line-has-one-identity", test_a_cut_line_has_one_identity);
     test_run("tailer/an-empty-first-line-is-a-group-like-any-other",
              test_an_empty_first_line_is_a_group_like_any_other);
     test_run("tailer/a-discarded-tail-does-not-settle-past-an-open-group",

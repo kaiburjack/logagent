@@ -88,6 +88,7 @@ typedef struct {
     log_severity made_severity;
     log_stream   made_stream;
     uint64_t     made_ts, made_end, made_safe;
+    uint64_t     head_ts;
     char         made_fields[256];
     bool         made_src_live;
     source *last_src;
@@ -111,6 +112,8 @@ static bool collect(void *ud, const entry *e)
     size_t l = e->msg_len < SINK_MSG - 1 ? e->msg_len : SINK_MSG - 1;
     memcpy(v->msg[v->n], e->msg, l);
     v->msg[v->n][l] = '\0';
+    if (!e->made && !e->start_offset)
+        v->head_ts = e->ts_ns;
     if (e->made) {
         v->made++;
         v->made_severity = e->severity;
@@ -1356,6 +1359,36 @@ static void test_a_position_is_its_own_files(void)
     env_open(&v, false);
     pump(&v);
     CHECK_U64((uint64_t)v.n, 4);
+    env_done(&v);
+}
+
+static void test_a_rewritten_file_dates_its_first_line_anew(void)
+{
+    env v;
+    env_init(&v);
+    v.track = true;
+    append_raw(v.log, "torn-1\n");
+    append_lines(v.log, "first", 1, 3);
+    uint64_t born = path_birth_ns(v.log);
+
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 4);
+    if (born)
+        CHECK_U64(v.head_ts, born);
+    watcher_checkpoint(v.w);
+    watcher_free(v.w);
+    checkpoint_close(v.cp);
+
+    write_over(v.log, "", 0);
+    append_raw(v.log, "torn-2\n");
+    append_lines(v.log, "second", 1, 5);
+    uint64_t before = now_real_ns();
+    env_open(&v, false);
+    pump(&v);
+    CHECK_U64((uint64_t)v.n, 4 + 6);
+    CHECK(has_message(&v, "torn-2"));
+    CHECK(v.head_ts >= before && v.head_ts <= now_real_ns());
     env_done(&v);
 }
 
@@ -7260,6 +7293,8 @@ void suite_watcher(void)
     test_run("watcher/rotation-from-before-the-first-start",
              test_a_rotation_from_before_the_first_start_stays_unread);
     test_run("watcher/a-position-is-its-own-files", test_a_position_is_its_own_files);
+    test_run("watcher/a-rewritten-file-dates-its-first-line-anew",
+             test_a_rewritten_file_dates_its_first_line_anew);
     test_run("watcher/a-file-cut-while-read-keeps-its-own-guard",
              test_a_file_cut_while_read_keeps_its_own_guard);
     test_run("watcher/filtered-containers-rotation-is-not-drained",

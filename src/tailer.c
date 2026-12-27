@@ -759,7 +759,8 @@ static bool handle_line(tailer *t, source *src, const char *line, size_t len, ui
 
     cri_line cl;
     if (!cri_parse(line, len, &cl)) {
-        e.ts_ns     = src->last_cri_ns ? src->last_cri_ns : now_real_ns();
+        uint64_t near = start || src->cuts || *line == '{' ? src->last_cri_ns : src->birth_ns;
+        e.ts_ns     = near ? near : now_real_ns();
         e.stream    = LOG_STREAM_STDOUT;
         e.msg       = line;
         e.msg_len   = len;
@@ -850,39 +851,28 @@ static bool split_lines(tailer *t, source *src, const char *base, size_t len, ui
         if (remaining == 0)
             break;
 
-        const char *p  = base + off;
-        const char *nl = mem_find(p, '\n', remaining);
-        if (!nl) {
-            if (!src->skipping && remaining > t->max_line_bytes) {
-                if (!handle_line(t, src, p, t->max_line_bytes, at + off,
-                                 at + off + t->max_line_bytes, true)) {
-                    ok = false;
-                    break;
-                }
-                src->skipping = true;
-                off           = len;
-            } else if (src->skipping) {
-                off = len;
-            }
-            break;
-        }
-
-        size_t line_len = (size_t)(nl - p);
-        size_t consumed = line_len + 1;
+        const char *p        = base + off;
+        const char *nl       = mem_find(p, '\n', remaining);
+        size_t      line_len = nl ? (size_t)(nl - p) : remaining;
 
         if (src->skipping) {
-            settle_discarded(src, at + off + consumed);
-            src->skipping = false;
-            off += consumed;
+            if (nl) {
+                settle_discarded(src, at + off + line_len + 1);
+                src->skipping = false;
+            }
+            off += line_len + (nl != nullptr);
             continue;
         }
 
-        bool   cut  = line_len > t->max_line_bytes;
-        size_t keep = cut ? t->max_line_bytes : line_len;
-        if (!handle_line(t, src, p, keep, at + off, at + off + consumed, cut)) {
+        bool cut = line_len > t->max_line_bytes;
+        if (!nl && !cut)
+            break;
+        size_t consumed = cut ? t->max_line_bytes : line_len + 1;
+        if (!handle_line(t, src, p, cut ? consumed : line_len, at + off, at + off + consumed, cut)) {
             ok = false;
             break;
         }
+        src->skipping = cut;
         off += consumed;
     }
 

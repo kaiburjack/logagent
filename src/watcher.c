@@ -791,7 +791,7 @@ static void recall_voices(watcher *w, source *src, uint64_t offset)
     }
 }
 
-static uint64_t vouched_offset(watcher *w, const source *src, uint64_t size, uint64_t offset,
+static uint64_t vouched_offset(watcher *w, source *src, uint64_t size, uint64_t offset,
                                bool *recorded)
 {
     uint64_t at = 0;
@@ -808,6 +808,7 @@ static uint64_t vouched_offset(watcher *w, const source *src, uint64_t size, uin
                  "%llu is not what was read there, reading it from the start",
                  src->path, (unsigned long long)at);
     read_again_from_start(w, REREAD_ANOTHER_FILE, size);
+    src->cuts = 1;
     *recorded = false;
     return 0;
 }
