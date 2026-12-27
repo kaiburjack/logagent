@@ -351,7 +351,7 @@ size immediately after the message includes its own length. The queue can theref
 account for a record without walking its fields or consulting the current routes.
 
 **Small records from busy files can share an allocation.** On any route,
-records that fit in 240 bytes can share 2,024-byte pages. A source may open a
+records that fit in 240 bytes can share 1,624-byte pages. A source may open a
 page at 32 references. If the last burst grew the acknowledgement ring to at
 least 128 slots, four references suffice until the ring shrinks again. A page
 with space left can accept more records even as the queue drains.
@@ -359,9 +359,17 @@ with space left can accept more records even as the queue drains.
 A byte after each record locates its page. Each record keeps its own source
 reference and acknowledgement. The last release returns the page, even if
 records drain out of order or a replacement sink expands a record. The pool
-holds up to 1,024 pages. It stops opening pages once more than 64 KiB lies
-outside live, aligned slots, including gaps left by released records. Separate
-allocations do not increase that budget.
+holds up to 2 MB. That bounds what a destination that is down can keep
+resident when its few records share pages with many that another destination
+has taken. No page opens while more than 64 KiB and more than an eighth of
+the pool lie outside live, aligned slots. That counts gaps left by released
+records. Separate allocations do not increase the budget.
+
+The page size keeps these short-lived blocks apart from long-lived ones. musl
+places groups of small blocks, such as file paths and names, inside blocks of
+496, 1,008 and 2,032 bytes. Pages of 2,032 bytes would come from the same
+memory, and one name still in use would keep a whole run of empty pages
+resident. No group of small blocks lands among blocks of 1,632 bytes.
 
 Once 4,096 records are live, messages of 16 to 251 bytes without fields can
 share a prefix and suffix. A 2 KiB table holds eight example lines across all

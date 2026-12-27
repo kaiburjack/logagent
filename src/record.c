@@ -143,8 +143,9 @@ typedef struct record_page {
 } record_page;
 
 static constexpr size_t SLOT_ALIGN = 8;
-static constexpr size_t PAGE_BYTES = 16u * 127u - SLOT_ALIGN;
-static constexpr size_t PAGE_LIMIT = 1024;
+static constexpr size_t PAGE_BYTES = 16u * 102u - SLOT_ALIGN;
+static constexpr size_t PAGE_LIMIT = 2u * 1024u * 1024u / PAGE_BYTES;
+static constexpr size_t PAGE_SLACK = 64u * 1024u;
 static constexpr size_t PAGE_RECORD_MAX = 240;
 static_assert(sizeof(record_page) == SLOT_ALIGN && alignof(record) <= SLOT_ALIGN);
 static_assert(PAGE_BYTES <= SLOT_ALIGN * (UINT8_MAX + 1u));
@@ -168,7 +169,8 @@ static size_t slot_bytes(size_t n)
         return nullptr;
     // Count only space outside live slots, including released slots
     // on pinned pages. Standalone records cannot offset this cost.
-    if (page_count == PAGE_LIMIT || page_slack > 64u * 1024u)
+    if (page_count == PAGE_LIMIT ||
+        (page_slack > PAGE_SLACK && page_slack > page_count * PAGE_BYTES / 8))
         return nullptr;
     record_page *p = block_take(PAGE_BYTES);
     if (!p)

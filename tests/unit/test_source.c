@@ -935,9 +935,9 @@ static void test_record_page_sparse_sources(void)
         }
         pages += src[i]->record_page != nullptr;
     }
-    // Each open page has over 1,800 unused bytes. One last page can
-    // take us over the limit.
-    CHECK(pages > 0 && pages <= 1 + 64 * 1024 / 1800);
+    // One last page can take us over the limit.
+    size_t slot = (record_footprint(rows[0][N - 1]) + 8) / 8 * 8;
+    CHECK_U64(pages, 1 + 64 * 1024 / (1624 - slot));
     for (size_t i = 0; i < FILES; i++) {
         for (size_t j = N; j > 0; j--)
             record_release(rows[i][j - 1]);
@@ -1102,7 +1102,7 @@ static void test_record_pages_outlive_sources(void)
 
 static void test_record_page_pressure(void)
 {
-    enum { N = 12000 };
+    enum { N = 12000, MOST = 2 * 1024 * 1024 / 1624 };
     static record *rows[N];
     uint64_t before = record_live_bytes();
     char msg[202];
@@ -1120,7 +1120,8 @@ static void test_record_page_pressure(void)
             CHECK(rows[i] != nullptr);
             pages += s->record_page != prev;
         }
-        CHECK(pages > 1 && pages <= 1024);
+        CHECK_U64(pages, MOST);
+        CHECK(rows[31]->paged && !rows[N - 1]->paged);
         CHECK_U64(record_live_count(), N);
         CHECK_U64(record_live_bytes(), before + N * record_footprint(rows[0]));
         // Pin a sparse subset, including records from older pages. A
@@ -1131,6 +1132,16 @@ static void test_record_page_pressure(void)
         record_cache_trim();
         record_cache_trim();
         CHECK_U64(record_cache_bytes(), 0);
+        source *other = make_source(64);
+        record *more[64];
+        spec.src = other;
+        for (size_t i = 0; i < 64; i++) {
+            more[i] = record_new(&spec);
+            CHECK(more[i] && !more[i]->paged);
+        }
+        for (size_t i = 0; i < 64; i++)
+            record_abandon(more[i]);
+        source_release(other);
         for (size_t i = 0; i < N; i += 8) {
             CHECK_U64(rows[i]->msg_len, sizeof(msg));
             CHECK(!memcmp(rows[i]->msg, msg, sizeof(msg)));
@@ -1146,6 +1157,61 @@ static void test_record_page_pressure(void)
 #else
     CHECK(record_cache_use(true));
 #endif
+}
+
+static void test_record_page_unused_share(void)
+{
+    enum { PAGES = 1000, PAGE_SIZE = 1624, HELD = 31 };
+    static record *rows[PAGES * 8];
+    record        *held[HELD];
+    uint64_t       before = record_live_bytes();
+    char           msg[202];
+    memset(msg, 'x', sizeof(msg));
+    log_field   field = { "k", 1, "v", 1 };
+    source     *s = make_source(8), *other = make_source(64);
+    record_spec spec = { .src = other, .msg = msg, .msg_len = sizeof(msg),
+                         .fields = &field, .field_count = 1, .allow_compact = true };
+    for (size_t i = 0; i < HELD; i++) {
+        held[i] = record_new(&spec);
+        CHECK(held[i] && !held[i]->paged);
+    }
+    spec.src = s;
+    size_t n = 0, paged = 0, pages = 0, second = 0;
+    while (pages < PAGES && n < _Countof(rows)) {
+        struct record_page *prev = s->record_page;
+        rows[n] = record_new(&spec);
+        CHECK(rows[n] != nullptr);
+        pages += s->record_page != prev;
+        second = pages == 2 && !second ? n : second;
+        paged += rows[n++]->paged;
+    }
+    CHECK_U64(pages, PAGES);
+    size_t first = n - paged, each = second - first;
+    size_t slot   = (record_footprint(rows[0]) + 8) / 8 * 8;
+    size_t unused = PAGES * PAGE_SIZE - paged * slot;
+    CHECK(each > 1 && unused < PAGES * PAGE_SIZE / 8);
+    spec.src   = other;
+    bool opens = true;
+    for (size_t i = first; opens && i < n; i += each) {
+        record *r = record_new(&spec);
+        opens     = r->paged;
+        CHECK(opens == (unused <= PAGES * PAGE_SIZE / 8));
+        record_abandon(r);
+        if (opens) {
+            record_abandon(rows[i]);
+            rows[i] = nullptr;
+            unused += slot;
+        }
+    }
+    CHECK(!opens);
+    for (size_t i = 0; i < n; i++)
+        if (rows[i])
+            record_abandon(rows[i]);
+    for (size_t i = 0; i < HELD; i++)
+        record_abandon(held[i]);
+    source_release(s);
+    source_release(other);
+    CHECK_U64(record_live_bytes(), before);
 }
 
 static record *cached_record(source *s, size_t len, char fill)
@@ -1971,6 +2037,142 @@ static void test_record_fields_in_message(void)
     record_release(r);
     CHECK_U64(record_live_bytes(), before);
     source_release(s);
+}
+
+static void check_record_fields(const record *r, const log_field *want, size_t count)
+{
+    record_field_iter it;
+    log_field         field;
+    record_fields_begin(r, &it);
+    for (size_t i = 0; i < count; i++) {
+        CHECK(record_field_next(&it, &field));
+        CHECK(field.key_len == want[i].key_len && !memcmp(field.key, want[i].key, field.key_len));
+        CHECK(field.val_len == want[i].val_len && !memcmp(field.val, want[i].val, field.val_len));
+    }
+    CHECK(!record_field_next(&it, &field));
+}
+
+static void test_record_tables_of_a_source_do_not_mix(void)
+{
+    static const char line[] =
+        "{\"id\":\"111111\",\"pad\":\"abcdefghijklmnopqrstuvwxyz0123456789"
+        "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnop\",\"n\":12345678,\"end\":\"one\"}";
+    const char     *pad     = strstr(line, "abc");
+    const log_field named[] = { { "status", 6, "200", 3 }, { "duration", 8, "17", 2 } };
+    const log_field json[]  = { { "id", 2, strstr(line, "111111"), 6 },
+                                { "pad", 3, pad, (uint32_t)(strchr(pad, '"') - pad) },
+                                { "n", 1, strstr(line, "12345678,"), 8 },
+                                { "end", 3, strstr(line, "one"), 3 } };
+    for (unsigned json_first = 0; json_first < 2; json_first++) {
+        uint64_t     before = record_live_bytes();
+        source      *s      = make_source(128);
+        record_keys *names = nullptr, *columns = nullptr;
+        record      *plain[31], *two[2];
+        uint64_t     offset = 1;
+        for (size_t i = 0; i < _Countof(plain); i++) {
+            record_spec spec = { .src = s, .end_offset = offset };
+            CHECK(source_track(s, offset++, &spec.seq));
+            plain[i] = record_new(&spec);
+            CHECK(plain[i] != nullptr);
+        }
+        for (unsigned i = 0; i < 2; i++) {
+            bool        raw  = i != json_first;
+            record_spec spec = { .src = s, .end_offset = offset, .msg = raw ? line : "odd",
+                                 .msg_len     = raw ? sizeof(line) - 1 : 3,
+                                 .fields      = raw ? json : named,
+                                 .field_count = raw ? _Countof(json) : _Countof(named) };
+            CHECK(source_track(s, offset++, &spec.seq));
+            if (raw) {
+                spec.layout           = RECORD_KEYS_JSON;
+                spec.layout_id        = 1;
+                spec.allow_compact    = true;
+                spec.json_value_bytes = (uint16_t)(6 + json[1].val_len + 8 + 3);
+                two[i]                = record_new_raw_json(&spec, &columns);
+                CHECK(two[i] && record_compact_json(two[i]) == (i == 0));
+            } else {
+                two[i] = record_new_cached(&spec, &names);
+                CHECK(two[i] && !record_compact_json(two[i]));
+            }
+            CHECK(two[i] && two[i]->shared_keys == (i == 0));
+        }
+        record_keys_release(names);
+        record_keys_release(columns);
+        for (unsigned i = 0; i < 2; i++) {
+            bool raw = i != json_first;
+            if (two[i])
+                check_record_fields(two[i], raw ? json : named,
+                                    raw ? _Countof(json) : _Countof(named));
+            record_release(two[i]);
+        }
+        for (size_t i = 0; i < _Countof(plain); i++)
+            record_release(plain[i]);
+        source_release(s);
+        CHECK_U64(record_live_bytes(), before);
+    }
+}
+
+static record *raw_json_row(source *s, uint64_t at, record_keys **cache)
+{
+    static const char line[] =
+        "{\"id\":\"111111\",\"pad\":\"abcdefghijklmnopqrstuvwxyz0123456789"
+        "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnop\",\"n\":12345678,\"end\":\"one\"}";
+    const char *pad = strstr(line, "abc");
+    log_field   fields[] = { { "id", 2, strstr(line, "111111"), 6 },
+                             { "pad", 3, pad, (uint32_t)(strchr(pad, '"') - pad) },
+                             { "n", 1, strstr(line, "12345678,"), 8 },
+                             { "end", 3, strstr(line, "one"), 3 } };
+    record_spec spec = { .src = s, .layout = RECORD_KEYS_JSON, .layout_id = 1, .msg = line,
+                         .msg_len = sizeof(line) - 1, .allow_compact = true, .fields = fields,
+                         .field_count = _Countof(fields),
+                         .json_value_bytes = (uint16_t)(17 + fields[1].val_len) };
+    CHECK(source_track(s, at, &spec.seq));
+    return record_new_raw_json(&spec, cache);
+}
+
+static void test_record_raw_json_beside_other_names(void)
+{
+    uint64_t     before = record_live_bytes();
+    source      *s[2] = { make_source(128), make_source(128) };
+    record_keys *names = nullptr, *raw = nullptr;
+    record      *backlog[31];
+    for (size_t i = 0; i < _Countof(backlog); i++) {
+        record_spec plain = { .src = s[0] };
+        CHECK(source_track(s[0], i + 1, &plain.seq));
+        backlog[i] = record_new(&plain);
+        CHECK(backlog[i] != nullptr);
+    }
+    record *shared[2] = { nullptr };
+    for (size_t i = 0; i < _Countof(s); i++) {
+        log_field   pair[] = { { "status", 6, "200", 3 }, { "duration", 8, "17", 2 } };
+        record_spec spec = { .src = s[i], .msg = "odd", .msg_len = 3, .fields = pair,
+                             .field_count = _Countof(pair) };
+        CHECK(source_track(s[i], 101, &spec.seq));
+        record *held = record_new_cached(&spec, &names);
+        CHECK(held && held->shared_keys);
+        record *beside = raw_json_row(s[i], 102, &raw);
+        CHECK(beside && !beside->shared_keys && !raw == !i);
+        record_field_iter it;
+        log_field         field;
+        record_fields_begin(held, &it);
+        for (size_t j = 0; j < _Countof(pair); j++) {
+            CHECK(record_field_next(&it, &field));
+            CHECK_MEM(field.key, field.key_len, pair[j].key);
+            CHECK_MEM(field.val, field.val_len, pair[j].val);
+        }
+        record_release(beside);
+        record_release(held);
+        shared[i] = raw_json_row(s[i], 103, &raw);
+        CHECK(shared[i] && record_compact_json(shared[i]));
+    }
+    record_keys_release(raw);
+    record_keys_release(names);
+    for (size_t i = 0; i < _Countof(s); i++)
+        record_release(shared[i]);
+    for (size_t i = 0; i < _Countof(backlog); i++)
+        record_release(backlog[i]);
+    CHECK_U64(record_live_bytes(), before);
+    for (size_t i = 0; i < _Countof(s); i++)
+        source_release(s[i]);
 }
 
 static void test_record_raw_json_template(void)
@@ -3879,6 +4081,7 @@ void suite_source(void)
     test_run("record/page-sparse-sources", test_record_page_sparse_sources);
     test_run("record/page-source-lifetime", test_record_pages_outlive_sources);
     test_run("record/page-pressure", test_record_page_pressure);
+    test_run("record/page-unused-share", test_record_page_unused_share);
     test_run("source/a-program-is-made-again-for-its-own-pod",
              test_a_program_is_made_again_for_its_own_pod);
     test_run("source/workload-survives-deleted-pod", test_workload_survives_a_deleted_pod);
@@ -3896,6 +4099,8 @@ void suite_source(void)
     test_run("record/field-blob-round-trip", test_record_field_blob_round_trip);
     test_run("record/fields-in-message", test_record_fields_in_message);
     test_run("record/raw-json-template", test_record_raw_json_template);
+    test_run("record/tables-of-a-source-do-not-mix", test_record_tables_of_a_source_do_not_mix);
+    test_run("record/raw-json-beside-other-names", test_record_raw_json_beside_other_names);
     test_run("record/short-message-fields", test_record_short_message_fields);
     test_run("record/logfmt-values-only", test_logfmt_values_only);
     test_run("record/logfmt-longest-line", test_logfmt_longest_line);
