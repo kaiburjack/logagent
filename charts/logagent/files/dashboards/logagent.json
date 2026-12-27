@@ -12579,7 +12579,7 @@
     {
       "type": "timeseries",
       "title": "Page faults",
-      "description": "Page faults per second, for the mean process of each role.\n\n`minor` is answered from memory: the heap growing, a page touched for the first time. Height that stays is memory taken and given back over and over, which *Allocation rate* and *Heap, by state* under Processes account for.\n\n`major` is read from disk, which for this process is its own code evicted under memory pressure: a node short of memory, or a memory limit close to what the process uses.\n\n_Per process: agents and control plane._",
+      "description": "Page faults per second, for the mean process of each role.\n\n`minor` is answered from memory: the heap growing, a page touched for the first time. The process gives its program's pages back once a minute, which alone is up to 0.5 a second. Height above that is memory taken and given back over and over, which *Allocation rate* and *Heap, by state* under Processes account for.\n\n`major` is read from disk, which for this process is its own code that the node's file cache no longer held. A few are normal. A rate that stays up is a node short of memory, or a memory limit close to what the process uses.\n\n_Per process: agents and control plane._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

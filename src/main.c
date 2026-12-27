@@ -321,6 +321,7 @@ static config *load_config(const char *path, bool explicit_path, bool *out_from_
 
 static void on_checkpoint_timer(void *ud);
 static void on_cp_housekeeping(void *ud);
+static uint64_t housekeeping_period(void);
 static podcache *podsrc_cache(const agent *a);
 
 static bool documents_settled(const agent *a)
@@ -2080,7 +2081,8 @@ static int run_control_plane(agent *a)
     if (!a->server)
         return 1;
 
-    if (!loop_timer_add(a->loop, 60000, 60000, on_cp_housekeeping, a))
+    a->housekeeping_ms = housekeeping_period();
+    if (!loop_timer_add(a->loop, a->housekeeping_ms, a->housekeeping_ms, on_cp_housekeeping, a))
         return 1;
 
     a->tick_bound = loop_timer_new(a->loop, nullptr, nullptr);
@@ -2287,14 +2289,6 @@ static void trim_after_drain(agent *a)
 #endif
 }
 
-static void on_cp_housekeeping(void *ud)
-{
-    (void)ud;
-#if defined(__GLIBC__)
-    malloc_trim(0);
-#endif
-}
-
 static uint64_t housekeeping_period(void)
 {
     static constexpr uint64_t MINUTE = 60000;
@@ -2315,6 +2309,43 @@ static uint64_t housekeeping_period(void)
     return ms;
 }
 
+static int release_code(struct dl_phdr_info *info, size_t size, void *arg)
+{
+    (void)size;
+    uintptr_t page = *(const uintptr_t *)arg;
+    for (unsigned i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || (ph->p_flags & PF_W))
+            continue;
+        uintptr_t from = (info->dlpi_addr + ph->p_vaddr) & ~(page - 1);
+        uintptr_t to   = (info->dlpi_addr + ph->p_vaddr + ph->p_memsz + page - 1) & ~(page - 1);
+        (void)madvise((void *)from, to - from, MADV_COLD);
+        (void)madvise((void *)from, to - from, MADV_DONTNEED);
+    }
+    return 1;
+}
+
+[[gnu::noinline]] static void release_idle_pages(void)
+{
+    static constexpr uintptr_t STACK_KEPT     = 8192;
+    static constexpr uintptr_t STACK_RELEASED = 131072;
+
+    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    dl_iterate_phdr(release_code, &page);
+
+    uintptr_t to = ((uintptr_t)__builtin_frame_address(0) - STACK_KEPT) & ~(page - 1);
+    (void)madvise((void *)(to - STACK_RELEASED), STACK_RELEASED, MADV_DONTNEED);
+}
+
+static void on_cp_housekeeping(void *ud)
+{
+    (void)ud;
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+    release_idle_pages();
+}
+
 static void on_checkpoint_timer(void *ud)
 {
     agent *a = ud;
@@ -2333,6 +2364,7 @@ static void on_checkpoint_timer(void *ud)
 #if defined(__GLIBC__)
         malloc_trim(0);
 #endif
+        release_idle_pages();
     }
 
     trim_after_drain(a);
@@ -2578,8 +2610,10 @@ static void register_metrics(agent *a)
     metric_family *faults = metrics_define(
         "logagent_page_faults_total", METRIC_COUNTER,
         "Page faults the process took, by kind. `minor`: served from memory, such as the heap "
-        "growing or a page touched for the first time. `major`: read from disk, which for this "
-        "process means its own code was evicted under memory pressure.",
+        "growing or a page touched for the first time. The process gives its program's pages back "
+        "once a minute, which adds 20 to 30 a minute. `major`: read from disk, which for this "
+        "process means its own code was no longer in the node's file cache. A rate that stays up "
+        "means memory pressure.",
         "kind");
     a->m.faults[0] = metrics_series(faults, "minor");
     a->m.faults[1] = metrics_series(faults, "major");

@@ -18090,6 +18090,92 @@ static int cp_start(env *e, it_proc *proc, int api_port, int *telemetry_port,
     return cp_start_at(e, proc, api_port, telemetry_port, cp_extra, next_port());
 }
 
+typedef struct {
+    pid_t         pid;
+    unsigned long code, code_most, stack, stack_most;
+    bool          back;
+} startup_pages;
+
+static bool startup_pages_sample(startup_pages *p, const char *image)
+{
+    char path[64], line[PATH_MAX + 128];
+    snprintf(path, sizeof(path), "/proc/%d/smaps", (int)p->pid);
+    FILE *f = fopen(path, "re");
+    if (!f)
+        return false;
+    unsigned long of[2] = {}, *at = nullptr;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long from = 0, to = 0;
+        unsigned long      kb   = 0;
+        char               perms[8], name[PATH_MAX];
+        name[0] = '\0';
+        if (sscanf(line, "%llx-%llx %7s %*s %*s %*s %4095s", &from, &to, perms, name) >= 3) {
+            bool reads = strcmp(name, image) == 0 && !strchr(perms, 'w');
+            at         = reads ? &of[0] : strcmp(name, "[stack]") == 0 ? &of[1] : nullptr;
+        } else if (at && sscanf(line, "Rss: %lu", &kb) == 1) {
+            *at += kb;
+        }
+    }
+    fclose(f);
+    p->code       = of[0];
+    p->stack      = of[1];
+    p->code_most  = p->code > p->code_most ? p->code : p->code_most;
+    p->stack_most = p->stack > p->stack_most ? p->stack : p->stack_most;
+    p->back       = p->back || (p->code < p->code_most - p->code_most / 4 &&
+                                (p->stack <= 32 || p->stack < p->stack_most - p->stack_most / 4));
+    return true;
+}
+
+static void scenario_housekeeping_gives_back_startup_pages(void)
+{
+    env e;
+    env_init(&e);
+    env_config(&e,
+               "input: { start_position: beginning }\n"
+               "checkpoint: { interval: 200ms }\n"
+               "sinks:\n"
+               "  - { name: file, type: stdout, path: %s }\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [file] }\n",
+               e.out);
+    char real[PATH_MAX];
+    CHECK(realpath(g_binary, real) != nullptr);
+
+    it_proc cp  = { 0 };
+    int     tel = 0;
+    setenv("LOGAGENT_TEST_HOUSEKEEPING_MS", "5000", 1);
+    env_start_config(&e);
+    startup_pages of_agent = { .pid = e.proc.pid };
+    CHECK(startup_pages_sample(&of_agent, real));
+    bool up = cp_start(&e, &cp, next_port(), &tel, "") >= 0;
+    unsetenv("LOGAGENT_TEST_HOUSEKEEPING_MS");
+    startup_pages of_cp = { .pid = cp.pid, .back = !up };
+
+    for (int waited = 0; waited <= 20000 && !(of_agent.back && of_cp.back); waited += 20) {
+        if (!startup_pages_sample(&of_agent, real) || (up && !startup_pages_sample(&of_cp, real)))
+            break;
+        it_sleep_ms(20);
+    }
+    CHECK(of_agent.back);
+    CHECK(of_cp.back);
+    if (!of_agent.back || !of_cp.back)
+        fprintf(stderr,
+                "  agent: code %lu of %lu kB, stack %lu of %lu kB; control plane: code %lu of "
+                "%lu kB, stack %lu of %lu kB\n",
+                of_agent.code, of_agent.code_most, of_agent.stack, of_agent.stack_most, of_cp.code,
+                of_cp.code_most, of_cp.stack, of_cp.stack_most);
+
+    char *log = it_make_container_dir(e.root, "prod", "web-0", UID_A, "app", "0.log");
+    write_lines(log, 3, "after");
+    CHECK(expect_lines(&e, 3, 8000));
+    CHECK(!up || it_wait_metric(tel, "logagent_uptime_seconds", 1, 8000));
+
+    it_kill(&cp);
+    env_stop(&e);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_cp_lists_fat_pods_in_smaller_pages(void)
 {
     env e;
@@ -34023,6 +34109,8 @@ int main(int argc, char **argv)
     test_run("reload refuses an empty file", scenario_reload_refuses_an_empty_file);
     test_run("what the start relocated is read-only afterwards",
              scenario_relocated_tables_are_read_only);
+    test_run("housekeeping gives back the pages only startup used",
+             scenario_housekeeping_gives_back_startup_pages);
     test_run("the sandbox is in force and the agent works in it", scenario_sandbox_in_force);
     test_run("a sandbox layer turned off is said as off", scenario_sandbox_layer_turned_off);
     test_run("without a directory it can write its positions in, the agent stops at once",

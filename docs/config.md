@@ -4373,6 +4373,20 @@ for the same pod to see the effect on RSS.
 The static image uses musl, which returns memory on its own. It has neither
 these explicit trims nor glibc's heap gauges.
 
+Every build of the agent and the control plane also gives back the pages of
+its own program file and the unused part of its stack, once a minute. Starting
+up runs through most of the program and handling lines needs a fraction of it.
+Linux maps a page again when its code next runs, 64 KiB around it at a time.
+So the resident size of a busy agent grows back, while program pages it no
+longer uses leave the working set. Two kinds stay there until Linux reclaims
+them: pages Linux read ahead and the process never used, and pages that
+another process of the same program file uses, such as a control plane on the
+agent's node. A software breakpoint in the agent goes with the page it is on.
+That holds for a debugger's breakpoint and for a uprobe of `bpftrace` or
+`perf probe`, which stays attached and counts nothing more. Use a hardware
+breakpoint, as `perf stat -e mem:<address>:x` and bpftrace's
+`watchpoint:<address>:4:x` do, or sample with `perf record`.
+
 **File cache and the Kubernetes working set.** On cgroup v2, the agent and
 control plane read `active_file` and `inactive_file` from the same
 `memory.stat` sample. The working set subtracts only inactive file pages
@@ -4569,7 +4583,7 @@ agent's or the node's.
 |---|---|
 | `logagent_loop_turns_total` | turns of the event loop: each is one wait for events and the work on what arrived |
 | `logagent_context_switches_total{kind}` | times the process gave up the CPU: `voluntary`, to wait, and `involuntary`, taken from it while it had work |
-| `logagent_page_faults_total{kind}` | `minor`, served from memory (the heap growing, a page touched for the first time), and `major`, read from disk |
+| `logagent_page_faults_total{kind}` | `minor`, served from memory (the heap growing, a page touched for the first time or since the process last gave its program's pages back), and `major`, read from disk |
 | `logagent_cgroup_cpu_periods_total` | enforcement periods of the container's CPU limit that have passed |
 | `logagent_cgroup_cpu_throttled_periods_total` | of those, the ones in which the container used up its quota and was stopped until the next |
 | `logagent_cgroup_cpu_throttled_ms_total` | milliseconds it was stopped for |
@@ -4592,8 +4606,11 @@ three cgroup counters come from cgroup v2's `cpu.stat`, and stay at zero where
 no limit is set or the file is missing. Involuntary switches rising without
 throttling mean the node is short of CPU; with throttling, the limit.
 
-A major fault means the process's own code was read back from disk. The node
-is short of memory, or a memory limit is close to what the process uses.
+The process gives its program's pages back once a minute and takes 20 to 30
+minor faults to map the ones it still uses. A major fault means a page of the
+program was read from disk, because the node's file cache no longer held it. A
+few are normal on a node that reads many files. A rate that stays up means the
+node is short of memory, or a memory limit is close to what the process uses.
 
 ## Reload
 
