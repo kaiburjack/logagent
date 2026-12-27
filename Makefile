@@ -185,11 +185,32 @@ ifeq ($(ASAN),1)
 endif
 override NGHTTP2_CFLAGS += -ffunction-sections -fdata-sections $(LIB_CFLAGS)
 
-.PHONY: all test itest analyze analyze-all analyze-gcc analyze-clang analyze-cppcheck \
+PGO_PROFILE ?=
+ifeq ($(PGO_PROFILE),record)
+  PGO_RT           ?= $(shell $(CLANG) --print-file-name=libclang_rt.profile.a)
+  PGO_FLAGS        := -fprofile-generate
+  override LDFLAGS += -Wl,-u,__llvm_profile_runtime $(PGO_RT)
+else ifneq ($(PGO_PROFILE),)
+  PGO_FLAGS := -fprofile-use=$(PGO_PROFILE)
+  $(OBJ) $(NGHTTP2_OBJ): $(PGO_PROFILE)
+endif
+ifneq ($(PGO_PROFILE),)
+  $(OBJ): override CFLAGS += $(PGO_FLAGS)
+  override NGHTTP2_CFLAGS += $(PGO_FLAGS)
+endif
+ifeq ($(origin PGO_PROFILE),command line)
+  $(OBJ) $(NGHTTP2_OBJ): $(BUILD)/pgo-profile
+endif
+
+.PHONY: FORCE all test itest analyze analyze-all analyze-gcc analyze-clang analyze-cppcheck \
         analyze-tidy fuzz fuzz-build fuzz-merge fuzz-regress valgrind leakdrill \
-        static static-amd64 static-arm64 test-amd64 test-arm64 test-noh2 native-static clean
+        static static-amd64 static-arm64 test-amd64 test-arm64 test-noh2 clean
 
 all: $(BIN) $(BUILD)/loggen
+
+$(BUILD)/pgo-profile: FORCE
+	@mkdir -p $(@D)
+	@echo '$(PGO_PROFILE)' | cmp -s - $@ || echo '$(PGO_PROFILE)' > $@
 
 $(BIN): $(OBJ) $(MBEDTLS_OBJ) $(NGHTTP2_OBJ)
 	@mkdir -p $(@D)
@@ -510,7 +531,11 @@ CROSS_LDFLAGS := -static-pie -s -fuse-ld=lld -rtlib=libgcc --unwindlib=none \
 
 NO_UNWIND   := -fno-asynchronous-unwind-tables -fno-unwind-tables
 RELEASE_OPT ?= -O3 $(LTO) $(NO_UNWIND)
-RELEASE_MAKE = CFLAGS="$(RELEASE_OPT)" LDFLAGS="$(CROSS_LDFLAGS)" LIB_CFLAGS="$(NO_UNWIND)"
+PGO         ?= 1
+RELEASE_ARCH = $(lastword $(subst -, ,$@))
+RELEASE_PGO  = $(patsubst 1,src/pgo/$(RELEASE_ARCH).profdata,$(filter 1 record,$(PGO)))
+RELEASE_MAKE = CFLAGS="$(RELEASE_OPT)" LDFLAGS="$(CROSS_LDFLAGS)" LIB_CFLAGS="$(NO_UNWIND)" \
+               PGO_PROFILE="$(RELEASE_PGO)"
 
 static-amd64: musl-is-x86_64
 	$(MAKE) BUILD=$(BUILD)/amd64 CC="$(call cross-cc,x86_64)" $(RELEASE_MAKE) all

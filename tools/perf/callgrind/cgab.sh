@@ -4,12 +4,13 @@ cd "$(dirname "$0")/../../.." || exit 1
 [ $# -ge 1 ] || { echo "usage: $0 <tag> [base tag]" >&2; exit 2; }
 tag=$1
 base=${2:-base}
+arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
 mkdir -p tools/perf/data/hot
-make -B -j"$(sh scripts/cpus.sh)" static-arm64 BUILD=build-muslg RELEASE_OPT="-O3 -g -flto=thin" \
+make -B -j"$(sh scripts/cpus.sh)" "static-$arch" BUILD=build-muslg PGO="${PGO:-0}" RELEASE_OPT="-O3 -g -flto=thin" \
     CROSS_LDFLAGS="-static-pie -fuse-ld=lld -rtlib=libgcc --unwindlib=none" \
     > /tmp/cgab-build.log 2>&1 || { tail -20 /tmp/cgab-build.log; exit 1; }
 B=tools/perf/data/hot/$tag.muslg
-cp build-muslg/arm64/logagent "$B" || exit 1
+cp "build-muslg/$arch/logagent" "$B" || exit 1
 
 for f in json spring; do
     BIN=$B FORMAT=$f SINK=gcp SHAPE=gke TLS=1 \

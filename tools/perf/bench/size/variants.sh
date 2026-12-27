@@ -26,6 +26,7 @@ build() {
 
 for arch in $ARCHS; do
     build release
+    build no-pgo      PGO=0
     build unwind      NO_UNWIND=
     build rela        CROSS_LDFLAGS="$RELA"
     build libs-O2     MBEDTLS_CFLAGS="-O2 $LIBS" NGHTTP2_CFLAGS="-O2 $LIBS"

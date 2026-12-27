@@ -141,7 +141,10 @@ jobs:
       - name: Static release binary, its unit tests and the integration suite against it
         if: success() || failure()
         run: |
-          make -j"$(nproc)" "static-$ARCH" "test-$ARCH"
+          make -j"$(nproc)" "static-$ARCH" 2>&1 | tee build/static.log
+          stale=$(grep 'hash mismatch' build/static.log | sort -u | wc -l || true)
+          [ "$stale" -eq 0 ] || echo "::warning title=Release profile::$stale functions no longer fit src/pgo/$ARCH.profdata and compile without it (docs/development.md)"
+          make -j"$(nproc)" "test-$ARCH"
           ./build/itest "build/$ARCH/logagent"
           "build/$ARCH/logagent" -V
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

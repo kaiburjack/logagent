@@ -3,3 +3,5 @@
 Makefile text eol=lf
 
 tests/fuzz/regressions/** -text
+
+src/pgo/*.profdata binary

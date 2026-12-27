@@ -14,9 +14,13 @@ step make -j"$jobs" -B
 step make test
 step make itest
 step sh tests/smoke.sh ./build/logagent
-step make -j"$jobs" "static-$arch" "test-$arch"
+for a in amd64 arm64; do
+  step make -j"$jobs" "static-$a"
+  stale=$(grep 'hash mismatch' /tmp/verify-step.log | sort -u | wc -l)
+  echo "profile: $stale functions no longer fit src/pgo/$a.profdata"
+done
+step make -j"$jobs" "test-$arch"
 step ./build/itest "build/$arch/logagent"
-step make -j"$jobs" static-amd64 static-arm64
 step make -j"$jobs" ASAN=1 build-asan/logagent build-asan/unit_tests build-asan/itest
 step make ASAN=1 test
 step make ASAN=1 itest

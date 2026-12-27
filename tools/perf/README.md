@@ -57,7 +57,8 @@ counts. Compare CPU seconds and peak RSS in separate runs without a sampler.
 - `cgab.sh <tag> [base tag]` -- the working tree built as the unstripped
   static musl binary and run on the eight SHAPE=gke shapes and the replica,
   each total against an earlier run's; the first run of a round is its own
-  base. `cgabdiff.sh <tag a> <tag b> <shape> [n]` -- two such runs function
+  base. It builds without the release profile unless PGO=1 is set.
+  `cgabdiff.sh <tag a> <tag b> <shape> [n]` -- two such runs function
   by function, from the profiles they left.
 - `shapes.py <unstripped bin> [format...]` -- instructions a line for each of
   the log formats in `pgo/train.py`, one format to a run, with the functions
@@ -99,6 +100,10 @@ Unstripped static musl build: `make static-arm64 BUILD=build-muslg
 RELEASE_OPT="-O3 -g -flto=thin" CROSS_LDFLAGS="-static-pie -fuse-ld=lld
 -rtlib=libgcc --unwindlib=none"`; with `-fno-omit-frame-pointer
 -mno-omit-leaf-frame-pointer` added for perf call graphs.
+
+Compare two versions of the code with `PGO=0`. The release profile fits the
+code it was recorded from: a function that changed loses its profile until the
+next recording, and looks slower than it will be.
 
 ## replica/ -- one dev node, reproducibly (builder)
 
@@ -333,6 +338,24 @@ compare them only with each other.
   (19996), TELEMETRY (127.0.0.1:19995), DIR. `SECS=300 PODS=8 RATE=400
   OUTAGE=1` is the long run.
 
+## pgo/ -- recording the release profile (builder)
+
+`record.sh` builds the instrumented static binary for the architecture it runs
+on, runs `train.py` with it and writes `src/pgo/<arch>.profdata`. "Release
+builds follow a recorded profile" in `docs/development.md` says when to record
+and with which commands.
+
+`train.py <binary> <output directory>` starts the agent six times on generated
+logs, with local receivers for Loki, Elasticsearch, OTLP over HTTP and gRPC,
+and Cloud Logging over HTTP and gRPC, and with pod metadata from
+`replica/apistub.py`. Four runs parse with the automatic formats. The other
+two use the rules of `examples/runtime-managed.yaml` and
+`examples/runtime-systems.yaml` with `edit:` rules and conditional routes.
+`grpc-stub.py` answers for the gRPC
+destinations. `SHAPES`, `MANAGED` and `SYSTEMS` list the log formats: add one
+there when its speed matters, since clang has only its own estimates for a
+function the recording never reaches.
+
 ## live/ -- the dev fleet (workstation)
 
 - `fleetcpu.sh [secs]` -- every agent's CPU, wakeups, faults, I/O and memory.
@@ -352,9 +375,10 @@ compare them only with each other.
 
 ## verify.sh -- before a commit (builder)
 
-Build, unit suite plain, under ASan, as static arm64 and as amd64 under the
-emulator, the analyzers, the fuzz replay, and the integration suite against the
-glibc and the static musl agent; one line a pass.
+Build, unit suite plain, under ASan, as static arm64 and as static amd64 (the
+one that is not the machine's own runs under the emulator), the analyzers, the
+fuzz replay, and the integration suite against the glibc agent and the static
+musl one of the machine's own architecture; one line a pass.
 
 ## rules-test.sh -- the alert rules and the dashboards (workstation)
 

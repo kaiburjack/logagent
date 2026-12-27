@@ -69,6 +69,41 @@ target's Alpine sysroot. So it runs where that image runs: `scripts/devpod.sh ru
 the development builder, or `podman build` with `Containerfile`, which does the same and puts the
 result in an empty image.
 
+### Release builds follow a recorded profile
+
+The release binaries are compiled with a profile: how often each branch and call ran while the agent
+worked through every log format and destination `tools/perf/pgo/train.py` knows. clang uses it to
+decide what to inline and to keep the code that runs for each line together. `src/pgo/arm64.profdata`
+and `src/pgo/amd64.profdata` are recorded separately, because the vector code differs. A function
+the recording never reached is not in the file, and clang falls back to its own estimates. Mbed TLS
+compiles without a profile: with one, clang may turn a choice that has to take the same time either
+way into a branch.
+
+`make static-arm64 PGO=0` builds without a profile. So does `make`, the development build.
+
+A profile fits the code it was recorded from. After a function's control flow changes, clang warns
+`function control flow change detected (hash mismatch)` and compiles that function without its
+profile. When a file is renamed, its static functions lose theirs without a warning. The binary is
+as correct as before, only slower. CI and `tools/perf/verify.sh` say how many functions clang warned
+about, and neither fails for it. Record both profiles again when that number is not zero, when the
+code that runs for each line changes or moves, and when the toolchain moves to another clang:
+
+```sh
+for arch in arm64 amd64; do
+    podman run --rm --platform "linux/$arch" --ulimit nofile=4096:4096 -v "$PWD:/src" -w /src \
+        "ghcr.io/kaiburjack/logagent-toolchain:$(git rev-parse HEAD:deploy/dev/toolchain)" \
+        sh tools/perf/pgo/record.sh
+done
+```
+
+The architecture that is not the workstation's runs under emulation and takes several times as long.
+Two recordings of the same code differ slightly, because the agent's timers do not fire at the same
+lines, so commit a profile only when there is a reason to record it.
+
+After a toolchain move, record the profiles in a change of their own, once `main` has published the
+new image. The jobs of a pull request that moves the toolchain run in the image of the commit it
+starts from, and that clang may refuse a profile a newer one wrote.
+
 ## Developing without a Linux machine
 
 The code is Linux-only. On another workstation, `scripts/devpod.sh` creates a
