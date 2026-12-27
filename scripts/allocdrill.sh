@@ -147,10 +147,10 @@ while [ $waited -lt 600 ]; do
       awk '/^logagent_lines_read_total/{s+=$2} END{printf "%d", s+0}')
   [ "$read_so_far" -ge "$TOTAL" ] && break
   kill -0 $PID 2>/dev/null || { echo "the agent exited: $(tail -2 $R/err)" >&2; exit 1; }
-  sleep 1
+  sleep "${POLL:-1}"
   waited=$((waited + 1))
 done
-sleep 2
+sleep "${SETTLE:-2}"
 
 CPU=$(awk '{print ($14+$15)/'"$(getconf CLK_TCK)"'}' /proc/$PID/stat)
 RSS=$(awk '/^VmRSS/{print $2}' /proc/$PID/status)

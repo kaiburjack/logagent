@@ -1,5 +1,6 @@
 #!/bin/sh
-B=${1:-./build/arm64/logagent}
+arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+B=${1:-./build/$arch/logagent}
 for f in json spring; do
   BIN=$B FORMAT=$f SINK=gcp sh tools/perf/callgrind/cg.sh t-$f-gcp-bare
   BIN=$B FORMAT=$f SINK=gcp SHAPE=gke sh tools/perf/callgrind/cg.sh t-$f-gcp-gke

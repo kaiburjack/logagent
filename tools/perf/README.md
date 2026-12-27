@@ -59,6 +59,32 @@ counts. Compare CPU seconds and peak RSS in separate runs without a sampler.
   each total against an earlier run's; the first run of a round is its own
   base. `cgabdiff.sh <tag a> <tag b> <shape> [n]` -- two such runs function
   by function, from the profiles they left.
+- `shapes.py <unstripped bin> [format...]` -- instructions a line for each of
+  the log formats in `pgo/train.py`, one format to a run, with the functions
+  that take the most. Four files of 3,000 lines go to Loki; `--lines` changes
+  their length and `--jobs` the number of runs at a time. It finds the format
+  whose cost a byte stands out. It prints how many records arrived, which has
+  to be the same for two binaries before their costs mean anything; the next
+  two tools refuse to compare them otherwise. All three leave out startup and
+  the metrics pages they ask for.
+- `services.py <unstripped bin>... [--services 20] [--layouts 10]` --
+  instructions a line on a node where every container writes JSON of its own:
+  seven logging styles, and in each service several statements with fields of
+  their own, some used far more often than others. The first binary is the
+  reference; the functions whose cost moved most follow. `--burst` sets how
+  many lines a container writes in a row and `--seeds` averages over several
+  nodes. A run with one format hides what switching between formats costs.
+- `changing-keys.py <unstripped bin>...` -- instructions a line for JSON whose
+  member names differ from line to line: a new name at the end, in the middle
+  or at the start, a random order, random subsets, more members than one scan
+  step holds, and a nested object with an ID as its key. `same` has the same
+  names throughout. This is where remembering key layouts costs and does not
+  pay. The first binary is the reference; `--only` picks cases by name.
+- `cgamd64.sh <amd64 toolchain image> <bin a> <bin b> [format-sink...]`
+  (workstation) -- two amd64 binaries on the eight SHAPE=gke shapes, under
+  callgrind in an emulated container. Paths are relative to the repository. It
+  counts instructions only, and compares two runs only when both delivered the
+  same number of records.
 - `ddprof.sh <unstripped static bin> <tag>` -- the dev-node replica under
   callgrind, attributed by address.
 - `instr.py`, `lines.py` (self cost by source line, optionally of one
@@ -213,9 +239,12 @@ compare them only with each other.
   65,536 records behind a local Loki listener that never replies. It prints
   live record bytes and process RSS in KiB for plain text and three JSON
   shapes. Here `raw-json` repeats an identical line. Add `--vary-raw-json`
-  to give each line a distinct request ID and timestamp. Use `--plain` to
+  to give each line a distinct request ID and timestamp. Use `--structured`
+  for JSON in the styles of Cloud Logging, ECS and camel-case loggers, with
+  unique IDs in every line, and `--services 4` for a different JSON service in
+  every file, each with four sets of fields. Use `--plain` to
   compare a repeated message with short and long lines containing a changing
-  request number. Each run checks
+  request number. Except with `--services`, each run checks
   the number of fields lifted. With `--proxy`,
   the drill holds the 24-field Istio logfmt
   workload from `loki-cpu.py` and checks the lifted field count. It raises
@@ -233,11 +262,55 @@ compare them only with each other.
   `--files 8 --lines 8192` to fill eight files to their limits. Compare
   builds with the same allocator. Allocator size classes can hide a saving
   in record bytes or turn it into a larger drop in RSS.
+- `python3 tools/perf/drills/cycles.py <binary>...` counts the processor
+  cycles a line costs, for every log format of `pgo/train.py`. The first
+  binary is the reference. Each format appears as four files of 50,000 lines
+  and goes to a local receiver. The table shows the medians of five rounds:
+  cycles in the program and in the kernel, instructions, instructions per
+  cycle, wrongly predicted branches and wakeups. `--formats`, `--sink`,
+  `--cores`, `--rounds` and `--lines` change what runs and where. With
+  `--rates 600,6000` lines arrive live in 30 containers instead, that many a
+  second in all. The numbers come from the hardware's counters through `perf`.
+  A virtual machine shows them only if it was made so (on Compute Engine with
+  `--performance-monitoring-unit`); without them the tool prints processor
+  time. Use it beside the instruction counts: a loop whose steps wait for each
+  other, a wrong prediction or a cache miss costs cycles that no instruction
+  count shows. A single format can move by 3% because code moved to other
+  addresses.
+- `python3 tools/perf/drills/sinks-diff.py <old binary> <new binary> [setup...]`
+  sends the same logs through both binaries to local receivers for Loki,
+  Elasticsearch, OTLP, Cloud Logging and stdout, decodes what arrives and
+  compares every record. The logs hold each format of `pgo/train.py`, mixtures
+  of them, JSON services with many sets of fields and lines from the fuzz
+  corpora. `make fuzz` fills `tests/fuzz/corpus`, which is not in the
+  repository, and `--corpora` names another folder. The receivers answer late,
+  so records wait in the queue. The four setups are all destinations at once,
+  Loki alone, `edit:` rules that remove fields, and lifted nulls. The tool also
+  fails when the binaries count lines or records differently, when a record is
+  dropped for any other reason than a rule, and when a destination receives
+  nothing. Run it for every change to parsing, records or a sink's encoding.
 - `gkemem.sh` -- 110 containers' backlogs over TLS to Cloud Logging: peak and
-  resting RSS. `scrapecost.sh` -- what one /metrics scrape costs at rest.
+  resting RSS. AT_REST names a command to run before the agent stops, with its
+  process ID in PID. With SERVE=1 it prepares the logs and answers as the
+  destination, but starts no agent. `scrapecost.sh` -- what one /metrics
+  scrape costs at rest.
+- `musl-heap.py <pid> <unstripped static bin>` -- the heap of a running agent
+  as musl's allocator sees it: for each block size the groups, blocks in use,
+  unused bytes and resident pages. `--slots 1632` also prints the start of
+  every block of that size. Use it with `AT_REST='python3
+  tools/perf/drills/musl-heap.py $PID <binary>' sh tools/perf/drills/gkemem.sh`.
+- `working-set.py <toolchain image> <static bin>...` (workstation) -- the
+  memory Kubernetes reports for a pod: the agent runs in a container of its
+  own on 110 backlogs, and the cgroup's working set, anonymous and file pages
+  are printed over time. `--rate 50` keeps writing 50 lines a second after the
+  backlog, `--seconds` and `--step` set how long and how often it looks.
+  `--must-fall` fails an agent that keeps more than three quarters of its
+  active file pages. Run it after every change to `release_code` in
+  `src/main.c`: the integration suite sees only the resident size, which falls
+  without `MADV_COLD` too. The kernel needs the multi-generational LRU.
 - `mixdrill.sh`, `tlssuite/run.sh` (every TLS suite against OpenSSL),
   `mutate-memo.sh` (mutations the routing memo's tests must catch),
-  `ab-build.sh` (a baseline worktree's binaries).
+  `ab-build.sh <source folder>` (a baseline worktree's binaries).
 - `mutate.py --file src/x.c --fn NAME --test CMD` -- every comparison,
   condition, constant, sum and call in the named functions changed one at a
   time, rebuilt and tested; what the tests do not catch is listed in
@@ -264,7 +337,11 @@ compare them only with each other.
 
 - `fleetcpu.sh [secs]` -- every agent's CPU, wakeups, faults, I/O and memory.
 - `prof.sh '<command>'` -- perf, strace or bpftrace in the podman VM's PID
-  namespace; the image is built from `Containerfile.prof`.
+  namespace; the image is built from `Containerfile.prof`. A uprobe on the
+  agent counts nothing more once the agent has given back its program pages,
+  which it does every minute. `perf stat -e mem:<address>:x -p <pid>` counts
+  the calls of a function past that, at the address from `/proc/<pid>/maps`
+  plus the symbol's value from `nm`.
 - `compare.sh [secs]` -- logagent against the OpenTelemetry Collector of
   `deploy/dev/otel-agent.yaml` on every node: CPU summed over threads,
   wakeups, resident and peak memory, and the lines each read in the window.
@@ -344,7 +421,9 @@ Settings: FORMAT (json, spring), SINK (loki, gcp, es, otlp), COMPRESSION=none
 for es and otlp, EXTRA (lines added to the sink's YAML), LINES, SHAPE=gke (the
 parse and redact settings of `deploy/gke/agent.yaml`: JSON lifting, automatic
 text format, multi-line detection, thirteen keys and five shapes to mask),
-TLS=1 (with SINK=gcp, over TLS as in production).
+TLS=1 (with SINK=gcp, over TLS as in production), POLL (seconds between two
+looks at the counters, 1) and SETTLE (seconds before the agent stops, 2). Each
+look renders the metrics page, so a slow machine needs larger values.
 
 Recorded results: the agent makes 1.0 allocations per line, 99.6% of them in
 `record_new` (one block of 133 bytes on average per line). The allocator is
@@ -391,8 +470,7 @@ On the M4 Max running the arm64 Linux VM, ten runs per release binary
 and shape processed 1.28 million records each from 16 files with varying
 CRI timestamps. The table compares median agent CPU time with `97f9744`
 using the GKE parsing and masking settings and a local Loki receiver.
-The changing-key case varies the last name among 37 names. The layout
-uses 1,232 bytes per pipeline, including 128 bytes for the latest change.
+The changing-key case varies the last name among 37 names.
 
 | Input | CPU before | CPU after | Median peak RSS before | Median peak RSS after |
 |---|---:|---:|---:|---:|

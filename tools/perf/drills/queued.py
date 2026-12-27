@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import random
 import runpy
 import socket
 import subprocess
@@ -23,9 +24,33 @@ SHAPES = {
                 '"request_id":"0123456789abcdef","upstream":"orders.default.svc.cluster.local",'
                 '"remote_addr":"192.0.2.1","user_agent":"curl"}',
 }
+STRUCTURED = {
+    "google-json": '{"severity":"INFO","time":"2026-08-23T10:00:00.007Z","message":"order accepted",'
+                   '"logging.googleapis.com/trace":"projects/shop/traces/%032x",'
+                   '"logging.googleapis.com/spanId":"%016x","logging.googleapis.com/trace_sampled":false,'
+                   '"logging.googleapis.com/labels":{"tenant":"t7"},"logging.googleapis.com/sourceLocation":'
+                   '{"file":"main.go","line":"7","function":"main.handle"},"httpRequest":{"requestMethod":'
+                   '"GET","requestUrl":"/api/v1/orders/%d","status":200,"latency":"0.007s"}}',
+    "ecs-json": '{"@timestamp":"2026-08-23T10:00:00.007Z","log.level":"INFO","message":"shard flushed",'
+                '"ecs.version":"1.2.0","service.name":"ES_ECS","event.dataset":"elasticsearch.server",'
+                '"process.thread.name":"worker-%d","log.logger":"org.example.Shard","trace.id":"%032x",'
+                '"elasticsearch.node.name":"node-1","elasticsearch.cluster.name":"dev","took":%d}',
+    "camel-json": '{"level":30,"time":1787479200007,"msg":"request completed","hostName":"api",'
+                  '"requestId":"%016x","statusCode":200,"responseTime":%d,"userId":%d,'
+                  '"traceId":"0af7651916cd43dd"}',
+}
 FIELDS = {"plain": 0, "5fields": 5, "12fields": 12, "raw-json": 12,
-          "vary-raw-json": 12, "spring": 4, "mixed-spring": 4,
-          "counter": 0, "long-counter": 0}
+          "google-json": 6, "ecs-json": 10, "camel-json": 6, "vary-raw-json": 12,
+          "spring": 4, "mixed-spring": 4, "counter": 0, "long-counter": 0}
+
+
+def service_files(files, lines, layouts):
+    train = runpy.run_path(str(Path(__file__).parents[1] / "pgo/train.py"))
+    rng = random.Random(1)
+    for i in range(files):
+        service = train["Service"](i, layouts, 1.2, rng)
+        yield "".join(train["cri"](n, service.line(n, rng), "stdout")
+                      for n in range(i * lines, (i + 1) * lines)).encode()
 
 
 def short_logfmt(n):
@@ -57,7 +82,7 @@ def wait_for_backlog(agent, address, expected, expected_fields=None):
     raise TimeoutError(f"held {live} of {expected} records")
 
 
-def measure(binary, shape, files, lines, loggen=None):
+def measure(binary, shape, files, lines, loggen=None, layouts=0):
     with tempfile.TemporaryDirectory() as work, socket.socket() as stalled:
         stalled.bind(("127.0.0.1", 0))
         stalled.listen()
@@ -65,6 +90,7 @@ def measure(binary, shape, files, lines, loggen=None):
         workload = shape.removesuffix("-fanout")
         fanout = workload != shape
         proxy = workload in ("istio", "dev")
+        services = service_files(files, lines, layouts) if workload == "services" else None
         logfmt = proxy or workload == "short-logfmt"
         container = "istio-proxy" if proxy else "app"
         warmup = JSON_WARMUP if workload == "mixed-spring" else 0
@@ -77,6 +103,10 @@ def measure(binary, shape, files, lines, loggen=None):
             if workload == "long-counter":
                 template += (" for GET /api/v1/items from the orders service"
                              " with no retries and no outstanding database transactions")
+        elif workload in STRUCTURED:
+            template = STRUCTURED[workload]
+        elif services:
+            data = b""
         elif workload == "vary-raw-json":
             template = SHAPES["raw-json"].replace("0123456789abcdef", "%016x")
         elif workload == "short-logfmt":
@@ -98,9 +128,12 @@ def measure(binary, shape, files, lines, loggen=None):
             folder = root / f"pods/ns{i}_pod{i}_{i:08d}-0000-0000-0000-000000000000/{container}"
             folder.mkdir(parents=True)
             paths.append(folder / "0.log")
-            if workload in ("vary-raw-json", "counter", "long-counter"):
-                data = "".join(f"2026-08-23T10:00:00.{n:09d}Z stdout F {template % n}\n"
+            if workload in ("vary-raw-json", "counter", "long-counter", *STRUCTURED):
+                unique = template.count("%")
+                data = "".join(f"2026-08-23T10:00:00.{n:09d}Z stdout F {template % ((n,) * unique)}\n"
                                for n in range(i * lines, (i + 1) * lines)).encode()
+            elif services:
+                data = next(services)
             paths[-1].write_bytes(b"" if warmup else data)
         config = root / "config.yaml"
         limit = "128MB" if logfmt else "64MB"
@@ -145,8 +178,8 @@ routes:
                     for path in paths:
                         path.write_bytes(data)
                 records = files * lines + warmup
-                fields = 24 if logfmt else FIELDS[workload]
-                expected = fields * files * lines + FIELDS["5fields"] * warmup
+                fields = 24 if logfmt else FIELDS.get(workload)
+                expected = None if fields is None else fields * files * lines + FIELDS["5fields"] * warmup
                 held = wait_for_backlog(agent, address, records, expected)
                 smaps = Path(f"/proc/{agent.pid}/smaps_rollup").read_text().splitlines()
                 rss = next(row.split()[1] for row in smaps if row.startswith("Rss:"))
@@ -165,6 +198,10 @@ if __name__ == "__main__":
     group.add_argument("--proxy", action="store_true", help="hold 24-field Istio logfmt records")
     group.add_argument("--vary-raw-json", action="store_true",
                        help="hold raw JSON with a unique request ID on each line")
+    group.add_argument("--structured", action="store_true",
+                       help="hold Google, ECS and camel-case JSON with unique IDs")
+    group.add_argument("--services", type=int, metavar="LAYOUTS",
+                       help="hold JSON from a different service in every file, each with this many key lists")
     group.add_argument("--plain", action="store_true",
                        help="hold identical plain lines and short or long lines with changing counters")
     group.add_argument("--dev", action="store_true", help="hold the same records with dev ConfigMap rules")
@@ -187,6 +224,10 @@ if __name__ == "__main__":
         shapes = ("plain", "counter", "long-counter")
     elif args.vary_raw_json:
         shapes = ("vary-raw-json",)
+    elif args.structured:
+        shapes = tuple(STRUCTURED)
+    elif args.services:
+        shapes = ("services",)
     elif args.dev or args.dev_fanout:
         shapes = ("dev-fanout" if args.dev_fanout else "dev",)
     elif args.spring_fanout:
@@ -197,4 +238,4 @@ if __name__ == "__main__":
     for name in shapes:
         for _ in range(args.rounds):
             for path in args.binaries:
-                measure(path, name, args.files, args.lines, loggen)
+                measure(path, name, args.files, args.lines, loggen, args.services)

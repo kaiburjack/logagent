@@ -28,6 +28,7 @@ telemetry: { listen: 127.0.0.1:$((PORT + 10)), log_level: warn }
 YAML
 python3 scripts/gcp-stub.py $PORT $R/cert.pem $R/key.pem >/dev/null 2>&1 & STUB=$!
 sleep 1
+[ -z "${SERVE:-}" ] || { : > $R/ready; wait $STUB; exit; }
 $PROF $BIN -c $R/config.yaml -p $R/positions >/dev/null 2>$R/err & PID=$!
 want=$((N * LINES)); waited=0
 while [ $waited -lt 600 ]; do
@@ -37,4 +38,5 @@ HWM=$(awk '/^VmHWM/{print $2}' /proc/$PID/status)
 sleep $REST
 RSS=$(awk '/^VmRSS/{print $2}' /proc/$PID/status); ANON=$(awk '/^RssAnon/{print $2}' /proc/$PID/status); FILE=$(awk '/^RssFile/{print $2}' /proc/$PID/status)
 echo "sent $got of $want in ${waited}s: peak ${HWM} kB, at rest ${RSS} kB (anon ${ANON}, file ${FILE})"
+[ -z "${AT_REST:-}" ] || PID=$PID sh -c "$AT_REST"
 kill $PID; wait $PID 2>/dev/null; kill $STUB
