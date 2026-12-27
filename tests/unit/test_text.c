@@ -3695,6 +3695,33 @@ static void test_postgres_detail_pid(void)
     CHECK(!text_postgres_continuation(pool, strlen(pool), cntx, strlen(cntx)));
 }
 
+static void test_postgres_longest_prefix(void)
+{
+    static const char *const STAMPS[] = {
+        "2026-09-07 11:03:55 ",
+        "2026-09-07 11:03:55.845 UTC",
+        "2026-09-07 11:03:55.123456789 +01:00",
+        "2026-09-07 11:03:55.123456789 ABCDEF",
+    };
+    static constexpr size_t LAST_COLON = 384 + 11;
+    for (size_t i = 0; i < _Countof(STAMPS); i++) {
+        size_t stamp = strlen(STAMPS[i]);
+        size_t zone  = i == 0 ? stamp - 1 : stamp;
+        for (size_t past = 0; past < 2; past++) {
+            size_t colon = zone + LAST_COLON + past;
+            char   line[512];
+            memset(line, '.', sizeof(line));
+            memcpy(line, STAMPS[i], stamp);
+            line[zone] = ' ';
+            memcpy(line + colon - 3, "LOG:  x", 7);
+            bool part = true;
+            CHECK(text_postgres_head(line, colon + 4, &part) == (past == 0));
+            CHECK(part == (past != 0));
+            CHECK(text_postgres_head(line, sizeof(line), &part) == (past == 0));
+        }
+    }
+}
+
 static void test_nginx_access_probe(void)
 {
     const char *acc = "10.0.0.1 - - [18/Dec/2026:14:31:07 +0000] \"GET /ok HTTP/1.1\" 200 1";
@@ -4024,6 +4051,7 @@ void suite_text(void)
     test_run("text/pgpool-console", test_pgpool_console);
     test_run("text/postgres-joined-parts", test_postgres_joined_parts);
     test_run("text/postgres-detail-pid", test_postgres_detail_pid);
+    test_run("text/postgres-longest-prefix", test_postgres_longest_prefix);
     test_run("text/postgres-auto-detected", test_postgres_auto_detected);
     test_run("text/postgres-reads-within-the-line", test_postgres_reads_within_the_line);
     test_run("text/varnish-console", test_varnish_console);

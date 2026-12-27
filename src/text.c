@@ -700,7 +700,7 @@ static bool parse_go_std_line(arena *scratch, const json_parse_config *cfg, cons
                               size_t len, parsed_line *out)
 {
     size_t d = skip_byte(line, 0, len, ' ');
-    if (len - d < 11 || !is_digit(line[d]))
+    if (len - d < 11 || !is_digit(line[d]) || line[d + 4] != '/')
         return false;
     size_t de = find_byte(line, d, len, ' ');
     size_t c  = skip_byte(line, de, len, ' ');
@@ -1153,6 +1153,18 @@ bool text_nginx_access(const char *line, size_t len)
            parse_nginx_access(nullptr, nullptr, line, len, nullptr);
 }
 
+static const char *ngx_client(const char *s, size_t len)
+{
+    static const char CLIENT[] = ", client: ";
+    for (size_t i = 0; len - i >= sizeof(CLIENT) - 1; i++) {
+        const char *comma = mem_find(s + i, ',', len - i - (sizeof(CLIENT) - 2));
+        if (!comma || memcmp(comma, CLIENT, sizeof(CLIENT) - 1) == 0)
+            return comma;
+        i = (size_t)(comma - s);
+    }
+    return nullptr;
+}
+
 static bool parse_nginx_error(arena *scratch, const json_parse_config *cfg, const char *line,
                               size_t len, parsed_line *out)
 {
@@ -1188,14 +1200,12 @@ static bool parse_nginx_error(arena *scratch, const json_parse_config *cfg, cons
         size_t      len;
     } TAIL[] = { { "client", 6 },   { "server", 6 }, { "request", 7 },
                  { "upstream", 8 }, { "host", 4 },   { "referrer", 8 } };
-    static const char CLIENT[] = ", client: ";
-    const char       *ctx      = memmem(line + i, len - i, CLIENT, sizeof(CLIENT) - 1);
-    size_t full = len;
+    const char *ctx  = ngx_client(line + i, len - i);
+    size_t      full = len;
     if (ctx) {
         size_t head = i + first_line(line + i, len - i);
         len = head < full ? head : without_cr(line, head);
-        if (ctx >= line + len ||
-            memmem(ctx + 1, (size_t)(line + len - ctx - 1), CLIENT, sizeof(CLIENT) - 1))
+        if (ctx >= line + len || ngx_client(ctx + 1, (size_t)(line + len - ctx - 1)))
             ctx = nullptr;
     }
     size_t next = 0;
@@ -1998,12 +2008,10 @@ static bool haproxy_traffic(arena *scratch, const json_parse_config *cfg, const 
     size_t cstop      = len - i > 64 ? i + 64 : len;
     i                 = find_byte(line, i, cstop, ' ');
     size_t client_len = i - client;
-    if (client_len < 4 || i >= len || line[i] != ' ' ||
+    if (client_len < 4 || len - i < 2 || line[i] != ' ' || line[i + 1] != '[' ||
         !mem_find(line + client, ':', client_len))
         return false;
     i++;
-    if (i >= len || line[i] != '[')
-        return false;
     const char *close = mem_find(line + i, ']', len - i);
     if (!close || !haproxy_clock(line + i + 1, (size_t)(close - (line + i + 1))))
         return false;
@@ -2500,10 +2508,14 @@ typedef struct {
 } pg_head;
 
 static constexpr size_t PG_PREFIX_MAX = 384;
+static constexpr size_t PG_CLOCK_END  = sizeof("NNNN-NN-NN NN:NN:NN") - 1;
+static constexpr size_t PG_HEAD_MIN   = 26;
+static constexpr size_t PG_STAMP_MAX  = PG_CLOCK_END + sizeof(".123456789 +01:00") - 1;
+static constexpr size_t PG_HEAD_MAX   = PG_STAMP_MAX + PG_PREFIX_MAX + 12;
 
 static bool pg_stamp(const char *line, size_t len, size_t *end, bool *has_ts, uint64_t *ts_ns)
 {
-    if (len < 26 || line[10] != ' ' || !shaped(line, "NNNN-NN-NN NN:NN:NN"))
+    if (len < PG_HEAD_MIN || line[10] != ' ' || !shaped(line, "NNNN-NN-NN NN:NN:NN"))
         return false;
     int year = two(line) * 100 + two(line + 2), mon = two(line + 5), day = two(line + 8);
     if (mon < 1 || mon > 12 || day < 1 || day > days_in_month(year, mon) || !clock_ok(line + 11))
@@ -2512,7 +2524,7 @@ static bool pg_stamp(const char *line, size_t len, size_t *end, bool *has_ts, ui
     if (ss == 60)
         ss = 59;
 
-    size_t   i    = 19;
+    size_t   i    = PG_CLOCK_END;
     uint32_t frac = 0;
     if (line[i] == '.') {
         static const uint32_t SCALE[9] = { 100000000u, 10000000u, 1000000u, 100000u, 10000u,
@@ -2586,39 +2598,44 @@ static bool pg_stamp(const char *line, size_t len, size_t *end, bool *has_ts, ui
     return true;
 }
 
+static size_t pg_tag_end(const char *line, size_t i, size_t stop)
+{
+    for (; i < stop; i++) {
+        const char *colon = mem_find(line + i, ':', stop - i);
+        if (!colon)
+            return stop;
+        i = (size_t)(colon - line);
+        if (colon[1] == ' ' && colon[2] == ' ')
+            return i;
+    }
+    return stop;
+}
+
 static bool pg_head_parse(const char *line, size_t len, pg_head *h)
 {
+    if (len < PG_HEAD_MIN || line[4] != '-' || line[10] != ' ')
+        return false;
+    size_t stop = len - 2 < PG_HEAD_MAX ? len - 2 : PG_HEAD_MAX;
+    size_t at   = pg_tag_end(line, PG_CLOCK_END, stop);
     size_t from;
-    if (!pg_stamp(line, len, &from, &h->has_ts, &h->ts_ns))
+    if (at == stop || !pg_stamp(line, len, &from, &h->has_ts, &h->ts_ns))
         return false;
     h->prefix = from;
 
-    size_t stop = len;
-    if (len - from > PG_PREFIX_MAX + 12)
+    if (stop > from + PG_PREFIX_MAX + 12)
         stop = from + PG_PREFIX_MAX + 12;
-    const char *nl = mem_find(line + from, '\n', stop - from);
-    if (nl)
-        stop = (size_t)(nl - line);
-
-    for (size_t i = from; i < stop;) {
-        const char *c = mem_find(line + i, ':', stop - i);
-        if (!c)
-            return false;
-        size_t at = (size_t)(c - line);
-        if (at + 3 <= len && line[at + 1] == ' ' && line[at + 2] == ' ') {
-            size_t w = at;
-            while (w > from && line[w - 1] >= 'A' && line[w - 1] <= 'Z')
-                w--;
-            const level_word *t = LEVEL_IN(PG_TAGS, line + w, at - w, 0);
-            if (t) {
-                h->tag     = w;
-                h->tag_len = at - w;
-                h->msg     = at + 3;
-                h->sev     = t->sev;
-                return true;
-            }
+    for (; at < stop; at = pg_tag_end(line, at + 1, stop)) {
+        size_t w = at;
+        while (w > from && line[w - 1] >= 'A' && line[w - 1] <= 'Z')
+            w--;
+        const level_word *t = LEVEL_IN(PG_TAGS, line + w, at - w, 0);
+        if (t) {
+            h->tag     = w;
+            h->tag_len = at - w;
+            h->msg     = at + 3;
+            h->sev     = t->sev;
+            return !mem_find(line + from, '\n', at - from);
         }
-        i = at + 1;
     }
     return false;
 }
