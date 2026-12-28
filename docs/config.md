@@ -2615,6 +2615,7 @@ A pair is not always written tightly, and a key is not always a bare word. These
 | `"key" : "value"`, `key = value` | blanks around the separator: Jackson's pretty printer, INI, TOML, HCL. A tab may be written as `\t` |
 | `"key"=>"value"`, `:key => 'value'` | a rocket: Ruby, PHP, Elixir |
 | `'key': 'value'` | apostrophes around the key: Python's `dict` repr |
+| `` `key` = 'value' `` | backticks around the key: MySQL's statements |
 | `user[key]=value`, `{"user[key]":"value"}` | a form body's brackets: Rails, PHP; also as a JSON key, and as a lifted field's name |
 | `\nKEY=value`, `\t"key":"value"` | an escape's letter against the key, in serialised text |
 | `\u0026key=value` | a `\uXXXX` or `\xXX` escape before the key. Go's encoder writes `&`, `<` and `>` so, and a query string in a JSON line has its pairs behind `\u0026` |

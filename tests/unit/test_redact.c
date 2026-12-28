@@ -1118,6 +1118,11 @@ static void test_where_a_key_begins_and_ends(void)
     CHECK_MASKED(&r, "\\nDB_PASSWORD=hunter2\\nPATH=/bin", "\\nDB_PASSWORD=[REDACTED]\\nPATH=/bin", 1);
     CHECK_MASKED(&r, "{'user': 'bob', 'password': 'hunter2'}",
                  "{'user': 'bob', 'password': '[REDACTED]'}", 1);
+    CHECK_MASKED(&r, "update `users` set `remember_token` = abc, `password`='hunter2' where `id` = 1",
+                 "update `users` set `remember_token` = [REDACTED], `password`='[REDACTED]' where `id` = 1", 2);
+    CHECK_MASKED(&r, "{\"sql\":\"set \\u0060password\\u0060 = \\u0027x\\u0027 where \\u0060id\\u0060 = 1\"}",
+                 "{\"sql\":\"set \\u0060password\\u0060 = \\u0027[REDACTED]\\u0027 where \\u0060id\\u0060 = 1\"}", 1);
+    CHECK_MASKED(&r, "the `token` is wrong, `password", "the `token` is wrong, `password", 0);
     CHECK_MASKED(&r, "x\\t\"password\":\"hunter2\"", "x\\t\"password\":\"[REDACTED]\"", 1);
     CHECK_MASKED(&r, "user[password]=hunter2&user[name]=bob",
                  "user[password]=[REDACTED]&user[name]=bob", 1);

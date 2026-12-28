@@ -1475,7 +1475,7 @@ static size_t key_closed(const char *s, size_t len, size_t k0, size_t j)
         return j + 1 + (quote_sign(q) ? q.width : 0);
     }
     sign q = sign_at(s, len, j);
-    if (!quote_sign(q) || (q.c == '"' && q.width == q.run + 1) || q.width > k0 ||
+    if ((!quote_sign(q) && q.c != '`') || (q.c == '"' && q.width == q.run + 1) || q.width > k0 ||
         memcmp(s + k0 - q.width, s + j, q.width) != 0)
         return j;
     return j + q.width;
@@ -1767,7 +1767,7 @@ static inline bool word_may_be_key(const char *s, size_t len, size_t i, size_t j
     if (n == ' ' || n == '\t') {
         if (j + 1 == len || (class_of(s[j + 1]) & C_WORD))
             return false;
-    } else if (n != '\'' && n != ']' && n != '\\' && n != '\x1b') {
+    } else if (n != '\'' && n != '`' && n != ']' && n != '\\' && n != '\x1b') {
         return false;
     }
     return key_closed(s, len, i, j) != j ||
