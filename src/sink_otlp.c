@@ -983,7 +983,7 @@ static void otlp_grpc_done(void *ud, const grpc_response *r)
 
     if (r->ok && grpc_code_is_auth(r->code)) {
         credentials_refused(os, why);
-        netsink_retry(&os->ns, now, r->retry_after_ms, why, os->ns.rec_count);
+        netsink_retry(&os->ns, now, netsink_named_pause(r), why, os->ns.rec_count);
         return;
     }
 
@@ -991,12 +991,12 @@ static void otlp_grpc_done(void *ud, const grpc_response *r)
         request_too_large(os, why);
         return;
     }
-    if (r->ok && !otlp_grpc_retryable(r->code, r->retry_after_ms != 0)) {
+    if (r->ok && !otlp_grpc_retryable(r->code, r->retry_named)) {
         batch_refused(os, why);
         return;
     }
 
-    netsink_retry(&os->ns, now, r->retry_after_ms, why, os->ns.rec_count);
+    netsink_retry(&os->ns, now, netsink_named_pause(r), why, os->ns.rec_count);
 }
 
 static bool otlp_tick(sink *s, uint64_t now_ms)

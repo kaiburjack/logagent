@@ -1280,7 +1280,14 @@ there, and a lifted key cannot contain a dot, so it never reaches
 Retries never give up. While a batch is held, its queue fills, the pipeline refuses
 records and the tailer stops reading. Unread bytes stay in the kubelet's files, a
 buffer already sized and rotated. Dropping after some number of attempts would trade
-a bounded delay for unbounded loss. The sink honours `Retry-After`.
+a bounded delay for unbounded loss.
+
+The pause before a retry starts at about half a second and doubles with each failed
+attempt in a row, up to about 30 seconds. A destination can name the pause itself: with
+`Retry-After` and a number of seconds up to 3600, or over gRPC with `RetryInfo` or the
+trailer `grpc-retry-pushback-ms`, of which the agent keeps an hour at most. A pause
+named over gRPC that is shorter than half a second, zero, negative or missing is not
+kept: the agent's own applies.
 
 Every sink logs a warning on the first failed attempt and every tenth after it, with
 the reason: the status, the connection error, or for a redirect the server's
@@ -2030,7 +2037,7 @@ holds the batch for a retry. A response about the entries gives it up:
 **A request refused as too large is halved, not dropped.** The sink stays well under the API's ten
 megabytes, so a size refusal comes from something on the way, such as an egress proxy or a
 gateway. Over REST it is a `413`. Over gRPC it is a proxy's HTTP `413`, which reads as `UNKNOWN`,
-or a server's `RESOURCE_EXHAUSTED` with a message about size and no retry delay.
+or a server's `RESOURCE_EXHAUSTED` with a message about size and no `RetryInfo`.
 
 A request of several entries is sent again at once as requests of half the entries and half the
 bytes, and the byte limit is kept. Requests accepted without such a refusal raise it again, one
@@ -2278,7 +2285,9 @@ receiver sends it, but a proxy does when the request came too slowly, and none o
 receiver. Over gRPC a proxy's `408` reads as `UNAVAILABLE`.
 
 Over gRPC, `CANCELLED`, `DEADLINE_EXCEEDED`, `ABORTED`, `OUT_OF_RANGE`, `UNAVAILABLE` and
-`DATA_LOSS` are retryable, and `RESOURCE_EXHAUSTED` only when the server attached a retry delay.
+`DATA_LOSS` are retryable. `RESOURCE_EXHAUSTED` is retryable only when the server says that a retry
+can succeed: with `RetryInfo`, whatever [delay](#what-happens-when-a-push-fails) it holds, or with
+the trailer `grpc-retry-pushback-ms`, unless that is negative, which means that it cannot.
 This set differs from the Cloud Logging sink's on purpose: the two APIs disagree about several
 codes. A call with no `grpc-status` at all is not a refusal. Something on the way ended it, so the
 batch is held and sent again.
@@ -2296,7 +2305,7 @@ pod and container.
 
 **A request refused as too large is halved, not dropped.** An ingress taking one megabyte in front
 of a collector taking four responds `413`. A gRPC server responds `RESOURCE_EXHAUSTED` with a
-message about size and no retry delay. Several records are sent again in requests of half the
+message about size and no `RetryInfo`. Several records are sent again in requests of half the
 size, in the order taken and ahead of anything read since. The smaller size holds until requests
 are accepted without such a refusal. Then it doubles every five seconds, back to the start. A
 record refused on its own is dropped under `reason="too_large"`.

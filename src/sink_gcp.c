@@ -1985,7 +1985,7 @@ static void grpc_done(void *ud, const grpc_response *r)
     }
 
     char reason[384];
-    netsink_retry(&gs->ns, now, r->retry_after_ms,
+    netsink_retry(&gs->ns, now, netsink_named_pause(r),
                   grpc_response_reason(r, reason, sizeof(reason)), gs->enc_count);
 }
 

@@ -399,6 +399,7 @@ bool netsink_web_page(netsink *ns, uint64_t now_ms, const http_response *r, uint
 void netsink_unverified(netsink *ns, const http_response *r, uint32_t count);
 #endif
 #ifdef LOGAGENT_GRPC_H
+uint64_t netsink_named_pause(const grpc_response *r);
 void netsink_call(netsink *ns, const char *method, const char *bearer, const char *msg,
                   size_t len, grpc_done_fn done);
 #endif

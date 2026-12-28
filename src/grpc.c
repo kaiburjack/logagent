@@ -81,7 +81,7 @@ bool grpc_response_too_large(const grpc_response *r)
         return false;
     if (r->http_status == 413)
         return true;
-    if (r->code != GRPC_RESOURCE_EXHAUSTED || r->retry_after_ms || !r->message)
+    if (r->code != GRPC_RESOURCE_EXHAUSTED || r->retry_named || !r->message)
         return false;
     return strstr(r->message, "larger than max") != nullptr ||
            strstr(r->message, "exceeds maximum") != nullptr ||
@@ -213,50 +213,54 @@ static bool type_url_is(const void *p, size_t n, const char *suffix)
     return n >= w && memcmp((const char *)p + n - w, suffix, w) == 0;
 }
 
-static uint64_t retry_info_ms(const void *details, size_t len)
+static uint64_t duration_ms(const pb_field *duration)
 {
+    int64_t   secs = 0, nanos = 0;
+    pb_reader r;
+    pb_field  f;
+    pb_read_init(&r, duration->data, duration->len);
+    while (pb_read(&r, &f)) {
+        if (f.wire != PB_WIRE_VARINT)
+            continue;
+        if (f.field == PB_DURATION_SECONDS)
+            secs = (int64_t)f.varint;
+        else if (f.field == PB_DURATION_NANOS)
+            nanos = (int64_t)f.varint;
+    }
+    if (secs < 0 || nanos < 0 || nanos > 999999999)
+        return 0;
+    if ((uint64_t)secs >= GRPC_PUSHBACK_MAX_MS / 1000)
+        return GRPC_PUSHBACK_MAX_MS;
+    return (uint64_t)secs * 1000 + (uint64_t)nanos / 1000000;
+}
+
+static bool retry_info(const void *details, size_t len, uint64_t *delay_ms)
+{
+    bool      found = false;
     pb_reader st;
     pb_field  f;
     pb_read_init(&st, details, len);
-    while (pb_read(&st, &f)) {
+    while (!found && pb_read(&st, &f)) {
         if (f.field != PB_STATUS_DETAILS || f.wire != PB_WIRE_LEN)
             continue;
 
         pb_reader any;
         pb_field  af;
-        bool      is_retry = false;
         pb_read_init(&any, f.data, f.len);
         while (pb_read(&any, &af)) {
             if (af.field == PB_ANY_TYPE_URL && af.wire == PB_WIRE_LEN) {
-                is_retry = type_url_is(af.data, af.len, "/google.rpc.RetryInfo");
-            } else if (af.field == PB_ANY_VALUE && af.wire == PB_WIRE_LEN && is_retry) {
+                found = type_url_is(af.data, af.len, "/google.rpc.RetryInfo");
+            } else if (af.field == PB_ANY_VALUE && af.wire == PB_WIRE_LEN && found) {
                 pb_reader ri;
                 pb_field  rf;
                 pb_read_init(&ri, af.data, af.len);
-                while (pb_read(&ri, &rf)) {
-                    if (rf.field != PB_RETRYINFO_DELAY || rf.wire != PB_WIRE_LEN)
-                        continue;
-                    uint64_t  secs = 0, nanos = 0;
-                    pb_reader du;
-                    pb_field  df;
-                    pb_read_init(&du, rf.data, rf.len);
-                    while (pb_read(&du, &df)) {
-                        if (df.wire != PB_WIRE_VARINT)
-                            continue;
-                        if (df.field == PB_DURATION_SECONDS)
-                            secs = df.varint;
-                        else if (df.field == PB_DURATION_NANOS)
-                            nanos = df.varint;
-                    }
-                    if (secs >= GRPC_PUSHBACK_MAX_MS / 1000 || nanos > 999999999u)
-                        return GRPC_PUSHBACK_MAX_MS;
-                    uint64_t ms = secs * 1000 + nanos / 1000000;
-                    return ms ? ms : 1;
-                }
+                while (pb_read(&ri, &rf))
+                    if (rf.field == PB_RETRYINFO_DELAY && rf.wire == PB_WIRE_LEN)
+                        *delay_ms = duration_ms(&rf);
             }
         }
     }
-    return 0;
+    return found;
 }
 
 static void percent_decode(char *dst, size_t cap, const char *src)
@@ -344,8 +348,10 @@ static void answer(grpc_client *gc, grpc_response *r)
             }
             ms = ms * 10 + (uint64_t)(*p - '0');
         }
-        if (ok)
+        if (ok) {
+            r->retry_named    = true;
             r->retry_after_ms = ms > GRPC_PUSHBACK_MAX_MS ? GRPC_PUSHBACK_MAX_MS : ms;
+        }
     }
 
     if (details && details[0]) {
@@ -358,8 +364,12 @@ static void answer(grpc_client *gc, grpc_response *r)
             gc->details_len = (size_t)n;
             r->details      = gc->details;
             r->details_len  = gc->details_len;
-            if (r->retry_after_ms == 0)
-                r->retry_after_ms = retry_info_ms(r->details, r->details_len);
+            uint64_t ms = 0;
+            if (retry_info(r->details, r->details_len, &ms)) {
+                r->retry_named = true;
+                if (r->retry_after_ms == 0)
+                    r->retry_after_ms = ms;
+            }
         } else {
             r->details_lost = true;
             log_debug("grpc: could not keep grpc-status-details-bin (%zu bytes)", text);

@@ -2,6 +2,7 @@
 
 #include "grpc.h"
 #include "proto.h"
+#include "sink.h"
 #include "suites.h"
 #include "test.h"
 
@@ -589,7 +590,7 @@ static void test_grpc_response_too_large(void)
         r = (grpc_response){ .ok = true, .http_status = 200, .code = GRPC_RESOURCE_EXHAUSTED,
                              .message = SIZE[i] };
         CHECK(grpc_response_too_large(&r));
-        r.retry_after_ms = 1000;
+        r.retry_named = true;
         CHECK(!grpc_response_too_large(&r));
         r = (grpc_response){ .ok = true, .http_status = 200, .code = GRPC_INVALID_ARGUMENT,
                              .message = SIZE[i] };
@@ -603,6 +604,17 @@ static void test_grpc_response_too_large(void)
     CHECK(!grpc_response_too_large(&r));
     r = (grpc_response){ .ok = false, .http_status = 413, .error = "no response" };
     CHECK(!grpc_response_too_large(&r));
+}
+
+static void test_a_named_pause_is_not_shorter_than_the_first_of_its_own(void)
+{
+    static const uint64_t PAUSES[][2] = {
+        { 0, 0 }, { 499, 0 }, { 500, 500 }, { 3600000, 3600000 }
+    };
+    for (size_t i = 0; i < _Countof(PAUSES); i++) {
+        grpc_response r = { .retry_after_ms = PAUSES[i][0] };
+        CHECK_U64(netsink_named_pause(&r), PAUSES[i][1]);
+    }
 }
 
 static void test_grpc_status(void)
@@ -625,6 +637,8 @@ void suite_proto(void)
     test_run("proto/grpc-codes-to-send-again", test_grpc_codes_to_send_again);
     test_run("proto/grpc-status", test_grpc_status);
     test_run("proto/grpc-response-too-large", test_grpc_response_too_large);
+    test_run("proto/a-named-pause-is-not-shorter-than-the-first-of-its-own",
+             test_a_named_pause_is_not_shorter_than_the_first_of_its_own);
     test_run("proto/field-number-ceiling", test_field_number_ceiling);
     test_run("proto/varint", test_varint);
     test_run("proto/scalar-fields", test_scalar_fields);

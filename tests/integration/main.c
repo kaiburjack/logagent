@@ -32490,6 +32490,43 @@ out:
     env_done(&e);
 }
 
+typedef struct {
+    const char *what;
+    bool        given;
+    int64_t     seconds;
+    int32_t     nanos;
+} named_delay;
+
+static void refuse_with_retry_info(it_stub *s, int code, const named_delay *d)
+{
+    buf    b = BUF_INIT;
+    size_t any, info, delay;
+    pb_int32(&b, 1, code);
+    pb_string(&b, 2, "slow down");
+    pb_begin(&b, 3, &any);
+    pb_string(&b, 1, "type.googleapis.com/google.rpc.ErrorInfo");
+    pb_string(&b, 2, "\x0a\x02\x08\x07");
+    pb_end(&b, any);
+    pb_begin(&b, 3, &any);
+    pb_string(&b, 1, "type.googleapis.com/google.rpc.RetryInfo");
+    if (d->given) {
+        pb_begin(&b, 2, &info);
+        pb_begin(&b, 1, &delay);
+        pb_int64(&b, 1, d->seconds);
+        pb_int32(&b, 2, d->nanos);
+        pb_end(&b, delay);
+        pb_int32(&b, 1, 7);
+        pb_string(&b, 2, "\x08\x07");
+        pb_end(&b, info);
+    }
+    pb_end(&b, any);
+    pb_begin(&b, 3, &any);
+    pb_string(&b, 1, "type.googleapis.com/google.rpc.DebugInfo");
+    pb_end(&b, any);
+    it_stub_grpc_reply(s, code, b.p, b.len);
+    buf_free(&b);
+}
+
 static void scenario_grpc_retry_info_is_a_delay(void)
 {
     env e;
@@ -32498,31 +32535,32 @@ static void scenario_grpc_retry_info_is_a_delay(void)
     if (!grpc_env_start(&g, &e))
         goto out;
 
-    buf detail = BUF_INIT;
-    pb_int32(&detail, 1, GRPC_RESOURCE_EXHAUSTED);
-    pb_string(&detail, 2, "slow down");
-    size_t any;
-    pb_begin(&detail, 3, &any);
-    pb_string(&detail, 1, "type.googleapis.com/google.rpc.RetryInfo");
-    size_t val;
-    pb_begin(&detail, 2, &val);
-    size_t dur;
-    pb_begin(&detail, 1, &dur);
-    pb_int32(&detail, 1, 5);
-    pb_int32(&detail, 2, 500000000);
-    pb_end(&detail, dur);
-    pb_end(&detail, val);
-    pb_end(&detail, any);
-    it_stub_grpc_reply(&g.stub, GRPC_RESOURCE_EXHAUSTED, detail.p, detail.len);
-
-    char        msg[64];
-    size_t      n   = grpc_test_message(msg, sizeof(msg), "too many");
-    grpc_result res = { 0 };
-    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res));
-    CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
-    CHECK(res.ok);
-    CHECK_U64(res.code, GRPC_RESOURCE_EXHAUSTED);
-    CHECK_U64(res.retry_after_ms, 5500);
+    static const struct {
+        named_delay named;
+        uint64_t    want;
+    } CASES[] = {
+        { { "5.5 s", true, 5, 500000000 }, 5500 },
+        { { "10^11 s", true, 100000000000, 0 }, 3600u * 1000u },
+        { { "zero", true, 0, 0 }, 0 },
+        { { "0.4 ms", true, 0, 400000 }, 0 },
+        { { "-1 ms", true, 0, -1000000 }, 0 },
+        { { "-5 s", true, -5, 0 }, 0 },
+        { { "1 s and as many nanoseconds", true, 1, 1000000000 }, 0 },
+        { { "none", false, 0, 0 }, 0 },
+    };
+    char   msg[64];
+    size_t n = grpc_test_message(msg, sizeof(msg), "too many");
+    for (size_t i = 0; i < _Countof(CASES); i++) {
+        refuse_with_retry_info(&g.stub, GRPC_RESOURCE_EXHAUSTED, &CASES[i].named);
+        grpc_result res = { 0 };
+        CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res));
+        CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
+        CHECK(res.ok);
+        CHECK_U64(res.code, GRPC_RESOURCE_EXHAUSTED);
+        if (res.retry_after_ms != CASES[i].want)
+            test_failf(__FILE__, __LINE__, "a delay of %s is read as %llu ms", CASES[i].named.what,
+                       (unsigned long long)res.retry_after_ms);
+    }
 
     it_stub_grpc_reply(&g.stub, GRPC_RESOURCE_EXHAUSTED, nullptr, 0);
     grpc_result bare = { 0 };
@@ -32531,9 +32569,93 @@ static void scenario_grpc_retry_info_is_a_delay(void)
     CHECK(bare.ok);
     CHECK_U64(bare.retry_after_ms, 0);
 
-    buf_free(&detail);
+    refuse_with_retry_info(&g.stub, GRPC_RESOURCE_EXHAUSTED, &CASES[0].named);
+    it_stub_grpc_pushback(&g.stub, "700");
+    grpc_result both = { 0 };
+    CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &both));
+    CHECK(grpc_pump(g.loop, g.gc, &both, 8000));
+    CHECK(both.ok);
+    CHECK_U64(both.retry_after_ms, 700);
+
     grpc_env_stop(&g);
 out:
+    env_done(&e);
+}
+
+static void a_short_named_delay_is_no_hurry(env *e, it_stub *api, const char *sink)
+{
+    static const struct {
+        int         code;
+        named_delay named;
+    } SHORT[] = {
+        { GRPC_RESOURCE_EXHAUSTED, { "no delay", false, 0, 0 } },
+        { GRPC_RESOURCE_EXHAUSTED, { "zero", true, 0, 0 } },
+        { GRPC_RESOURCE_EXHAUSTED, { "a millisecond", true, 0, 1000000 } },
+        { GRPC_RESOURCE_EXHAUSTED, { "less than nothing", true, 0, -1000000 } },
+        { GRPC_UNAUTHENTICATED, { "a millisecond with a new credential", true, 0, 1000000 } },
+    };
+
+    char sent[96], dropped[96];
+    snprintf(sent, sizeof(sent), "logagent_sink_sent_total{sink=\"%s\"}", sink);
+    snprintf(dropped, sizeof(dropped), "logagent_sink_dropped_total{sink=\"%s\"}", sink);
+    char *log = it_make_container_dir(e->root, "prod", "api-0", UID_A, "app", "0.log");
+    env_start_config(e);
+
+    unsigned long long lines = 0;
+    for (size_t i = 0; i < _Countof(SHORT); i++) {
+        unsigned before = it_stub_requests(api);
+        refuse_with_retry_info(api, SHORT[i].code, &SHORT[i].named);
+        write_lines_at_once(log, 3, "told to come back later");
+        bool again = it_stub_wait_requests(api, before + 2, 5000);
+        it_sleep_ms(500);
+        unsigned asked = it_stub_requests(api) - before;
+        if (!again || asked > 3)
+            test_failf(__FILE__, __LINE__, "%s, told to wait %s: asked %u time(s)", sink,
+                       SHORT[i].named.what, asked);
+        it_stub_grpc_reply(api, 0, nullptr, 0);
+        CHECK(it_wait_metric(e->port, sent, lines += 3, 15000));
+    }
+
+    unsigned before = it_stub_requests(api);
+    it_stub_grpc_reply(api, GRPC_RESOURCE_EXHAUSTED, nullptr, 0);
+    it_stub_grpc_pushback(api, "1200");
+    write_lines_at_once(log, 3, "told to come back in a second and a bit");
+    CHECK(it_stub_wait_requests(api, before + 1, 5000));
+    it_sleep_ms(900);
+    CHECK_U64(it_stub_requests(api), before + 1);
+    it_stub_grpc_reply(api, 0, nullptr, 0);
+    CHECK(it_wait_metric(e->port, sent, lines + 3, 15000));
+    CHECK_U64(metric_now(e->port, dropped), 0);
+
+    env_stop(e);
+    free(log);
+}
+
+static void scenario_otlp_grpc_a_short_named_delay_is_no_hurry(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
+    otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n    compression: none\n");
+    a_short_named_delay_is_no_hurry(&e, &stub, "otlp");
+    it_stub_stop(&stub);
+    env_done(&e);
+}
+
+static void scenario_grpc_gcp_a_short_named_delay_is_no_hurry(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+    grpc_gcp_config(&e, &gg, "");
+    a_short_named_delay_is_no_hurry(&e, &gg.api, "gcp");
+    grpc_gcp_stop(&gg);
     env_done(&e);
 }
 
@@ -35372,6 +35494,10 @@ int main(int argc, char **argv)
     test_run("grpc http status is translated", scenario_grpc_http_status_is_translated);
     test_run("grpc reset is not a verdict", scenario_grpc_reset_is_not_a_verdict);
     test_run("grpc RetryInfo is a delay", scenario_grpc_retry_info_is_a_delay);
+    test_run("otlp over grpc: a short named delay is no hurry",
+             scenario_otlp_grpc_a_short_named_delay_is_no_hurry);
+    test_run("cloud logging over grpc: a short named delay is no hurry",
+             scenario_grpc_gcp_a_short_named_delay_is_no_hurry);
     test_run("grpc pushback is capped", scenario_grpc_pushback_is_capped);
     test_run("grpc refused stream is survived", scenario_grpc_refused_stream_is_survived);
     test_run("grpc a stream ended unanswered is no verdict",

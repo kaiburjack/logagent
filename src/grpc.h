@@ -56,6 +56,7 @@ typedef struct {
     size_t      details_len;
     bool        details_lost;
 
+    bool     retry_named;
     uint64_t retry_after_ms;
 
     const char *error;

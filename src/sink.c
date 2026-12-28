@@ -866,6 +866,11 @@ void netsink_unverified(netsink *ns, const http_response *r, uint32_t count)
 static constexpr uint32_t NETSINK_COMPLAIN_EVERY = 10;
 static constexpr uint64_t NETSINK_BACKOFF_BASE_MS = 500;
 
+uint64_t netsink_named_pause(const grpc_response *r)
+{
+    return r->retry_after_ms < NETSINK_BACKOFF_BASE_MS ? 0 : r->retry_after_ms;
+}
+
 void netsink_retry(netsink *ns, uint64_t now_ms, uint64_t retry_after_ms, const char *why,
                    uint32_t count)
 {
