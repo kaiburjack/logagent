@@ -138,12 +138,20 @@ typedef struct {
     log_field      fields[PARSE_MAX_FIELDS];
 } parsed_line;
 
-static inline uint64_t key_bloom_bit(const char *key, size_t key_len)
+static inline uint64_t key_ends_bit(char first, char last, size_t key_len)
 {
-    unsigned h = (unsigned)key_len * 31u + (unsigned)(unsigned char)key[0] * 7u +
-                 (unsigned)(unsigned char)key[key_len - 1];
+    unsigned h = (unsigned)key_len * 31u + (unsigned)(unsigned char)first * 7u +
+                 (unsigned)(unsigned char)last;
     return UINT64_C(1) << (h & 63u);
 }
+
+static inline uint64_t key_bloom_bit(const char *key, size_t key_len)
+{
+    return key_ends_bit(key[0], key[key_len - 1], key_len);
+}
+
+#define key_name_bit(name)                                                                   \
+    key_ends_bit(("" name)[0], ("" name)[sizeof(name) - 2], sizeof(name) - 1)
 
 static inline void parsed_line_reset(parsed_line *out)
 {

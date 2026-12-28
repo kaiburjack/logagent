@@ -212,7 +212,7 @@ static void put_field(parsed_line *out, const char *key, size_t key_len, bool pl
 #define add_named(scratch, out, cfg, name, val, val_len)                                     \
     add_field_bit((scratch), (out), (cfg), "" name, sizeof(name) - 1,                        \
                   record_name_is_plain("" name, sizeof(name) - 1), (val), (val_len),         \
-                  key_bloom_bit("" name, sizeof(name) - 1))
+                  key_name_bit(name))
 
 enum { KEY_ALNUM = 1, KEY_NONPLAIN = 2, KEY_UNDERSCORE = 4 };
 

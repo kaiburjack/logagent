@@ -77,6 +77,13 @@ static void setup(void)
     parse_config_defaults(&g_cfg);
 }
 
+static void test_filter_bit_of_a_written_name(void)
+{
+    CHECK_U64(key_name_bit("c"), key_bloom_bit("c", 1));
+    CHECK_U64(key_name_bit("db"), key_bloom_bit("db", 2));
+    CHECK_U64(key_name_bit("user_agent"), key_bloom_bit("user_agent", 10));
+}
+
 static void test_plain_line_untouched(void)
 {
     setup();
@@ -1735,6 +1742,7 @@ void suite_parse(void)
     test_run("parse/skipped-null-columns", test_skipped_null_columns);
     test_run("parse/json-position-limits", test_json_position_limits);
     test_run("parse/json-position-boundaries", test_json_position_boundaries);
+    test_run("parse/filter-bit-of-a-written-name", test_filter_bit_of_a_written_name);
     test_run("parse/plain-line", test_plain_line_untouched);
     test_run("parse/severity-from-fields", test_severity_from_fields);
     test_run("parse/not-an-object", test_not_an_object);
