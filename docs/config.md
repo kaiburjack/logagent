@@ -2641,6 +2641,16 @@ Also:
   `authorization=Token hunter2` the second word stays readable, because the next word of such a
   line is usually a pair of its own.
 
+**The password in a URL is a value of the key `password`.** With that key configured,
+`postgres://app:hunter2@db:5432/shop` becomes `postgres://app:[REDACTED]@db:5432/shop`, whatever
+the scheme is. The user, the host and everything after them stay readable. The password reaches
+from the first colon after the slashes to the last `@` before the host. It may hold a `/`, `?` or
+`#` that somebody forgot to write as `%2F`, `%3F` or `%23`, and an `@` as in `p@ss,w0rd!`. If one
+of those three signs, a quote or a bracket follows the `@` (`p@ss/word`), only the part before the
+`@` is masked, because the rest looks like a host and what follows it. Nothing but digits up to the
+end of the URL or the next `/`, `?`, `#`, `,`, `;` or `&` is a port, so `http://web:8080/a@b` is
+left alone.
+
 **A match hides nothing.** A masked value, and whatever is glued on after it, is scanned too. In
 `token=x_db_password: "y"`, a value is followed by another pair, and both values are masked. A
 credential glued into a key, or a key glued to the end of a credential, is each found.
@@ -2673,6 +2683,15 @@ its own boundary.
 - An allocation failure mid-rewrite replaces the whole value.
 
 Masking too much costs a reader a value. Masking too little costs a credential rotation.
+
+**These are not recognised**, unless a shape recognises the secret itself:
+
+- a token that is the user of a URL (`https://TOKEN@host`) or a part of its path;
+- the piece of a URL's password that an error message repeats: `invalid port ":hun" after host` of
+  Go;
+- a connection string that is not a URL: `app:hunter2@tcp(db:3306)/shop` of Go's MySQL driver,
+  `app/hunter2@db` of Oracle's drivers;
+- a URL written with percent signs throughout (`postgres%3A%2F%2Fapp%3Ahunter2%40db`).
 
 **Routing runs after redaction.** A `message:` glob or a `where:` expression sees what the sinks
 see, so a rule cannot match on a secret, and a rule that globbed for one stops matching. A redacted

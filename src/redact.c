@@ -158,6 +158,8 @@ static bool tail_is(const char *tok, size_t p, size_t tok_len, const char *key)
 
 enum { OPEN_KEY, OPEN_SCHEME, OPEN_EXACT };
 
+static constexpr unsigned URL_GROUP = 7;
+
 // NEON indexes 32 entries at once. Check the high nibble on the first
 // two bytes too, so digits rarely trigger full checks for short keys.
 // With 16-entry shuffles, check both nibbles at all four positions.
@@ -196,22 +198,31 @@ static unsigned commonness(unsigned char c)
     return 1;
 }
 
-// Sharing a group combines the allowed bytes independently at each
-// position. Reuse a group if at least three positions already match,
-// otherwise spread the windows across the seven full-width groups.
-static unsigned open_group(const redact_plan *pl, unsigned *turn, const unsigned char b[4])
+static unsigned open_group(const redact_plan *pl, unsigned *turn, unsigned groups,
+                           const unsigned char b[4])
 {
     unsigned one = 0, two = 0, three = 0;
     for (unsigned i = 0; i < 4; i++) {
-        unsigned hits = byte_groups(pl, i, b[i]) & 0x7fu;
+        unsigned hits = byte_groups(pl, i, b[i]) & ((1u << groups) - 1u);
         three |= two & hits;
         two |= one & hits;
         one |= hits;
     }
-    return three ? (unsigned)__builtin_ctz(three) : (*turn)++ % 7u;
+    return three ? (unsigned)__builtin_ctz(three) : (*turn)++ % groups;
 }
 
-static void open_add(redact_plan *pl, unsigned *turn, const char *lit, size_t n, unsigned how)
+static void open_rest(redact_plan *pl, size_t from, uint8_t bit)
+{
+    for (size_t k = from; k < _Countof(pl->open_lo); k++)
+        for (size_t j = 0; j < _Countof(pl->open_lo[k]); j++)
+            pl->open_lo[k][j] |= bit;
+    for (size_t k = from; k < _Countof(pl->open_hi); k++)
+        for (size_t j = 0; j < _Countof(pl->open_hi[k]); j++)
+            pl->open_hi[k][j] |= bit;
+}
+
+static void open_add(redact_plan *pl, unsigned *turn, unsigned groups, const char *lit, size_t n,
+                     unsigned how)
 {
     if (pl->open_count >= _Countof(pl->open)) {
         pl->unproven = true;
@@ -242,25 +253,50 @@ static void open_add(redact_plan *pl, unsigned *turn, const char *lit, size_t n,
     unsigned char b[4] = { 0 };
     for (size_t k = 0; k < m; k++)
         b[k] = (unsigned char)lit[at + k] | 0x20u;
-    unsigned group = m < 4 ? 7u : open_group(pl, turn, b);
+    unsigned group = m < 4 ? groups : open_group(pl, turn, groups, b);
     pl->group_open[group] |= 1u << id;
     // Positions are independent. Set both spellings of each separator
     // directly, and let every byte match beyond the end of a short key.
     uint8_t bit = (uint8_t)(1u << group);
+    unsigned char same[4] = { 0 };
     for (size_t k = 0; k < m; k++) {
         char c = lit[at + k];
         if (how == OPEN_KEY && (c == '-' || c == '_')) {
             open_byte(pl, k, bit, '-');
             open_byte(pl, k, bit, '_');
-        } else
+        } else {
             open_byte(pl, k, bit, b[k]);
+            same[k] = 0xff;
+        }
     }
-    for (size_t k = m; k < _Countof(pl->open_lo); k++)
-        for (size_t j = 0; j < _Countof(pl->open_lo[k]); j++)
-            pl->open_lo[k][j] |= bit;
-    for (size_t k = m; k < _Countof(pl->open_hi); k++)
-        for (size_t j = 0; j < _Countof(pl->open_hi[k]); j++)
-            pl->open_hi[k][j] |= bit;
+    memcpy(&pl->open[id].same, same, sizeof(same));
+    memcpy(&pl->open[id].window, b, sizeof(b));
+    open_rest(pl, m, bit);
+}
+
+static constexpr size_t SHORTEST_URL = sizeof("x://:p@") - 1;
+
+static void open_url(redact_plan *pl)
+{
+    pl->open_lo[0]['@' & (_Countof(pl->open_lo[0]) - 1u)] |= 1u << URL_GROUP;
+    pl->open_hi[0]['@' >> 4] |= 1u << URL_GROUP;
+    open_rest(pl, 1, 1u << URL_GROUP);
+    pl->open_min = LA_MIN(pl->open_min, SHORTEST_URL);
+    pl->scan_min = LA_MIN(pl->scan_min, SHORTEST_URL);
+}
+
+static bool url_before(const char *s, size_t at)
+{
+    unsigned colons = 0;
+    while (at > 0 && colons < 2) {
+        char c = s[--at];
+        if (c == '@')
+            return colons > 0;
+        if ((unsigned char)c <= ' ' || c == '"')
+            return false;
+        colons += c == ':';
+    }
+    return colons == 2;
 }
 
 static bool open_at(const redact_plan *pl, unsigned o, const char *s, size_t len, size_t pos)
@@ -281,18 +317,28 @@ static bool open_at(const redact_plan *pl, unsigned o, const char *s, size_t len
                 return false;
         return t + n < s + len && (t[n] == ' ' || t[n] == '\t' || t[n] == '\\');
     default:
-        return memcmp(t, lit, n) == 0;
+        for (size_t i = 0; i < n; i++)
+            if (t[i] != lit[i])
+                return false;
+        return true;
     }
 }
 
 static bool open_found(const redact_plan *pl, const char *s, size_t len, size_t pos,
                        unsigned groups)
 {
+    if ((groups >> URL_GROUP & 1u) && url_before(s, pos))
+        return true;
+    bool     whole = len - pos >= sizeof(uint32_t);
+    uint32_t text  = whole ? load_u32(s + pos) | 0x20202020u : 0;
     for (; groups; groups &= groups - 1) {
         unsigned g = (unsigned)__builtin_ctz(groups);
-        for (uint32_t os = pl->group_open[g]; os; os &= os - 1)
-            if (open_at(pl, (unsigned)__builtin_ctz(os), s, len, pos))
+        for (uint32_t os = pl->group_open[g]; os; os &= os - 1) {
+            unsigned o = (unsigned)__builtin_ctz(os);
+            if ((!whole || !((text ^ pl->open[o].window) & pl->open[o].same)) &&
+                open_at(pl, o, s, len, pos))
                 return true;
+        }
     }
     return false;
 }
@@ -319,7 +365,11 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
     plan->scan_min   = r->shapes ? SHORTEST_SHAPE : UINT8_MAX;
     plan->key_min    = UINT8_MAX;
     plan->unproven   = false;
-    unsigned turn = 0;
+    plan->urls       = false;
+    unsigned turn = 0, groups = URL_GROUP;
+    for (uint32_t k = 0; k < r->key_count && k < REDACT_MAX_KEYS; k++)
+        if (strlen(r->keys[k]) < 4)
+            groups = URL_GROUP - 1;
     for (uint32_t k = 0; k < r->key_count && k < REDACT_MAX_KEYS; k++) {
         size_t n = strlen(r->keys[k]);
         plan->key_len[k] = n > REDACT_MAX_KEY_LEN ? 255 : (uint8_t)n;
@@ -335,27 +385,30 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
                 plan->key_min = (uint8_t)n;
             if (n + 2 < plan->scan_min)
                 plan->scan_min = (uint8_t)(n + 2);
-            open_add(plan, &turn, r->keys[k], n, OPEN_KEY);
+            open_add(plan, &turn, groups, r->keys[k], n, OPEN_KEY);
         }
+        plan->urls |= tail_is("password", 0, sizeof("password") - 1, r->keys[k]);
     }
+    if (plan->urls)
+        open_url(plan);
     memset(plan->checked_json, 0, sizeof(plan->checked_json));
     plan->checked_spring = false;
     plan->spring_keys    = true;
     if (r->shapes & REDACT_SHAPE_BEARER) {
-        open_add(plan, &turn, "bearer", 6, OPEN_SCHEME);
-        open_add(plan, &turn, "basic", 5, OPEN_SCHEME);
+        open_add(plan, &turn, groups, "bearer", 6, OPEN_SCHEME);
+        open_add(plan, &turn, groups, "basic", 5, OPEN_SCHEME);
+    }
+    if (r->shapes & REDACT_SHAPE_AWS_KEY)
+        open_add(plan, &turn, groups, "AKIA", 4, OPEN_EXACT);
+    if (r->shapes & REDACT_SHAPE_GCP_KEY) {
+        open_add(plan, &turn, groups, "AIza", 4, OPEN_EXACT);
+        open_add(plan, &turn, groups, "ya29.", 5, OPEN_EXACT);
+        open_add(plan, &turn, groups, "GOOG1", 5, OPEN_EXACT);
     }
     if (r->shapes & REDACT_SHAPE_JWT)
-        open_add(plan, &turn, "eyJ", 3, OPEN_EXACT);
-    if (r->shapes & REDACT_SHAPE_AWS_KEY)
-        open_add(plan, &turn, "AKIA", 4, OPEN_EXACT);
-    if (r->shapes & REDACT_SHAPE_GCP_KEY) {
-        open_add(plan, &turn, "AIza", 4, OPEN_EXACT);
-        open_add(plan, &turn, "ya29.", 5, OPEN_EXACT);
-        open_add(plan, &turn, "GOOG1", 5, OPEN_EXACT);
-    }
+        open_add(plan, &turn, groups, ".eyJ", 4, OPEN_EXACT);
     if (r->shapes & REDACT_SHAPE_PEM)
-        open_add(plan, &turn, "-----BEGIN ", 11, OPEN_EXACT);
+        open_add(plan, &turn, groups, "-----BEGIN ", 11, OPEN_EXACT);
 }
 
 #if defined(__aarch64__) || defined(__x86_64__)
@@ -1016,6 +1069,8 @@ static size_t token_next(const char *s, size_t stop, size_t i, bool gates)
 
 static size_t csi_end(const char *s, size_t len, size_t i)
 {
+    if (i >= len || (s[i] != '\x1b' && s[i] != '\\'))
+        return 0;
     sign   esc = sign_at(s, len, i);
     size_t j   = i + esc.width;
     if (esc.c != '\x1b' || j >= len || s[j] != '[')
@@ -1185,6 +1240,73 @@ static bool pair_begins(const char *s, size_t len, size_t at, char sep)
     return sign_at(s, len, skip_csi(s, len, n)).c == sep;
 }
 
+static bool separates(const char *s, size_t len, size_t at)
+{
+    return at >= len || s[at] == '\\' || s[at] == '\x1b' || (class_of(s[at]) & C_VEND) ||
+           pair_begins(s, len, at, '=') || pair_begins(s, len, at, ':');
+}
+
+static size_t blank_width(const char *s, size_t len, size_t j)
+{
+    sign   x = sign_at(s, len, j);
+    size_t e = j + x.width;
+    if (x.c == ' ' || (x.c >= '\t' && x.c <= '\r'))
+        return x.width;
+    bool letter = x.c == '\\' && e < len && (s[e] == 'n' || s[e] == 'r' || s[e] == 't');
+    return letter ? x.width + 1 : 0;
+}
+
+static size_t slashes_end(const char *s, size_t len, size_t j)
+{
+    for (int n = 0; n < 2; n++) {
+        sign x = sign_at(s, len, j);
+        if (x.c != '/')
+            return 0;
+        j += x.width;
+    }
+    return j;
+}
+
+static bool ends_host(char c)
+{
+    static constexpr char SIGNS[] = "/?#<>[]{|`\\";
+    return (class_of(c) & C_VEND) || memchr(SIGNS, c, sizeof(SIGNS) - 1);
+}
+
+static bool scan_url(const char *s, size_t len, size_t i, size_t *from, size_t *to)
+{
+    size_t j = slashes_end(s, len, i), at = 0, pw = 0;
+    if (!j)
+        return false;
+    for (size_t past; j < len; j = past) {
+        sign x = sign_at(s, len, j);
+        past   = j + x.width;
+        if (word_char(x.c))
+            continue;
+        if ((unsigned char)x.c <= ' ' || x.c == '"' || blank_width(s, len, j) ||
+            (s[j] == ':' && slashes_end(s, len, past)))
+            break;
+        bool list = x.c == ',' || x.c == ';' || x.c == '&';
+        if (at >= pw && x.c != '\\' && ends_host(x.c) &&
+            !(list && at > pw && !separates(s, len, past)))
+            break;
+        if (at && (x.c == '/' || x.c == '?' || x.c == '#'))
+            break;
+        if (s[j] == '@') {
+            at = j;
+        } else if (s[j] == ':' && !pw) {
+            size_t d = pw = past;
+            while (d < len && s[d] >= '0' && s[d] <= '9')
+                d++;
+            if (d > pw && ends_host(sign_at(s, len, d).c))
+                return false;
+        }
+    }
+    *from = pw;
+    *to   = at;
+    return pw && at > pw && !is_mask(s + pw, at - pw) && !lit_ci(s, len, at + 1, "sha256:", 7);
+}
+
 static bool parameter_begins(const char *s, size_t len, size_t at)
 {
     size_t n = at;
@@ -1237,17 +1359,13 @@ static size_t unquoted_end(const char *s, size_t len, size_t from, unsigned kind
         case ',':
         case ';':
         case '&': {
-            size_t k     = next;
-            bool   blank = k < len && s[k] == ' ';
-            if (blank)
-                k++;
+            size_t k = next < len && s[next] == ' ' ? next + 1 : next;
             if (kind && (x.c != '&' || kind == VALUE_SIGNED) &&
                 (x.c == ';' ? parameter_begins(s, len, k) : pair_begins(s, len, k, '='))) {
                 next = k;
                 break;
             }
-            if (blank || k >= len || s[k] == '\\' || s[k] == '\x1b' || (class_of(s[k]) & C_VEND) ||
-                pair_begins(s, len, k, '=') || pair_begins(s, len, k, ':'))
+            if (separates(s, len, next))
                 return j;
             break;
         }
@@ -1330,8 +1448,17 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
     size_t klen = j - k0;
     *resume     = quoted_key ? i + 1 : gate ? gate : j;
 
+    bool letter = false;
+    if (!key_names_secret(pl, s + k0, klen)) {
+        letter = !quoted_key && k0 > 0 && s[k0 - 1] == '\\' &&
+                 (s[k0] == 'n' || s[k0] == 'r' || s[k0] == 't') &&
+                 key_names_secret(pl, s + k0 + 1, klen - 1);
+        if (!letter)
+            return false;
+    }
+
     if (quoted_key) {
-        if (klen == 0 || len - j <= esc || s[j + esc] != '"')
+        if (len - j <= esc || s[j + esc] != '"')
             return false;
         for (size_t b = 0; b < esc; b++)
             if (s[j + b] != '\\')
@@ -1376,16 +1503,9 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
         }
     }
 
-    size_t run = quoted_key ? esc : run_before_code(s, k0);
+    size_t run = quoted_key ? esc : letter ? backslashes_before(s, k0) : run_before_code(s, k0);
     if (!run)
         run = run_between(s, len, k0 + klen, j);
-    if (!key_names_secret(pl, s + k0, klen)) {
-        if (k0 == 0 || s[k0 - 1] != '\\' || quoted_key || klen < 2 ||
-            (s[k0] != 'n' && s[k0] != 'r' && s[k0] != 't') ||
-            !key_names_secret(pl, s + k0 + 1, klen - 1))
-            return false;
-        run = backslashes_before(s, k0);
-    }
     if (j >= len)
         return false;
     if (block_end) {
@@ -1484,13 +1604,15 @@ static bool push_span(redact_span *spans, uint32_t cap, uint32_t *n, size_t star
 
 static bool try_pair(const redact_plan *pl, const char *s, size_t len, size_t i,
                      redact_span *spans, uint32_t cap, uint32_t *n, size_t *resume,
-                     size_t *quoted_lo, size_t *quoted_hi, bool *paired)
+                     size_t *quoted_lo, size_t *quoted_hi, bool *paired, size_t inner_end)
 {
     size_t v0 = 0, v1 = 0;
     bool   quoted = false;
     *paired       = match_pair(pl, s, len, i, &v0, &v1, resume, &quoted);
     if (!*paired)
         return true;
+    if (v0 <= inner_end && v1 > inner_end)
+        v1 = inner_end;
     if (!push_span(spans, cap, n, v0, v1, len))
         return false;
     if (quoted && v0 >= *quoted_hi) {
@@ -1524,6 +1646,7 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
     size_t   jwt_from = 0;
     size_t   quoted_lo = 0, quoted_hi = 0;
     size_t   bound = 0;
+    size_t   inner_end = 0;
 
     while (i < len) {
         char c = s[i];
@@ -1547,7 +1670,7 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
                 size_t resume = i;
                 bool   paired = false;
                 if (r->key_count && !try_pair(pl, s, len, i, spans, cap, &n, &resume, &quoted_lo,
-                                              &quoted_hi, &paired))
+                                              &quoted_hi, &paired, inner_end))
                     return n;
                 if (paired) {
                     i = resume > i ? resume : i + 1;
@@ -1598,18 +1721,26 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
 
             size_t resume = i;
             bool   paired = false;
-            if (!try_pair(pl, s, len, i, spans, cap, &n, &resume, &quoted_lo, &quoted_hi, &paired))
+            if (!try_pair(pl, s, len, i, spans, cap, &n, &resume, &quoted_lo, &quoted_hi, &paired,
+                          inner_end))
                 return n;
             i = resume > i ? resume : i + 1;
             continue;
         }
 
         i++;
-        if (c_cls & C_KEY)
+        if (c_cls & C_KEY) {
             i = token_next(s, len, i, r->shapes != 0);
-        else
-            while (i < len && !(class_of(s[i]) & (C_KEY | C_QK)) && s[i] != '\x1b')
-                i++;
+            continue;
+        }
+        size_t from, to;
+        if (c == ':' && (p_cls & C_KEY) && pl->urls && scan_url(s, len, i, &from, &to)) {
+            if (!push_span(spans, cap, &n, from, to, len))
+                return n;
+            inner_end = to;
+        }
+        while (i < len && !(class_of(s[i]) & (C_KEY | C_QK)) && s[i] != '\x1b')
+            i++;
     }
     return n;
 }

@@ -29,6 +29,7 @@ static const struct {
     { " x-auth: AWS4-HMAC-SHA256 Credential=a, SignedHeaders=b;c, Signature=SEKRIT11value ",
       "SEKRIT11value", false },
     { " Bearer\\tSEKRIT12valuevaluevaluevalue ", "SEKRIT12valuevaluevaluevalue", true },
+    { " postgres://app:SEKRIT13value@db/shop ", "SEKRIT13value", true },
 };
 static constexpr unsigned NPLANTS = (unsigned)(sizeof PLANTS / sizeof PLANTS[0]);
 

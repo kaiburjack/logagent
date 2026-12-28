@@ -45,6 +45,8 @@ typedef struct {
 #endif
     struct {
         const char *lit;
+        uint32_t    window;
+        uint32_t    same;
         uint8_t     len;
         uint8_t     at;
         uint8_t     how;
@@ -54,6 +56,7 @@ typedef struct {
     uint8_t  scan_min;
     uint8_t  key_min;
     bool     unproven;
+    bool     urls;
     bool     checked_spring;
     bool     spring_keys;
     uint32_t group_open[8];

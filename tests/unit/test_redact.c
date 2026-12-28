@@ -456,6 +456,7 @@ static void test_near_misses_cost_a_walk(void)
         "eyJ-", "AIza-", "-e", "GOOG1-", "a.b_", "\"a", "\\u0022", "\\x5C\\x22", "\\u0022token\\u0022 ",
         "[token]\\u0022 ", "token\\u003d ", "token\\", "token\x1b[0m ", "token\x1b[0m\x1b[1m", "token\x1b[",
         "token\\u001b[0m ", "\x1b[0;", "Bearer\\t ", "basic\\u0009", "bearer\\",
+        "x://a:b", "x://a@", "x://a@b:c", "x:\\/\\/a:", "x://a:1/", "a@b:c", "a:b:c\\@", ":", "@",
     };
     static char              line[256 * 1024];
     static redact_span       spans[REDACT_MAX_SPANS];
@@ -622,6 +623,8 @@ static void test_jwt_gate_strictness(void)
                  0);
     CHECK_MASKED(&r, "{\"data\":\"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMiJ9\"}",
                  "{\"data\":\"[REDACTED]\"}", 1);
+    CHECK_MASKED(&r, "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMiJ9.sig9", "[REDACTED]", 1);
+    CHECK_MASKED(&r, "trace-bad-AKIAIOSFODNN7EXAMPLE", "trace-bad-[REDACTED]", 1);
 }
 
 static void test_aws_key_boundaries(void)
@@ -1300,10 +1303,13 @@ static size_t put_piece(char *out, size_t cap, const redact_rule *r)
         "ya29.a0AfH6SMBxxxxxxxxxxxxxxxxxxxxx", "GOOG1ABCDEFGHIJKLMNOPQRSTU",
         "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----",
         "-----BEGIN PRIVATE KEY-----", "-----BEGIN CERTIFICATE-----",
+        "db://app:hunter2@h:1/x", "redis://:a/b?c@h", "x:\\/\\/app:p\\u0026w@mq\\/v", "smtp://b@c.d:pw@m",
+        "s3://AKIAABCDEFGHIJKLMNOP:x@b", "https://x-access-token:abc@git/x", "x://u:@h,a@b",
     };
     static const char *const NEAR[] = { "pass", "tok", "AKI", "eyX", "----", "Bear", "ya2", "GOO",
                                         "AIz", "oauth", "secre", "--- ", "basicly", "eyJ",
-                                        "Bearer\\", "basic\\t" };
+                                        "Bearer\\", "basic\\t", "x://", "x://a:", "@", "a@b:",
+                                        "x:\\/\\/a:b", "x://a@b:22/", "http://h:80/a@b" };
     size_t n = 0;
     switch (rnd(7)) {
     case 0:
@@ -1450,7 +1456,7 @@ static void test_the_proof_clears_clean_lines(void)
     }
 
     static const char *const OPENINGS[] = { "PASSWORD", "Token",  "api-key", "auth", "secret",
-                                            "ACCESS_KEY", "x.y", "Bearer ", "basic ", "eyJ",
+                                            "ACCESS_KEY", "x.y", "Bearer ", "basic ", ".eyJ",
                                             "AKIA", "AIza", "ya29.", "GOOG1", "-----BEGIN " };
     char text[96];
     int  missed = 0;
@@ -1540,10 +1546,11 @@ static void test_opening_byte_classes(void)
 static void test_texts_proven_alike_at_every_length(void)
 {
     static const char *const WAYS[]  = { "neon", "ssse3" };
-    static const char        ALPHA[] = "pPwWaAsSoOrRdDtTkKeEnNyYjJiIbBuUhHcC-_. =:\"0129GgZz";
+    static const char        ALPHA[] = "pPwWaAsSoOrRdDtTkKeEnNyYjJiIbBuUhHcC-_. =:\"0129GgZz@/`";
     static const char *const OPENINGS[] = { "PASSWORD", "Token", "api-key", "auth", "secret",
-                                            "pw", "Bearer ", "basic ", "eyJ", "AKIA",
-                                            "AIza", "ya29.", "GOOG1", "-----BEGIN " };
+                                            "pw", "Bearer ", "basic ", ".eyJ", "AKIA",
+                                            "AIza", "ya29.", "GOOG1", "-----BEGIN ",
+                                            "db://app:pw1@", "bob@a.b:pw1@" };
     redact_rule r = std_rule();
     r.keys[r.key_count++] = "pw";
     redact_plan plan;
@@ -1586,6 +1593,160 @@ static void test_texts_proven_alike_at_every_length(void)
     CHECK(!redact_may_mask(&plan, "toke", 4));
     CHECK(redact_may_mask(&plan, "token", 5));
     CHECK(redact_may_mask(&plan, "a TOKEN", 7));
+}
+
+static void test_a_password_in_a_url(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r, "connecting to postgres://app:hunter2@db:5432/shop?sslmode=disable",
+                 "connecting to postgres://app:[REDACTED]@db:5432/shop?sslmode=disable", 1);
+    CHECK_MASKED(&r, "redis://:hunter2@cache:6379/0", "redis://:[REDACTED]@cache:6379/0", 1);
+    CHECK_MASKED(&r, "x://:p@", "x://:[REDACTED]@", 1);
+    CHECK_MASKED(&r, "mongodb+srv://app:hun%40ter2@c0.example/db, retrying",
+                 "mongodb+srv://app:[REDACTED]@c0.example/db, retrying", 1);
+    CHECK_MASKED(&r, "url=jdbc:postgresql://app:123456@db/x user=bob",
+                 "url=jdbc:postgresql://app:[REDACTED]@db/x user=bob", 1);
+    CHECK_MASKED(&r, "{\"dsn\":\"mysql:\\/\\/app:hunter2@db\\/shop\",\"n\":1}",
+                 "{\"dsn\":\"mysql:\\/\\/app:[REDACTED]@db\\/shop\",\"n\":1}", 1);
+    CHECK_MASKED(&r, "{\"m\":\"{\\\"dsn\\\":\\\"mysql:\\\\/\\\\/app:hunter2@db\\\\/shop\\\"}\"}",
+                 "{\"m\":\"{\\\"dsn\\\":\\\"mysql:\\\\/\\\\/app:[REDACTED]@db\\\\/shop\\\"}\"}", 1);
+    CHECK_MASKED(&r, "{\"m\":\"{\\\"url\\\":\\\"amqp://app:h\\\\u0026t@mq\\\"}\"}",
+                 "{\"m\":\"{\\\"url\\\":\\\"amqp://app:[REDACTED]@mq\\\"}\"}", 1);
+    CHECK_MASKED(&r, "mongodb://a:pw1@h1:27017,h2:27017/db,redis://:pw2@h3:6379",
+                 "mongodb://a:[REDACTED]@h1:27017,h2:27017/db,redis://:[REDACTED]@h3:6379", 2);
+
+    CHECK_MASKED(&r, "parse \"postgres://app:pa/ss?w#rd@db/shop\": invalid port \":pa\" after host",
+                 "parse \"postgres://app:[REDACTED]@db/shop\": invalid port \":pa\" after host", 1);
+    CHECK_MASKED(&r, "postgres://app:p@ss@db/shop?email=a@b", "postgres://app:[REDACTED]@db/shop?email=a@b",
+                 1);
+    CHECK_MASKED(&r, "smtp://bob@example.com:hunter2@mail:587", "smtp://bob@example.com:[REDACTED]@mail:587",
+                 1);
+    CHECK_MASKED(&r, "sqlserver://sa:P@ss;w0rd@db postgres://app:p@ss,w0&rd!@db/x",
+                 "sqlserver://sa:[REDACTED]@db postgres://app:[REDACTED]@db/x", 2);
+    CHECK_MASKED(&r, "{url=amqp://app:pw@mq, by=a@b} amqp://app:pw@mq;by=a@b x://u:p@h1,h2:5/a@b",
+                 "{url=amqp://app:[REDACTED]@mq, by=a@b} amqp://app:[REDACTED]@mq;by=a@b x://u:[REDACTED]@h1,h2:5/a@b",
+                 3);
+
+    CHECK_MASKED(&r, "https://x-access-token:ghs_abc@git.example/org/repo.git cloned",
+                 "https://x-access-token:[REDACTED]@git.example/org/repo.git cloned", 1);
+    CHECK_MASKED(&r, "https://robot$ci+push:hunter2@harbor.example/v2/?token=x",
+                 "https://robot$ci+push:[REDACTED]@harbor.example/v2/?token=[REDACTED]", 2);
+    CHECK_MASKED(&r, "s3://AKIAIOSFODNN7EXAMPLE:wJalr@bucket/key", "s3://[REDACTED]:[REDACTED]@bucket/key", 2);
+    CHECK_MASKED(&r, "secret=postgres://app:hunter2@db/shop next", "secret=[REDACTED] next", 1);
+    CHECK_MASKED(&r, "x://:@b@c", "x://:[REDACTED]@c", 1);
+    CHECK_MASKED(&r, "smb://CORP\\bob:hunter2@files/share", "smb://CORP\\bob:[REDACTED]@files/share", 1);
+    CHECK_MASKED(&r, "https://web.example/https://bob:hunter2@shop.example/ http://https://bob:hunter2@shop.example/",
+                 "https://web.example/https://bob:[REDACTED]@shop.example/ http://https://bob:[REDACTED]@shop.example/", 2);
+    CHECK_MASKED(&r, "postgres://app:/+x@db postgres://app:ab+//cd@db",
+                 "postgres://app:[REDACTED]@db postgres://app:[REDACTED]@db", 2);
+    CHECK_MASKED(&r, "<amqp://app:pw@mq>bob@example.com", "<amqp://app:[REDACTED]@mq>bob@example.com", 1);
+    CHECK_MASKED(&r, "x://a:token=@h", "x://a:[REDACTED]@h", 1);
+}
+
+static void test_urls_without_a_password(void)
+{
+    static const char *const LINES[] = {
+        "GET http://shop.example:8080/a?m=a@b 200 \"web@file\" \"http://10.0.0.1:80\" 3ms a@b",
+        "vite http://localhost:5173/@vite/client https://registry.example/@scope/pkg/-/pkg-1.0.0.tgz",
+        "https://bob@git.example/org/repo ssh://git@github.com:22/org/repo ssh://git@github.com:22",
+        "git@github.com:org/repo.git git+ssh://git@github.com:org/repo.git@v1.2 ssh://user@[2001:db8::1]:22/x",
+        "docker-pullable://nginx@sha256:0a1b2c docker://nginx:1.25@sha256:0a1b oci://reg:5000/app@sha256:0a1b",
+        "jdbc:sqlserver://db:1433;user=a@b;encrypt=true jdbc:sqlserver://db;user=a:b@c",
+        "GET /login?next=http://app:8080&user=bob@example.com /go?to=http://app:8080/x?u=a@b",
+        "https://iam.example/v1/projects/-/serviceAccounts/sa@p.example:generateAccessToken",
+        "usage: postgres://<user>:<password>@<host>/db or postgres://{user}:{password}@{host}/db",
+        "kafka://b1:9092,b2:9092 https://user:@host/ x://:@h http://[::1]:8080/@x http://h:80 a@b",
+        "https://lore.example/git/7vbptlsuyv.fsf@gitster.example/ http://www.example/msg:1@x",
+        "mail bob@example.com at 12:30, java.lang.Object@1a2b3c: 5, app@orders FATAL: x:y@z",
+        "https://user:@host,bob@example.com svn://user:@host|bob@example.com",
+        "http://web:9090/a@b see///a:b@c",
+        "x://git@h:org?x@y x://git@h:org#main@y",
+        "http://a:b\\rc@d",
+        "http://user:[REDACTED]@host/", "://a:b@c", "@", "://", "a:@", "x://", "x://a", "x://a:", "x://a:b",
+        "x://a:b\\", "x:\\/", "x:\\/\\/a:", "x://a:1", "http://a:b\\nc@d", "http://a:b\u00a0c",
+    };
+    redact_rule r = std_rule();
+    for (size_t i = 0; i < _Countof(LINES); i++)
+        CHECK_MASKED(&r, LINES[i], LINES[i], 0);
+}
+
+static void test_lines_of_common_programs_stay_whole(void)
+{
+    static const char *const keys[] = { "password", "passwd", "secret", "token", "api_key", "apikey",
+                                        "access_key", "secret_key", "private_key", "authorization",
+                                        "credential", "cookie", "session" };
+    static const char *const LINES[] = {
+        "10.1.2.3 - web [28/Dec/2026:10:00:00 +0000] \"GET /login?next=https://shop.example:8443/a@b "
+        "HTTP/1.1\" 302 5 \"https://shop.example/a?mail=bob@example.com\" \"Mozilla/5.0 (X11; Linux)\"",
+        "2026/12/28 10:00:00 [error] 31#31: *7 connect() failed (111: Connection refused) while connecting "
+        "to upstream, client: 10.1.2.3, request: \"GET /api HTTP/1.1\", upstream: \"http://10.0.0.7:80/api\"",
+        "2026-12-28 10:00:00.000 UTC [81] app@orders LOG:  connection authorized: user=app database=orders "
+        "application_name=psql SSL enabled (protocol=TLSv1.3)",
+        "2026-12-28 10:00:00.000 UTC [81] app@orders FATAL:  password authentication failed for user \"app\"",
+        "2026-12-28T10:00:00.000Z  INFO 1 --- [main] com.zaxxer.hikari.pool.HikariPool        : HikariPool-1 - "
+        "Added connection org.postgresql.jdbc.PgConnection@6b1f0a2c",
+        "java.sql.SQLException: No suitable driver found for jdbc:postgresql://db:5432/shop?ssl=true "
+        "at org.example.Main.<init>(Main.java:26) ~[shop-1.0.jar!/:1.0] org.example.Order@1a2b3c",
+        "panic: runtime error: invalid memory address or nil pointer dereference [signal SIGSEGV: "
+        "segmentation violation code=0x1 addr=0x0 pc=0x4a1b2c] goroutine 1 [running]: main.main()",
+        "Get \"https://10.96.0.1:443/api/v1/namespaces/shop/secrets?limit=500\": dial tcp 10.96.0.1:443: "
+        "connect: connection refused",
+        "I1228 10:00:00.000000       1 reflector.go:351] Caches populated for *v1.Secret from "
+        "k8s.io/client-go/informers/factory.go:160",
+        "E1228 10:00:00.000000    1234 kuberuntime_image.go:55] \"Failed to pull image\" err=\"rpc error: "
+        "code = NotFound desc = not found\" image=\"registry.example:5000/shop/web:1.2@sha256:0a1b2c\"",
+        "time=\"2026-12-28T10:00:00Z\" level=info msg=\"Configuration loaded\" providerName=file "
+        "middlewareName=strip@file routerName=web@kubernetescrd",
+        "{\"@timestamp\":\"2026-12-28T10:00:00.000Z\",\"@version\":\"1\",\"message\":\"order 1 of "
+        "bob@example.com: paid\",\"url\":\"https://shop.example/a:b@c\"}",
+        "{\"@t\":\"2026-12-28T10:00:00.000Z\",\"@mt\":\"order {Id} accepted\",\"@l\":\"Warning\",\"Id\":0}",
+        "npm WARN deprecated @types/x@1.0.0: see https://registry.example/@types/x/-/x-1.0.0.tgz",
+        "accepting AMQP connection <0.1.0> (10.0.0.1:5 -> 10.0.0.2:5672) node rabbit@rabbit-0.rabbit:25672",
+        "Cloning ssh://git@git.example:7999/shop/web.git at refs/heads/main@{1}: git@git.example:shop/web.git",
+        "    at file:///app/node_modules/@scope/pkg/index.js:10:5 render@https://shop.example:8443/a.js:1:2",
+    };
+    redact_rule r = { .key_count = _Countof(keys) };
+    for (size_t k = 0; k < _Countof(keys); k++)
+        r.keys[k] = keys[k];
+    r.shapes = std_rule().shapes;
+    for (size_t i = 0; i < _Countof(LINES); i++)
+        CHECK_MASKED(&r, LINES[i], LINES[i], 0);
+}
+
+static void test_the_proof_clears_no_short_url_with_a_password(void)
+{
+    static const char SIGNS[] = "a1:/@\x01\\\"";
+    redact_rule       r = std_rule();
+    redact_plan       plan;
+    redact_plan_init(&plan, &r);
+    for (uint32_t code = 0; code < 1u << 18; code++) {
+        char line[10] = { 'x', ':', '/', '/' };
+        for (size_t i = 0; i < 6; i++)
+            line[4 + i] = SIGNS[code >> 3 * i & 7u];
+        redact_span spans[REDACT_MAX_SPANS];
+        if (redact_scan_all(&r, line, sizeof(line), spans, REDACT_MAX_SPANS))
+            CHECK(redact_may_mask(&plan, line, sizeof(line)));
+    }
+}
+
+static void test_urls_belong_to_the_key_password(void)
+{
+    static const char LINE[] = "postgres://app:hunter2@db/shop";
+    redact_rule r = { 0 };
+    r.shapes      = REDACT_SHAPE_BEARER | REDACT_SHAPE_JWT;
+    CHECK_MASKED(&r, LINE, LINE, 0);
+    r.keys[r.key_count++] = "token";
+    CHECK_MASKED(&r, LINE, LINE, 0);
+    r.keys[r.key_count++] = "PassWord";
+    CHECK_MASKED(&r, LINE, "postgres://app:[REDACTED]@db/shop", 1);
+    r = (redact_rule){ .keys = { "password" }, .key_count = 1 };
+    CHECK_MASKED(&r, "x://:p@", "x://:[REDACTED]@", 1);
+
+    log_field f = { "url", 3, LINE, sizeof(LINE) - 1 };
+    const char *msg = "connected";
+    size_t      n   = strlen(msg);
+    CHECK_U64(redact_apply(&r, scratch(), &g_out, &msg, &n, &f, 1), 1);
+    CHECK_MEM(f.val, f.val_len, "postgres://app:[REDACTED]@db/shop");
 }
 
 static void test_colour_codes_are_boundaries(void)
@@ -1861,6 +2022,7 @@ static void test_every_prefix_is_read_within_its_bounds(void)
         "{\\x22user[password]\\x22 : \\x22hun\\x5C\\x22ter2\\x22,\\x22token\\x22:[\\x22a]\\x22,\\x22b\\x22]}",
         "\\nTOKEN=ab\\u002Bcd\\/ef\\\\gh\\u003d\\nsecret\\u003dp\\u0026w\\u0026user\\u003dbob, a\\u003d1",
         "token:\\r\\n x password:\\x0D\\x0A y",
+        "{\"dsn\":\"amqp:\\/\\/app:h\\u0026t@mq,x\\r\\nredis://:p@ss;w0rd@db:63\"}",
     };
     redact_rule r = std_rule();
     for (size_t i = 0; i < _Countof(LINES); i++) {
@@ -1972,6 +2134,12 @@ void suite_redact(void)
     test_run("redact/bearer_and_basic", test_bearer_and_basic);
     test_run("redact/doubled_scheme_under_a_key", test_doubled_scheme_under_a_key);
     test_run("redact/jwt_gate_strictness", test_jwt_gate_strictness);
+    test_run("redact/a_password_in_a_url", test_a_password_in_a_url);
+    test_run("redact/urls_without_a_password", test_urls_without_a_password);
+    test_run("redact/lines_of_common_programs_stay_whole", test_lines_of_common_programs_stay_whole);
+    test_run("redact/the_proof_clears_no_short_url_with_a_password",
+             test_the_proof_clears_no_short_url_with_a_password);
+    test_run("redact/urls_belong_to_the_key_password", test_urls_belong_to_the_key_password);
     test_run("redact/colour_codes_are_boundaries", test_colour_codes_are_boundaries);
     test_run("redact/colour_codes_around_a_pair", test_colour_codes_around_a_pair);
     test_run("redact/colour_codes_in_serialised_text", test_colour_codes_in_serialised_text);

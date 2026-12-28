@@ -329,9 +329,10 @@ the free part of the scratch block, is parsed into a tree and written anew.
 
 **Redaction can skip short strings.** A key in a message needs room for a separator
 and at least one byte of value. The shortest token shape is `Basic ` followed by four
-encoded bytes. The redactor computes a minimum length from the configured rules. Even
-when the message is too short to scan, the redactor checks structured field names
-so a secret field with a one-byte value is still masked.
+encoded bytes, and the shortest URL with a password is `x://:p@`. The redactor computes
+a minimum length from the configured rules. Even when the message is too short to scan,
+the redactor checks structured field names so a secret field with a one-byte value is
+still masked.
 
 On arm64, when every key and token prefix is at least three bytes long,
 the vector scan can skip checking the high bits of the second byte. This
@@ -351,8 +352,9 @@ together. A possible match still requires the individual checks.
 
 For logfmt messages starting with the first field's key, the redactor can check the
 message and fields together. It must have searched the whole message and found no
-possible secret key or token prefix. Each key and value must also lie entirely inside
-those bytes. A possible match or a separately decoded field requires individual checks.
+possible secret key, token prefix or URL with a password. Each key and value must also
+lie entirely inside those bytes. A possible match or a separately decoded field requires
+individual checks.
 
 **Queued records keep only the origin data their destinations need.** On a 64-bit build the
 header occupies 32 bytes. The field count and reference count each fit in one byte. The pipeline
