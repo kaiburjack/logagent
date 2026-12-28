@@ -391,7 +391,7 @@ builtin.klog_common:
       emit:
         message: body
         severity: {from: marker, map: {I: info, W: warn, E: error, F: fatal}}
-        fields: {err: {from: err, required: true}}
+        fields: {err: {from: err, required: true}, file: file, line: line}
     - id: klog_raw_block
       pattern: builtin.klog_payload
       when: 'payload = "* err=<"'
@@ -399,6 +399,7 @@ builtin.klog_common:
       emit:
         message: payload
         severity: {from: marker, map: {I: info, W: warn, E: error, F: fatal}}
+        fields: {file: file, line: line}
     - id: klog_header
       pattern: builtin.klog_line
       retry_when: '!joined && payload != "* err=<"'

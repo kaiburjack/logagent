@@ -148,7 +148,9 @@ static void test_text_outside_the_pairs_stays(void)
                            cases[i].vals[want]);
             want++;
         }
-        CHECK_U64(pl.field_count, want);
+        bool klog = cases[i].mode == TEXT_KLOG;
+        CHECK(!klog || field_is(&pl, "caller", "volume.go:88"));
+        CHECK_U64(pl.field_count, want + klog);
     }
 }
 
@@ -2763,17 +2765,65 @@ static void test_klog_console(void)
     CHECK(!run(TEXT_KLOG, "I0203 21:49:52       1 util.go:96] plain").matched);
 }
 
+static void test_klog_keeps_the_caller(void)
+{
+    static const struct {
+        const char *line, *caller, *msg;
+        uint32_t    fields;
+    } rows[] = {
+        { "I0823 21:49:52.049002       1 controller.go:211] \"Reconciling\" object=\"a/b\" attempt=2",
+          "controller.go:211", "Reconciling", 3 },
+        { "I0823 21:49:52.049002       1 main.go:301] Handling node with IPs: map[10.89.0.7:{}]",
+          "main.go:301", "Handling node with IPs: map[10.89.0.7:{}]", 1 },
+        { "W0823 21:49:52.049002       1 volume.go:88] \"pvc-17\" is still attached to node a",
+          "volume.go:88", "\"pvc-17\" is still attached to node a", 1 },
+        { "I0823 21:49:52.049002       1 sync.go:123] trust/bundle \"msg\"=\"syncing\" \"n\"=7",
+          "sync.go:123", "syncing", 3 },
+        { "I0823 21:49:52.049002       1 sync.go:124] trust/bundle \"n\"=7",
+          "sync.go:124", "trust/bundle \"n\"=7", 1 },
+        { "I0823 21:49:52.049002 x.go:1] ready", "x.go:1", "ready", 1 },
+        { "E0823 21:49:52.049002   31456 client.cc:154] retry", "client.cc:154", "retry", 1 },
+        { "I0823 21:49:52.049002       1 pkg/kubelet/pod_workers.go:1301] \"Error\" err=<\n\ta\n >",
+          "pkg/kubelet/pod_workers.go:1301", "Error", 2 },
+        { "I0823 21:49:52.049002       1 klogr.go:9] \"moved\" caller=\"queue.go:5\" n=1",
+          "queue.go:5", "moved", 2 },
+    };
+    for (size_t i = 0; i < _Countof(rows); i++) {
+        parsed_line pl = run(TEXT_KLOG, rows[i].line);
+        CHECK(pl.matched);
+        CHECK(field_is(&pl, "caller", rows[i].caller));
+        CHECK_MEM(pl.msg, pl.msg_len, rows[i].msg);
+        CHECK_U64(pl.field_count, rows[i].fields);
+
+        json_parse_config cfg = limits();
+        cfg.max_fields = rows[i].fields - 1;
+        pl = (parsed_line){ 0 };
+        CHECK(text_parse(TEXT_KLOG, scratch_arena(), &cfg, rows[i].line, strlen(rows[i].line), &pl));
+        CHECK(pl.field_count == cfg.max_fields && pl.lift_incomplete);
+        CHECK_MEM(pl.msg, pl.msg_len, rows[i].msg);
+        cfg.lift_fields = false;
+        pl = (parsed_line){ 0 };
+        CHECK(text_parse(TEXT_KLOG, scratch_arena(), &cfg, rows[i].line, strlen(rows[i].line), &pl));
+        CHECK_U64(pl.field_count, 0);
+    }
+}
+
+static bool only_caller(const parsed_line *pl)
+{
+    return pl->field_count == 1 && field_is(pl, "caller", "x.go:1");
+}
+
 static void test_klog_single_line_crlf(void)
 {
     parsed_line pl = run(TEXT_KLOG, "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\r");
     CHECK(pl.matched && pl.severity == LOG_SEV_ERROR);
-    CHECK(pl.lift_incomplete && pl.field_count == 0);
+    CHECK(pl.lift_incomplete && only_caller(&pl));
     CHECK_MEM(pl.msg, pl.msg_len, "\"failed\" err=<\r");
 
     pl = run(TEXT_KLOG, "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=denied\r");
     CHECK_MEM(pl.msg, pl.msg_len, "failed");
     CHECK(field_is(&pl, "err", "denied"));
-    CHECK(!pl.lift_incomplete && pl.field_count == 1);
+    CHECK(!pl.lift_incomplete && pl.field_count == 2);
 
     pl = run(TEXT_KLOG, "I0824 10:00:01.000000       1 x.go:1] core \"msg\"=\"done\" \"count\"=7\r");
     CHECK_MEM(pl.msg, pl.msg_len, "done");
@@ -2800,7 +2850,7 @@ static void test_klog_joined_detail(void)
     CHECK_MEM(pl.msg, pl.msg_len, "failed");
     CHECK(field_is(&pl, "err", "first\nlevel=warn"));
     CHECK(field_is(&pl, "pod", "a") && field_is(&pl, "count", "2"));
-    CHECK_U64(pl.field_count, 3);
+    CHECK_U64(pl.field_count, 4);
 
     pl = run(TEXT_KLOG, "E0824 10:00:01.000000       1 x.go:1] \"failed\" id=7\n\tpermission denied");
     CHECK_MEM(pl.msg, pl.msg_len, "failed\n\tpermission denied");
@@ -2812,14 +2862,14 @@ static void test_klog_joined_detail(void)
 
     pl = run(TEXT_KLOG, "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\n\tincomplete");
     CHECK_MEM(pl.msg, pl.msg_len, "\"failed\" err=<\n\tincomplete");
-    CHECK(pl.lift_incomplete && pl.field_count == 0);
+    CHECK(pl.lift_incomplete && only_caller(&pl));
 
     json_parse_config cfg = limits();
     cfg.max_field_bytes = 4;
     pl = (parsed_line){ 0 };
     CHECK(text_parse(TEXT_KLOG, scratch_arena(), &cfg, s, strlen(s), &pl));
     CHECK_MEM(pl.msg, pl.msg_len, "\"failed\" err=<\n\tpermission denied\n >");
-    CHECK(pl.lift_incomplete && pl.field_count == 0);
+    CHECK(pl.lift_incomplete && pl.field_count == 1 && field_is(&pl, "caller", "x..."));
 }
 
 static void test_klog_value_blocks(void)
@@ -2831,8 +2881,8 @@ static void test_klog_value_blocks(void)
     CHECK_MEM(pl.msg, pl.msg_len, "failed");
     CHECK(field_is(&pl, "err", "permission denied"));
     CHECK(field_is(&pl, "detail", "{\"error\":\"second value\"}"));
-    CHECK(field_is(&pl, "key", "test"));
-    CHECK_U64(pl.field_count, 3);
+    CHECK(field_is(&pl, "key", "test") && field_is(&pl, "caller", "x.go:1"));
+    CHECK_U64(pl.field_count, 4);
 
     pl = run(TEXT_KLOG, "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\r\n"
                         "\tfirst\r\n > id=2 detail=<\r\n\tsecond\r\n\tmore\r\n > extra=<\r\n"
@@ -2840,7 +2890,7 @@ static void test_klog_value_blocks(void)
     CHECK_MEM(pl.msg, pl.msg_len, "failed");
     CHECK(field_is(&pl, "err", "first") && field_is(&pl, "id", "2"));
     CHECK(field_is(&pl, "detail", "second\nmore") && field_is(&pl, "extra", "last"));
-    CHECK_U64(pl.field_count, 4);
+    CHECK_U64(pl.field_count, 5);
 
     // Either a block or an ordinary trailing field can exceed a limit.
     const char *payload = strchr(s, '"');
@@ -2849,7 +2899,7 @@ static void test_klog_value_blocks(void)
     pl = (parsed_line){ 0 };
     CHECK(text_parse(TEXT_KLOG, scratch_arena(), &cfg, s, strlen(s), &pl));
     CHECK(pl.lift_incomplete && field_is(&pl, "err", "permission denied"));
-    CHECK_U64(pl.field_count, 1);
+    CHECK_U64(pl.field_count, 2);
     CHECK_MEM(pl.msg, pl.msg_len, payload);
 
     for (uint32_t cap = 1; cap <= 2; cap++) {
@@ -2865,18 +2915,18 @@ static void test_klog_value_blocks(void)
     s = "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\n\tfirst\n > detail=<";
     pl = run(TEXT_KLOG, s);
     CHECK(pl.lift_incomplete && field_is(&pl, "err", "first"));
-    CHECK_U64(pl.field_count, 1);
+    CHECK_U64(pl.field_count, 2);
     CHECK_MEM(pl.msg, pl.msg_len, strchr(s, '"'));
 
     s = "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\n\tfirst\n > detail=<\n\tsecond";
     pl = run(TEXT_KLOG, s);
     CHECK(pl.lift_incomplete && field_is(&pl, "err", "first"));
-    CHECK_U64(pl.field_count, 1);
+    CHECK_U64(pl.field_count, 2);
     CHECK_MEM(pl.msg, pl.msg_len, strchr(s, '"'));
 
     s = "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<";
     pl = run(TEXT_KLOG, s);
-    CHECK(pl.lift_incomplete && pl.field_count == 0);
+    CHECK(pl.lift_incomplete && only_caller(&pl));
     CHECK_MEM(pl.msg, pl.msg_len, strchr(s, '"'));
 
     s = "E0824 10:00:01.000000       1 x.go:1] \"failed\" err=<\n\tfirst\n > extra text";
@@ -4229,6 +4279,7 @@ void suite_text(void)
     test_run("text/spring-single-bracket", test_spring_single_bracket);
     test_run("text/spring-joined-trace", test_spring_joined_trace);
     test_run("text/klog-console", test_klog_console);
+    test_run("text/klog-keeps-the-caller", test_klog_keeps_the_caller);
     test_run("text/klog-single-line-crlf", test_klog_single_line_crlf);
     test_run("text/klog-joined-detail", test_klog_joined_detail);
     test_run("text/klog-value-blocks", test_klog_value_blocks);

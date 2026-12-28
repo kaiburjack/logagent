@@ -1154,11 +1154,22 @@ static void test_common_profiles(void)
     select_format(&f, "builtin.klog_common");
     const char *block = "E0203 21:49:52.058394       1 ctrl.go:12] \"failed\" err=<\n\tone\n\ttwo\n >";
     CHECK(run(&f, block));
+    CHECK_U64(f.out.field_count, 3);
     field(&f, 0, "err", "one\ntwo");
+    field(&f, 1, "file", "ctrl.go");
+    field(&f, 2, "line", "12");
+    const char *pair_behind = "E0203 21:49:52.058394       1 ctrl.go:12] \"failed\" err=<\n\tone\n > id=7";
+    CHECK(run(&f, pair_behind));
+    CHECK_MEM(f.out.msg, f.out.msg_len, "\"failed\" err=<\n\tone\n > id=7");
+    CHECK_U64(f.out.field_count, 2);
+    field(&f, 0, "file", "ctrl.go");
+    field(&f, 1, "line", "12");
     f.json.max_field_bytes = 4;
     CHECK(run(&f, block));
     CHECK_MEM(f.out.msg, f.out.msg_len, "\"failed\" err=<\n\tone\n\ttwo\n >");
-    CHECK(!f.out.field_count);
+    CHECK_U64(f.out.field_count, 2);
+    field(&f, 0, "file", "c...");
+    field(&f, 1, "line", "12");
     teardown(&f);
 }
 

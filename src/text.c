@@ -2299,7 +2299,8 @@ static bool parse_redis_line(arena *scratch, const json_parse_config *cfg, const
     return accept(out, sev, line + i, len - i);
 }
 
-static bool klog_header(const char *line, size_t len, log_severity *sev, size_t *payload)
+static bool klog_header(const char *line, size_t len, log_severity *sev, token *caller,
+                        size_t *payload)
 {
     if (len < 30)
         return false;
@@ -2334,6 +2335,7 @@ static bool klog_header(const char *line, size_t len, log_severity *sev, size_t 
     if (!has_pid && (colon + 1 == i || skip_digits(line, colon + 1, i) != i ||
                      !mem_find(line + file, '.', colon - file)))
         return false;
+    *caller = (token){ line + file, i - file };
     i++;
     if (i < len && line[i] == ' ')
         i++;
@@ -2344,8 +2346,9 @@ static bool klog_header(const char *line, size_t len, log_severity *sev, size_t 
 bool text_klog_header(const char *line, size_t len)
 {
     log_severity sev;
+    token        caller;
     size_t       at;
-    return klog_header(line, len, &sev, &at);
+    return klog_header(line, len, &sev, &caller, &at);
 }
 
 static void keep_payload(parsed_line *out, const char *p, size_t n)
@@ -2484,8 +2487,9 @@ static bool parse_klog_line(arena *scratch, const json_parse_config *cfg, const 
                             size_t len, parsed_line *out)
 {
     log_severity sev;
+    token        caller;
     size_t       at;
-    if (!klog_header(line, len, &sev, &at))
+    if (!klog_header(line, len, &sev, &caller, &at))
         return false;
 
     const char *p  = line + at;
@@ -2529,6 +2533,7 @@ static bool parse_klog_line(arena *scratch, const json_parse_config *cfg, const 
         klog_detail(scratch, out, cfg, p, n, nl ? (size_t)(nl - p) + 1 : n, len - at);
     else if (out->msg == p)
         out->msg_len = len - at; // Preserve a trailing CR in the raw payload.
+    add_named(scratch, out, cfg, "caller", caller.s, caller.len);
     out->severity = sev;
     out->matched  = true;
     return true;
