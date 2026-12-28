@@ -2612,7 +2612,7 @@ A pair is not always written tightly, and a key is not always a bare word. These
 
 | spelling | where it comes from |
 |---|---|
-| `"key" : "value"`, `key = value` | blanks around the separator: Jackson's pretty printer, INI, TOML, HCL |
+| `"key" : "value"`, `key = value` | blanks around the separator: Jackson's pretty printer, INI, TOML, HCL. A tab may be written as `\t` |
 | `"key"=>"value"`, `:key => 'value'` | a rocket: Ruby, PHP, Elixir |
 | `'key': 'value'` | apostrophes around the key: Python's `dict` repr |
 | `user[key]=value`, `{"user[key]":"value"}` | a form body's brackets: Rails, PHP; also as a JSON key, and as a lifted field's name |
@@ -2634,8 +2634,12 @@ Also:
   as one.
 - **A header's value is everything the header says.** `Authorization: Token …`, `ApiKey …` and
   `Negotiate …` are masked with their scheme, as `Bearer …` is. A `Cookie` or `Set-Cookie` is
-  masked with every cookie and attribute after the first, a `Digest` with its fields. The value
-  ends at the next header: a name and a colon.
+  masked with every cookie and attribute after the first, a `Digest` with its fields. So is a
+  signature with its parameters: `SharedAccessSignature …`, and every scheme that names its hash,
+  such as `AWS4-HMAC-SHA256 …`. The value ends at the next header: a name and a colon. Behind an
+  equal sign only `Bearer` and `Basic` take the next word with them. In
+  `authorization=Token hunter2` the second word stays readable, because the next word of such a
+  line is usually a pair of its own.
 
 **A match hides nothing.** A masked value, and whatever is glued on after it, is scanned too. In
 `token=x_db_password: "y"`, a value is followed by another pair, and both values are masked. A
@@ -2645,7 +2649,7 @@ credential glued into a key, or a key glued to the end of a credential, is each 
 
 | shape | what it recognises |
 |---|---|
-| `bearer` | `Bearer <token>` and `Basic <token>`. The scheme word stays and the token goes, with any spaces or tabs between them, and with a `/`, `+` or `=` an encoder escaped (`\/`, `\u002B`) inside it. A token under 16 bytes is prose, unless it follows `Basic` and decodes to a user, a colon and a password (`cm9vdDpyb290` is `root:root`) |
+| `bearer` | `Bearer <token>` and `Basic <token>`. The scheme word stays and the token goes, with any spaces or tabs between them, also a tab written as `\t`, and with a `/`, `+` or `=` an encoder escaped (`\/`, `\u002B`) inside it. A token under 16 bytes is prose, unless it follows `Basic` and decodes to a user, a colon and a password (`cm9vdDpyb290` is `root:root`) |
 | `jwt` | a compact JWT. Both leading segments must start with `eyJ`, which keeps ordinary base64 out. A truncated two-segment token still matches |
 | `aws_key` | an AWS access key ID: `AKIA` plus exactly sixteen of `[A-Z0-9]`, word-bounded |
 | `gcp_key` | a GCP API key (`AIza` + 35), an OAuth access token (`ya29.` + a long run), a GCS HMAC access ID for the S3-interoperable API (`GOOG1` + 20 or more) |

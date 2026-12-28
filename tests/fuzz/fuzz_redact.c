@@ -26,6 +26,9 @@ static const struct {
     { " \\u0022password\\u0022:\\u0022SEKRIT8value\\u0022 ", "SEKRIT8value", false },
     { " token\\u003dSEKRIT9value ", "SEKRIT9value", false },
     { " \x1b[36msecret\x1b[0m=SEKRIT10value ", "SEKRIT10value", false },
+    { " x-auth: AWS4-HMAC-SHA256 Credential=a, SignedHeaders=b;c, Signature=SEKRIT11value ",
+      "SEKRIT11value", false },
+    { " Bearer\\tSEKRIT12valuevaluevaluevalue ", "SEKRIT12valuevaluevaluevalue", true },
 };
 static constexpr unsigned NPLANTS = (unsigned)(sizeof PLANTS / sizeof PLANTS[0]);
 

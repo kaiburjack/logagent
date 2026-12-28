@@ -455,7 +455,7 @@ static void test_near_misses_cost_a_walk(void)
     static const char *const UNITS[] = {
         "eyJ-", "AIza-", "-e", "GOOG1-", "a.b_", "\"a", "\\u0022", "\\x5C\\x22", "\\u0022token\\u0022 ",
         "[token]\\u0022 ", "token\\u003d ", "token\\", "token\x1b[0m ", "token\x1b[0m\x1b[1m", "token\x1b[",
-        "token\\u001b[0m ", "\x1b[0;",
+        "token\\u001b[0m ", "\x1b[0;", "Bearer\\t ", "basic\\u0009", "bearer\\",
     };
     static char              line[256 * 1024];
     static redact_span       spans[REDACT_MAX_SPANS];
@@ -939,12 +939,122 @@ static void test_a_header_value_is_masked_whole(void)
     CHECK_MASKED(&r, "Cookie: a=1; sessionid=S3ssion; theme=dark next",
                  "Cookie: [REDACTED] next", 1);
     CHECK_MASKED(&r, "Set-Cookie: sid=abc123; Path=/; HttpOnly", "Set-Cookie: [REDACTED]", 1);
+    CHECK_MASKED(&r, "Set-Cookie: sid=abc123; HttpOnly; Path=/ next", "Set-Cookie: [REDACTED] next", 1);
+    CHECK_MASKED(&r, "Cookie: a=1; ", "Cookie: [REDACTED]; ", 1);
+    CHECK_MASKED(&r, "Authorization: Token abc; see below", "Authorization: [REDACTED]; see below", 1);
+    CHECK_MASKED(&r, "Authorization: Digest u=\"bob\",r=\"x\" done", "Authorization: [REDACTED] done", 1);
     CHECK_MASKED(&r,
                  "Authorization: Digest username=\"bob\", realm=\"x\", response=\"6629fae4\" done",
                  "Authorization: [REDACTED] done", 1);
     CHECK_MASKED(&r, "x-api-key: abc123, user-agent: curl", "x-api-key: [REDACTED], user-agent: curl",
                  1);
     CHECK_MASKED(&r, "password: abc, user: bob", "password: [REDACTED], user: bob", 1);
+}
+
+static void test_a_signed_header_is_masked_whole(void)
+{
+    redact_rule r = header_rule();
+    CHECK_MASKED(&r,
+                 "Authorization: AWS4-HMAC-SHA256 Credential=ID/20220830/us-east-1/ec2/aws4_request, "
+                 "SignedHeaders=host;x-amz-date, Signature=fe5f80f7 done",
+                 "Authorization: [REDACTED] done", 1);
+    CHECK_MASKED(&r,
+                 "Authorization: AWS4-ECDSA-P256-SHA256 Credential=ID/20220830/s3/aws4_request,"
+                 "SignedHeaders=host;x-amz-date;x-amz-region-set,Signature=30450221 done",
+                 "Authorization: [REDACTED] done", 1);
+    CHECK_MASKED(&r,
+                 "> authorization: EG1-HMAC-SHA256 client_token=a-1;access_token=a-2;"
+                 "timestamp=20220830T12:00:00+0000;nonce=n1;signature=dGVzdA== done",
+                 "> authorization: [REDACTED] done", 1);
+    CHECK_MASKED(&r,
+                 "Authorization: HMAC-SHA256 Credential=id&SignedHeaders=x-ms-date;host&"
+                 "Signature=dGVzdA== done",
+                 "Authorization: [REDACTED] done", 1);
+    CHECK_MASKED(&r,
+                 "Authorization: SharedAccessSignature sr=https%3A%2F%2Fns.example&sig=dGVzdA%3D&"
+                 "se=1438205742&skn=key done",
+                 "Authorization: [REDACTED] done", 1);
+    CHECK_MASKED(&r, "Authorization: SCRAM-SHA-256 sid=AAAABBBB,data=Yz1iaXdzLHI9 done",
+                 "Authorization: [REDACTED] done", 1);
+    CHECK_MASKED(&r, "Authorization: Api-Token dt0c01.ST2EY.XB3 done", "Authorization: [REDACTED] done", 1);
+    CHECK_MASKED(&r, "Authorization: Zoho-oauthtoken 1000.8cb99d.9be93 done", "Authorization: [REDACTED] done", 1);
+
+    CHECK_MASKED(&r,
+                 "{\"out\":\"PUT / HTTP/1.1\\r\\nAuthorization: AWS4-HMAC-SHA256 Credential=ID/s3, "
+                 "SignedHeaders=host;x-amz-date, Signature=fe5f80f7\\r\\nHost: x\\r\\n\"}",
+                 "{\"out\":\"PUT / HTTP/1.1\\r\\nAuthorization: [REDACTED]\\r\\nHost: x\\r\\n\"}", 1);
+    CHECK_MASKED(&r,
+                 "{\"h\":\"Authorization: AWS4-HMAC-SHA256 Credential\\u003dID/s3, "
+                 "SignedHeaders\\u003dhost;x-amz-date, Signature\\u003dfe5f80f7\",\"n\":1}",
+                 "{\"h\":\"Authorization: [REDACTED]\",\"n\":1}", 1);
+    CHECK_MASKED(&r,
+                 "{\"h\":\"Authorization: SharedAccessSignature sr\\u003dx\\u0026sig\\u003ddGVzdA%3D"
+                 "\\u0026se\\u003d1\",\"n\":1}",
+                 "{\"h\":\"Authorization: [REDACTED]\",\"n\":1}", 1);
+
+    CHECK_MASKED(&r, "authorization: abc-123 user=bob status=200",
+                 "authorization: [REDACTED] user=bob status=200", 1);
+    CHECK_MASKED(&r, "token: refresh /login?next=/home&user=bob", "token: [REDACTED]&user=bob", 1);
+    CHECK_MASKED(&r, "auth=scram-sha-256 user=bob", "auth=[REDACTED] user=bob", 1);
+    CHECK_MASKED(&r, "Authorization: X-SHA256 a=b, c=d", "Authorization: [REDACTED]", 1);
+    CHECK_MASKED(&r, "Authorization: Acme-SHA-999 a=b, c=d", "Authorization: [REDACTED]", 1);
+    CHECK_MASKED(&r, "Authorization: -SHA a=b, c=d", "Authorization: [REDACTED] a=b, c=d", 1);
+    CHECK_MASKED(&r, "secret: kube-system/ca-sha256 not found", "secret: [REDACTED] not found", 1);
+    CHECK_MASKED(&r, "password: correct-horse-battery-staple next", "password: [REDACTED] next", 1);
+    CHECK_MASKED(&r, "scope AWS4-HMAC-SHA256 SignedHeaders=host;x-amz-date",
+                 "scope AWS4-HMAC-SHA256 SignedHeaders=host;x-amz-date", 0);
+}
+
+static void test_a_tab_an_encoder_wrote_after_the_scheme(void)
+{
+    redact_rule r = header_rule();
+    CHECK_MASKED(&r, "{\"h\":\"x Bearer\\tabcdefghijklmnopqrstuvwxyz\"}",
+                 "{\"h\":\"x Bearer\\t[REDACTED]\"}", 1);
+    CHECK_MASKED(&r, "{\"h\":\"x Basic\\t cm9vdDpyb290\"}", "{\"h\":\"x Basic\\t [REDACTED]\"}", 1);
+    CHECK_MASKED(&r, "{\"m\":\"{\\\"h\\\":\\\"x Bearer\\\\tabcdefghijklmnopqrstuvwxyz\\\"}\"}",
+                 "{\"m\":\"{\\\"h\\\":\\\"x Bearer\\\\t[REDACTED]\\\"}\"}", 1);
+    CHECK_MASKED(&r, "x Bearer\\u0009abcdefghijklmnopqrstuvwxyz\\x09basic\\x09cm9vdDpyb290",
+                 "x Bearer\\u0009[REDACTED]\\x09basic\\x09[REDACTED]", 2);
+    CHECK_MASKED(&r, "x Bearer t0123456789abcdef", "x Bearer [REDACTED]", 1);
+    CHECK_MASKED(&r, "x Bearer\\t0123456789abcdef auth\\Bearer 0123456789abcdef",
+                 "x Bearer\\t[REDACTED] auth\\Bearer [REDACTED]", 2);
+    CHECK_MASKED(&r, "{\"m\":\"{\\\"h\\\":\\\"x Bearer abcdefghijklmnop\\\\u002Bqrs\\\\\\/tuv\\\"}\"}",
+                 "{\"m\":\"{\\\"h\\\":\\\"x Bearer [REDACTED]\\\"}\"}", 1);
+    CHECK_MASKED(&r, "{\"m\":\"{\\\"h\\\":\\\"x Bearer abcdefghijklmnop\\\\/qrs\\\"}\"}",
+                 "{\"m\":\"{\\\"h\\\":\\\"x Bearer [REDACTED]\\\"}\"}", 1);
+    CHECK_MASKED(&r,
+                 "{\"out\":\"GET /\\nAuthorization: Bearer\\tabcdefghijklmnopqrstuvwxyz\\nHost: x\"}",
+                 "{\"out\":\"GET /\\nAuthorization: [REDACTED]\\nHost: x\"}", 1);
+    CHECK_MASKED(&r, "{\"out\":\"GET /\\nAuthorization: Token\\t9944b09199c6\\nHost: x\"}",
+                 "{\"out\":\"GET /\\nAuthorization: [REDACTED]\\nHost: x\"}", 1);
+
+    static const char *const LINES[] = {
+        "open D:\\src\\basic\\testsomethinglongname.cs", "Basic\\training was completed",
+        "the pattern Bearer\\s+[A-Za-z0-9._~+-]+ matches", "Bearer\\t", "Basic\\", "bearer",
+        "\\bearer\\t0123456789abcdef", "{\"h\":\"WWW-Authenticate: Bearer\\nX-Envoy-Upstream-Service-Time: 5\"}",
+    };
+    for (size_t i = 0; i < _Countof(LINES); i++)
+        CHECK_MASKED(&r, LINES[i], LINES[i], 0);
+}
+
+static void test_a_tab_an_encoder_wrote_round_the_separator(void)
+{
+    redact_rule r = header_rule();
+    CHECK_MASKED(&r, "{\"h\":\"user:\\tbob\\npassword:\\thunter2\\nhost:\\tdb1\"}",
+                 "{\"h\":\"user:\\tbob\\npassword:\\t[REDACTED]\\nhost:\\tdb1\"}", 1);
+    CHECK_MASKED(&r, "{\"h\":\"password:\\t\\\"hunter two\\\"\",\"n\":1}",
+                 "{\"h\":\"password:\\t\\\"[REDACTED]\\\"\",\"n\":1}", 1);
+    CHECK_MASKED(&r, "{\"h\":\"password\\t=\\t'hunter two'\\tnext\"}",
+                 "{\"h\":\"password\\t=\\t'[REDACTED]'\\tnext\"}", 1);
+    CHECK_MASKED(&r, "{\"h\":\"Authorization:\\tToken 9944b09199c6\\nHost: x\"}",
+                 "{\"h\":\"Authorization:\\t[REDACTED]\\nHost: x\"}", 1);
+    CHECK_MASKED(&r, "{\"h\":\"Authorization:\\tDigest username=\\\"bob\\\", response=\\\"66\\\"\\r\\nHost: x\"}",
+                 "{\"h\":\"Authorization:\\t[REDACTED]\\r\\nHost: x\"}", 1);
+    CHECK_MASKED(&r, "{\"m\":\"{\\\"h\\\":\\\"password:\\\\thunter2\\\\nuser:\\\\tbob\\\"}\"}",
+                 "{\"m\":\"{\\\"h\\\":\\\"password:\\\\t[REDACTED]\\\\nuser:\\\\tbob\\\"}\"}", 1);
+    CHECK_MASKED(&r, "{\"h\":\"password=\\token=hunter2\"}", "{\"h\":\"password=\\token=[REDACTED]\"}", 1);
+    CHECK_MASKED(&r, "{\"h\":\"password:\\t\\nhost:\\tdb1\"} {\"h\":\"password=\\tuser=bob\"} {\"h\":\"NAME\\tpassword\\tTYPE\"}",
+                 "{\"h\":\"password:\\t\\nhost:\\tdb1\"} {\"h\":\"password=\\tuser=bob\"} {\"h\":\"NAME\\tpassword\\tTYPE\"}", 0);
 }
 
 static void test_a_value_ends_where_the_next_pair_begins(void)
@@ -1179,9 +1289,12 @@ static size_t put_piece(char *out, size_t cap, const redact_rule *r)
     static const char *const VALUES[] = { "hunter2", "\"quoted value\"", "'single'", "\\\"esc\\\"",
                                           "Bearer abcdefghijklmnopqrstu", "Basic cm9vdDpyb290",
                                           "x", "", "[REDACTED]", "a,b;c&d", "\\u0022x\\u0022",
-                                          "\\x22a\\x5C\\x22b\\x22", "\\u0027x\\u0027", "p\\u0026w" };
+                                          "\\x22a\\x5C\\x22b\\x22", "\\u0027x\\u0027", "p\\u0026w",
+                                          "AWS4-HMAC-SHA256 Credential=a, SignedHeaders=b;c, Signature=d",
+                                          "SharedAccessSignature sr=a&sig=b", "Token\\tabc" };
     static const char *const SHAPES[] = {
         "Bearer abcdefghijklmnopqrstuvwxyz", "bearer 0123456789abcdef", "BASIC cm9vdDpyb290",
+        "Bearer\\tabcdefghijklmnopqrstuvwxyz", "basic\\\\t cm9vdDpyb290", "basic\\x09cm9vdDpyb290",
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2ln", "eyJhbGciOiJIUzI1NiJ9.",
         "AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOPQ", ("AIza" "SyA-0123456789abcdefghijklmnopqrstu"),
         "ya29.a0AfH6SMBxxxxxxxxxxxxxxxxxxxxx", "GOOG1ABCDEFGHIJKLMNOPQRSTU",
@@ -1189,7 +1302,8 @@ static size_t put_piece(char *out, size_t cap, const redact_rule *r)
         "-----BEGIN PRIVATE KEY-----", "-----BEGIN CERTIFICATE-----",
     };
     static const char *const NEAR[] = { "pass", "tok", "AKI", "eyX", "----", "Bear", "ya2", "GOO",
-                                        "AIz", "oauth", "secre", "--- ", "basicly", "eyJ" };
+                                        "AIz", "oauth", "secre", "--- ", "basicly", "eyJ",
+                                        "Bearer\\", "basic\\t" };
     size_t n = 0;
     switch (rnd(7)) {
     case 0:
@@ -1899,6 +2013,11 @@ void suite_redact(void)
     test_run("redact/near_misses_cost_a_walk", test_near_misses_cost_a_walk);
     test_run("redact/a_wrapped_value_is_masked_whole", test_a_wrapped_value_is_masked_whole);
     test_run("redact/a_header_value_is_masked_whole", test_a_header_value_is_masked_whole);
+    test_run("redact/a_signed_header_is_masked_whole", test_a_signed_header_is_masked_whole);
+    test_run("redact/a_tab_an_encoder_wrote_after_the_scheme",
+             test_a_tab_an_encoder_wrote_after_the_scheme);
+    test_run("redact/a_tab_an_encoder_wrote_round_the_separator",
+             test_a_tab_an_encoder_wrote_round_the_separator);
     test_run("redact/a_value_ends_where_the_next_pair_begins",
              test_a_value_ends_where_the_next_pair_begins);
     test_run("redact/blanks_round_the_separator", test_blanks_round_the_separator);

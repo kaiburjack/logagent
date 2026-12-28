@@ -156,7 +156,7 @@ static bool tail_is(const char *tok, size_t p, size_t tok_len, const char *key)
     return p + j == tok_len && key[j] == '\0';
 }
 
-enum { OPEN_KEY, OPEN_CASELESS, OPEN_EXACT };
+enum { OPEN_KEY, OPEN_SCHEME, OPEN_EXACT };
 
 // NEON indexes 32 entries at once. Check the high nibble on the first
 // two bytes too, so digits rarely trigger full checks for short keys.
@@ -275,11 +275,11 @@ static bool open_at(const redact_plan *pl, unsigned o, const char *s, size_t len
             if (key_fold(t[i]) != key_fold(lit[i]))
                 return false;
         return true;
-    case OPEN_CASELESS:
+    case OPEN_SCHEME:
         for (size_t i = 0; i < n; i++)
-            if ((char)(t[i] | 0x20) != (char)(lit[i] | 0x20))
+            if ((char)(t[i] | 0x20) != lit[i])
                 return false;
-        return true;
+        return t + n < s + len && (t[n] == ' ' || t[n] == '\t' || t[n] == '\\');
     default:
         return memcmp(t, lit, n) == 0;
     }
@@ -342,10 +342,8 @@ void redact_plan_init(redact_plan *plan, const redact_rule *r)
     plan->checked_spring = false;
     plan->spring_keys    = true;
     if (r->shapes & REDACT_SHAPE_BEARER) {
-        open_add(plan, &turn, "bearer ", 7, OPEN_CASELESS);
-        open_add(plan, &turn, "basic ", 6, OPEN_CASELESS);
-        open_add(plan, &turn, "bearer\t", 7, OPEN_CASELESS);
-        open_add(plan, &turn, "basic\t", 6, OPEN_CASELESS);
+        open_add(plan, &turn, "bearer", 6, OPEN_SCHEME);
+        open_add(plan, &turn, "basic", 5, OPEN_SCHEME);
     }
     if (r->shapes & REDACT_SHAPE_JWT)
         open_add(plan, &turn, "eyJ", 3, OPEN_EXACT);
@@ -758,20 +756,11 @@ static sign escape_at(const char *s, size_t len, size_t j)
 // The scanner and the short Basic check must accept the same JSON escapes.
 static size_t bearer_escape(const char *s, size_t n, char *out)
 {
-    if (n >= 2 && s[1] == '/') {
-        *out = '/';
-        return 2;
-    }
-    if (n < 6 || s[1] != 'u' || s[2] != '0' || s[3] != '0')
+    sign x = sign_at(s, n, 0);
+    if (x.c != '+' && x.c != '/' && x.c != '=')
         return 0;
-    int lo = s[5] | 0x20;
-    if (s[4] == '2' && (lo == 'b' || lo == 'f'))
-        *out = lo == 'b' ? '+' : '/';
-    else if (s[4] == '3' && lo == 'd')
-        *out = '=';
-    else
-        return 0;
-    return 6;
+    *out = x.c;
+    return x.width;
 }
 
 static bool basic_is_user_and_password(const char *tok, size_t n)
@@ -811,10 +800,17 @@ static bool basic_is_user_and_password(const char *tok, size_t n)
     return colon;
 }
 
-static size_t skip_scheme_gap(const char *s, size_t len, size_t j)
+static size_t skip_blanks(const char *s, size_t len, size_t j)
 {
-    while (j < len && (s[j] == ' ' || s[j] == '\t'))
-        j++;
+    while (j < len && (s[j] == ' ' || s[j] == '\t' || s[j] == '\\')) {
+        sign   x = sign_at(s, len, j);
+        size_t e = j + x.width;
+        if (x.c == '\\' && e < len && s[e] == 't')
+            e++;
+        else if (x.c != ' ' && x.c != '\t')
+            break;
+        j = e;
+    }
     return j;
 }
 
@@ -845,8 +841,8 @@ static bool scan_bearer(const char *s, size_t len, size_t i, size_t *tok_start, 
         wlen = 5;
     else
         return false;
-    size_t t0 = skip_scheme_gap(s, len, i + wlen);
-    if (t0 == i + wlen)
+    size_t t0 = skip_blanks(s, len, i + wlen);
+    if (t0 == i + wlen || (s[i + wlen] == '\\' && i > 0 && s[i - 1] == '\\'))
         return false;
     size_t j = bearer_token_end(s, len, t0);
     if (j - t0 < BEARER_MIN_TOKEN &&
@@ -1016,17 +1012,6 @@ static size_t token_next(const char *s, size_t stop, size_t i, bool gates)
                 i++;
     }
     return i;
-}
-
-static size_t skip_blanks(const char *s, size_t len, size_t j)
-{
-    while (j < len && (s[j] == ' ' || s[j] == '\t' || s[j] == '\\')) {
-        sign x = sign_at(s, len, j);
-        if (x.c != ' ' && x.c != '\t')
-            break;
-        j += x.width;
-    }
-    return j;
 }
 
 static size_t csi_end(const char *s, size_t len, size_t i)
@@ -1209,7 +1194,9 @@ static bool parameter_begins(const char *s, size_t len, size_t at)
     return n > at && (n == len || c == '=' || c == ';');
 }
 
-static size_t unquoted_end(const char *s, size_t len, size_t from, bool colon, size_t unit)
+enum { VALUE_PLAIN, VALUE_HEADER, VALUE_SIGNED };
+
+static size_t unquoted_end(const char *s, size_t len, size_t from, unsigned kind, size_t unit)
 {
     char last = 0;
     for (size_t j = from; j < len;) {
@@ -1223,7 +1210,7 @@ static size_t unquoted_end(const char *s, size_t len, size_t from, bool colon, s
         switch (x.c) {
         case '"':
         case '\'': {
-            bool param = colon && last == '=';
+            bool param = kind && last == '=';
             if (!param && !string_prefix(s, from, j))
                 return j;
             next = quoted_end(s, len, j, x);
@@ -1254,7 +1241,7 @@ static size_t unquoted_end(const char *s, size_t len, size_t from, bool colon, s
             bool   blank = k < len && s[k] == ' ';
             if (blank)
                 k++;
-            if (colon && x.c != '&' &&
+            if (kind && (x.c != '&' || kind == VALUE_SIGNED) &&
                 (x.c == ';' ? parameter_begins(s, len, k) : pair_begins(s, len, k, '='))) {
                 next = k;
                 break;
@@ -1274,12 +1261,26 @@ static size_t unquoted_end(const char *s, size_t len, size_t from, bool colon, s
     return len;
 }
 
+static bool signing_scheme(const char *s, size_t from, size_t to)
+{
+    static constexpr char SAS[] = "sharedaccesssignature";
+    if (lit_ci(s, to, from, SAS, sizeof(SAS) - 1))
+        return true;
+    for (size_t i = from; i < to; i++)
+        if (!word_char(s[i]) && s[i] != '-')
+            return false;
+    size_t end = to;
+    while (end - from > 5 && (unsigned char)s[end - 1] <= '9')
+        end--;
+    return end - from >= 5 && lit_ci(s, to, end - 4, "-sha", 4);
+}
+
 static bool scheme_word(const char *s, size_t from, size_t to)
 {
     if (to - from < 2 || to - from > 16)
         return false;
     for (size_t i = from; i < to; i++)
-        if ((unsigned char)((s[i] | 0x20) - 'a') > 'z' - 'a')
+        if ((unsigned char)((s[i] | 0x20) - 'a') > 'z' - 'a' && (s[i] != '-' || i == from))
             return false;
     return true;
 }
@@ -1403,21 +1404,22 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
         *v1 = closing_sign(s, len, j, open);
     } else {
         *v0 = j;
-        *v1 = unquoted_end(s, len, j, colon, unit);
-        size_t tok = *v0;
-        while (*v1 < len && (s[*v1] == ' ' || s[*v1] == '\t')) {
+        *v1 = unquoted_end(s, len, j, colon ? VALUE_HEADER : VALUE_PLAIN, unit);
+        size_t tok = *v0, gap = skip_blanks(s, len, *v1);
+        while (gap > *v1) {
             bool known = (*v1 - tok == 6 && lit_ci(s, len, tok, "bearer", 6)) ||
                          (*v1 - tok == 5 && lit_ci(s, len, tok, "basic", 5));
-            bool other = !known && colon && tok == *v0 && scheme_word(s, tok, *v1);
-            if (!known && !other)
+            bool first = colon && tok == *v0;
+            bool signs = first && signing_scheme(s, tok, *v1);
+            if (!known && !signs && !(first && scheme_word(s, tok, *v1)))
                 break;
-            size_t gap = skip_scheme_gap(s, len, *v1);
-            size_t t   = other ? unquoted_end(s, len, gap, true, unit)
-                               : bearer_token_end(s, len, gap);
+            size_t t = known ? bearer_token_end(s, len, gap)
+                             : unquoted_end(s, len, gap, signs ? VALUE_SIGNED : VALUE_HEADER, unit);
             if (t == gap)
                 break;
             tok = gap;
             *v1 = t;
+            gap = skip_blanks(s, len, t);
         }
 
         size_t pem_end;

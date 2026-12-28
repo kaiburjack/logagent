@@ -48,7 +48,7 @@ typedef struct {
         uint8_t     len;
         uint8_t     at;
         uint8_t     how;
-    } open[REDACT_MAX_KEYS + 10];
+    } open[REDACT_MAX_KEYS + 8];
     uint8_t  open_count;
     uint8_t  open_min;
     uint8_t  scan_min;
