@@ -1172,6 +1172,8 @@ static size_t closing_sign(const char *s, size_t len, size_t at, sign open)
         }
         if (s[j] == *text && (run & low) == open.run && len - j >= n && memcmp(s + j, text, n) == 0)
             return j - open.run;
+        if (s[j] == open.c && quote_depth(run) < open.run)
+            return j - quote_depth(run);
         size_t code = n > 1 ? code_width(s, len, j) : 0;
         if (code && sign_at(s, len, j - 1).c == '\\')
             j += code - 1 + sign_at(s, len, j + code).width;
@@ -1180,17 +1182,22 @@ static size_t closing_sign(const char *s, size_t len, size_t at, sign open)
     return len;
 }
 
+static bool closed_at(const char *s, size_t len, size_t at, sign open)
+{
+    return at < len && sign_at(s, len, at).run == open.run;
+}
+
 static size_t quoted_end(const char *s, size_t len, size_t at, sign open)
 {
     size_t close = closing_sign(s, len, at, open);
-    return close < len ? close + open.width : len;
+    return closed_at(s, len, close, open) ? close + open.width : close;
 }
 
 static size_t wrapped_end(const char *s, size_t len, size_t at)
 {
     char   open  = sign_at(s, len, at).c;
     char   close = open == '(' ? ')' : open == '[' ? ']' : '}';
-    size_t depth = 0;
+    size_t depth = 0, run = 0;
     for (size_t j = at; j < len;) {
         if (word_char(s[j])) {
             j++;
@@ -1198,6 +1205,9 @@ static size_t wrapped_end(const char *s, size_t len, size_t at)
         }
         sign x = sign_at(s, len, j);
         if (quote_sign(x)) {
+            if (x.c == '"' && x.run < run)
+                return j;
+            run = x.c == '"' ? x.run : run;
             j = quoted_end(s, len, j, x);
             continue;
         }
@@ -1505,6 +1515,29 @@ static bool next_element(const char *s, size_t len, size_t j, sign quote, size_t
            sign_at(s, len, skip_space(s, len, *v1 + open.width)).c != ':';
 }
 
+static bool closes_string(const char *s, size_t len, size_t from, size_t to, sign quote)
+{
+    static constexpr char SIGNS[] = "([{,;:+)]}";
+    size_t at = from + (from < to && s[from] == ' '), j = at;
+    while (j < to && memchr(SIGNS, s[j], sizeof(SIGNS) - 1))
+        j++;
+    if (j > at) {
+        size_t run = sign_at(s, len, j).run;
+        return !memchr(SIGNS, s[at], 3) &&
+               (j == to || (blank_width(s, len, j) && (!run || run == escape_unit(quote.run))));
+    }
+    while (j < to && key_char(s[j]))
+        j++;
+    if (at == from || j == at || j == to || s[j] != '=')
+        return false;
+    if (!closed_at(s, len, to, quote))
+        return j + 1 < to && s[j + 1] != '=';
+    size_t next  = to + quote.width;
+    sign   after = sign_at(s, len, next);
+    return next < len && !blank_width(s, len, next) &&
+           (after.run > quote.run || !(class_of(after.c) & C_VEND));
+}
+
 static size_t run_between(const char *s, size_t len, size_t from, size_t to)
 {
     size_t run = 0;
@@ -1594,8 +1627,9 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
         j = key_closed(s, len, k0, j);
     }
 
-    j        = skip_gap(s, len, j);
-    sign sep = sign_at(s, len, j);
+    bool closed = j > k0 + klen;
+    j           = skip_gap(s, len, j);
+    sign sep    = sign_at(s, len, j);
     if (!separator_sign(sep))
         return s[k0] == '-' && match_option(s, len, k0, k0 + klen, v0, v1, quoted);
     bool colon = sep.c == ':';
@@ -1648,6 +1682,8 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
     if (*quoted) {
         *v0 = j + open.width;
         *v1 = closing_sign(s, len, j, open);
+        if (!closed && closes_string(s, len, *v0, *v1, open))
+            return false;
     } else {
         *v0 = j;
         *v1 = unquoted_end(s, len, j, colon ? VALUE_HEADER : VALUE_PLAIN, unit);

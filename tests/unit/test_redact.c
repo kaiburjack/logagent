@@ -2060,6 +2060,78 @@ static void test_a_value_ends_at_its_own_closing_sign(void)
     CHECK_MASKED(&r, "C:\\temp password=ab\\cd", "C:\\temp password=[REDACTED]", 1);
 }
 
+static void test_a_value_ends_with_the_string_around_it(void)
+{
+    redact_rule r = header_rule();
+    CHECK_MASKED(&r, "{\"body\":\"{\\\"password\\\":\\\"hun\",\"status\":400,\"err\":\"\\\"x\\\"\"}",
+                 "{\"body\":\"{\\\"password\\\":\\\"[REDACTED]\",\"status\":400,\"err\":\"\\\"x\\\"\"}", 1);
+    CHECK_MASKED(&r, "{\"body\":\"{\\\"password\\\":\\\"hun\\\\\",\"n\":1}",
+                 "{\"body\":\"{\\\"password\\\":\\\"[REDACTED]\",\"n\":1}", 1);
+    CHECK_MASKED(&r, "{\"body\":\"{\\u0022password\\u0022:\\u0022hun\",\"n\":\"\\u0022x\\u0022\"}",
+                 "{\"body\":\"{\\u0022password\\u0022:\\u0022[REDACTED]\",\"n\":\"\\u0022x\\u0022\"}", 1);
+    CHECK_MASKED(&r, "{\"log\":\"{\\\"body\\\":\\\"{\\\\\\\"password\\\\\\\":\\\\\\\"hun\\\",\\\"n\\\":4}\",\"m\":1}",
+                 "{\"log\":\"{\\\"body\\\":\\\"{\\\\\\\"password\\\\\\\":\\\\\\\"[REDACTED]\\\",\\\"n\\\":4}\",\"m\":1}", 1);
+    CHECK_MASKED(&r, "{\"h\":\"Authorization: Digest username=\\\"bo\",\"n\":1}",
+                 "{\"h\":\"Authorization: [REDACTED]\",\"n\":1}", 1);
+    CHECK_MASKED(&r, "{\"body\":\"{\\\"secret\\\":{\\\"a\\\":\\\"b\\\",\\\"c\\\":\\\"d\",\"n\":1,\"o\":{}}",
+                 "{\"body\":\"{\\\"secret\\\":[REDACTED]\",\"n\":1,\"o\":{}}", 1);
+    CHECK_MASKED(&r, "{\"m\":\"{\\\"password\\\":\\\"it's\\\",\\\"secret\\\":{\\\"a\\\":\\\"it's\\\"}}\",\"n\":1}",
+                 "{\"m\":\"{\\\"password\\\":\\\"[REDACTED]\\\",\\\"secret\\\":[REDACTED]}\",\"n\":1}", 2);
+    CHECK_MASKED(&r, "{'m': '{\\'password\\': \\'it\"s\\', \\'secret\\': [\\'a\\', \"b\"]}'}",
+                 "{'m': '{\\'password\\': \\'[REDACTED]\\', \\'secret\\': [REDACTED]}'}", 2);
+    CHECK_MASKED(&r, "x\\nsecret={\"a\":\"b\"} y", "x\\nsecret=[REDACTED] y", 1);
+    CHECK_MASKED(&r, "{\"m\":\"{\\\"secret\\\":[\\\"a\\\",'b']}\"}", "{\"m\":\"{\\\"secret\\\":[REDACTED]}\"}", 1);
+    CHECK_MASKED(&r, "{\\u0022password\\u0022:\\u0022a\\\"b\\u0022}",
+                 "{\\u0022password\\u0022:\\u0022[REDACTED]\\u0022}", 1);
+}
+
+static void test_a_quote_behind_a_key_may_close_a_string(void)
+{
+    static const char *const LINES[] = {
+        "{\"level\":\"ERROR\",\"msg\":\"failed to parse token:\",\"err\":\"unexpected EOF\"}",
+        "{\"log\":\"print(\\\"password:\\\", x)\"}",
+        "\"password=\"",
+        "password=\"",
+        "{\"n\":1,\"msg\":\"invalid token: \"}",
+        "{\"n\":1,\"msg\":\"invalid token: \"}\nnext",
+        "resp={\"err\":\"no token:\"}; took 5ms",
+        "{\"events\":[\"invalid token: \",[\"x\"]]}",
+        "{\"log\":\"print(\\\"password: \\\")\\nprint(\\\"x\\\")\"}",
+        "{\"h\":\"password:\\t\",\"n\":\"x\"}",
+        "('Enter password: ', 5)",
+        "    raise ValueError(\"Invalid token: \" + text)\nValueError: x",
+        "level=ERROR msg=\"failed to parse token:\" err=\"unexpected EOF\"",
+        "level=ERROR msg=\"failed to parse token:\" err=\"\\\"x\\\" y\"",
+        "\"Failed to get secret:\" path=\"/etc/x\" n=1",
+        "msg=\"Enter password: \" user=bob",
+        "{\"log\":\"msg=\\\"Enter password: \\\" user=bob\",\"n\":\"\\\"x\\\"\"}",
+    };
+    redact_rule r = std_rule();
+    for (size_t i = 0; i < _Countof(LINES); i++)
+        CHECK_MASKED(&r, LINES[i], LINES[i], 0);
+
+    CHECK_MASKED(&r, "{\"password\":\"+\",\"n\":1} {'password': ', '}",
+                 "{\"password\":\"[REDACTED]\",\"n\":1} {'password': '[REDACTED]'}", 2);
+    CHECK_MASKED(&r, "SECRET=\"{ \\\"key\\\": \\\"hunter2\\\" }\" secret: \"[ 1 ]\"",
+                 "SECRET=\"[REDACTED]\" secret: \"[REDACTED]\"", 2);
+    CHECK_MASKED(&r, "password=\"},]a\" secret=\"]\\nb\" token=\"+a/=\"",
+                 "password=\"[REDACTED]\" secret=\"[REDACTED]\" token=\"[REDACTED]\"", 3);
+    CHECK_MASKED(&r, "{\"m\":\"secret=\\\"]\\\\nb\\\"\"}", "{\"m\":\"secret=\\\"[REDACTED]\\\"\"}", 1);
+    CHECK_MASKED(&r, "password=\" user", "password=\"[REDACTED]", 1);
+    CHECK_MASKED(&r, "password=\"a=b", "password=\"[REDACTED]", 1);
+    CHECK_MASKED(&r, "password=\" =b", "password=\"[REDACTED]", 1);
+    CHECK_MASKED(&r, "password=\" two words", "password=\"[REDACTED]", 1);
+    CHECK_MASKED(&r, "(token: \" YWJjZGU=\"), x", "(token: \"[REDACTED]\"), x", 1);
+    CHECK_MASKED(&r, "token: \" YWJjZGU=\" x", "token: \"[REDACTED]\" x", 1);
+    CHECK_MASKED(&r, "token: \" YWJjZGU=\"", "token: \"[REDACTED]\"", 1);
+    CHECK_MASKED(&r, "token: \" YWJjZGU=", "token: \"[REDACTED]", 1);
+    CHECK_MASKED(&r, "token: \" YWJjZA==", "token: \"[REDACTED]", 1);
+    CHECK_MASKED(&r, "{\"log\":\"token: \\\" YWJjZGU=\\\"\\nnext\"}",
+                 "{\"log\":\"token: \\\"[REDACTED]\\\"\\nnext\"}", 1);
+    CHECK_MASKED(&r, "password=\" \" secret=\" a\" auth=\"=b\"",
+                 "password=\"[REDACTED]\" secret=\"[REDACTED]\" auth=\"[REDACTED]\"", 3);
+}
+
 static void test_escapes_inside_a_value_belong_to_it(void)
 {
     redact_rule r = std_rule();
@@ -2168,6 +2240,7 @@ static void test_every_prefix_is_read_within_its_bounds(void)
         "{\"dsn\":\"amqp:\\/\\/app:h\\u0026t@mq,x\\r\\nredis://:p@ss;w0rd@db:63\"}",
         "\\u003ca:password b='c'\\u003e <![CDATA[x!]]\\u003e \\u003c\\/a:password\\u003e",
         "--password \\\"a\\\\\\\"b\\\" --token \\u003cx\\u003e --secret a1 ['--auth', 'x', '--token', 'y'] \"--token\" \"z\"",
+        "password=\" user=\"b token: \") \"x {\\\"secret\\\":[\\\"a\\\",\\\"b\" x",
     };
     redact_rule r = std_rule();
     for (size_t i = 0; i < _Countof(LINES); i++) {
@@ -2296,6 +2369,10 @@ void suite_redact(void)
     test_run("redact/unicode_escape_before_a_key", test_unicode_escape_before_a_key);
     test_run("redact/signs_written_as_numbers", test_signs_written_as_numbers);
     test_run("redact/a_value_ends_at_its_own_closing_sign", test_a_value_ends_at_its_own_closing_sign);
+    test_run("redact/a_value_ends_with_the_string_around_it",
+             test_a_value_ends_with_the_string_around_it);
+    test_run("redact/a_quote_behind_a_key_may_close_a_string",
+             test_a_quote_behind_a_key_may_close_a_string);
     test_run("redact/escapes_inside_a_value_belong_to_it", test_escapes_inside_a_value_belong_to_it);
     test_run("redact/escaped_signs_without_a_secret", test_escaped_signs_without_a_secret);
     test_run("redact/texts_that_only_look_like_a_pair", test_texts_that_only_look_like_a_pair);

@@ -2628,7 +2628,9 @@ space, a line break, a quote, or a closing brace or parenthesis. It ends at a co
 an ampersand only where that character separates pairs: `password=p@ss,w0rd!` is one value, while
 `a=1, b=2`, `a=1&b=2` and `name=bob, password=x` are lists of pairs. A character written as a
 number does what the character does: `\u0026` separates pairs, and `\u002B` belongs to the value.
-Also:
+No value reaches past the string it stands in. If a program cut a request body to a length before
+it logged it, the members behind the body stay. A quote that closes the string around the key opens
+no value: `{"msg":"invalid token: ","code":7}` stays as it is. Also:
 
 - **A wrapped value is taken whole**, to the closer that balances it: `["a","b"]`, `{"k":"v"}`,
   `Some("x")`, `b'x'`. A list of header values or a nested object under a secret's name is masked
@@ -2692,7 +2694,7 @@ its own boundary.
 
 **Every ambiguity resolves toward masking.**
 
-- An unterminated quote masks to the end of the text.
+- An unterminated quote masks to the end of the string it stands in, or to the end of the text.
 - A PEM block whose END armor a size limit cut off masks everything after BEGIN.
 - More than 64 hits in one record mask from the last one to the end.
 - An allocation failure mid-rewrite replaces the whole value.
