@@ -1995,6 +1995,12 @@ The sink logs a warning once, and again when a token arrives.
 A plain Compute Engine instance has no `cluster-name` attribute, and off Google's infrastructure
 there are none.
 
+A cluster name or location that is not configured and that the metadata server does not have (`404`)
+is asked for again for up to 5 seconds before the first entries go out. After that they go out with
+an empty `cluster_name`, or with the machine's zone as their `location`, and a warning says that the
+cluster name is missing. The agent asks again once a minute. Once the server has the name, new
+entries carry it.
+
 Failures are handled as in the table below. A `401` or `403` also discards the token and fetches
 another before the retry, because tokens expire and IAM bindings change at run time. Re-sending a
 rejected token until it expired would fail for an hour after the binding was fixed.

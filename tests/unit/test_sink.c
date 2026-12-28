@@ -9,8 +9,10 @@
 #include <unistd.h>
 
 #include "deflate.h"
+#include "gcemeta.h"
 #include "grpc.h"
 #include "http.h"
+#include "log.h"
 #include "loop.h"
 #include "memstat.h"
 #include "metrics.h"
@@ -630,6 +632,255 @@ static void test_teardown_does_not_acknowledge_what_was_set_aside(void)
         close(listener);
     if (l)
         loop_free(l);
+    teardown();
+}
+
+enum { G_PROJECT, G_CLUSTER, G_LOCATION, G_INSTANCE, G_ZONE, G_TOKEN, G_ASKS };
+static constexpr unsigned G_NAMES = 1u << G_CLUSTER | 1u << G_LOCATION;
+
+typedef struct {
+    int      listener;
+    evloop  *loop;
+    sink    *s;
+    gcemeta *meta;
+    unsigned fails;
+    unsigned times;
+    int      status;
+    unsigned asked[G_ASKS];
+    unsigned writes;
+    char     written[8192];
+} google;
+
+static void google_opens(google *g, char *at, size_t cap)
+{
+    struct sockaddr_in in   = { .sin_family = AF_INET };
+    socklen_t          alen = sizeof(in);
+    in.sin_addr.s_addr      = htonl(INADDR_LOOPBACK);
+    g->loop                 = loop_new();
+    g->listener             = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    CHECK(g->loop != nullptr && g->listener >= 0);
+    CHECK(bind(g->listener, (struct sockaddr *)&in, sizeof(in)) == 0 &&
+          listen(g->listener, 8) == 0 &&
+          getsockname(g->listener, (struct sockaddr *)&in, &alen) == 0);
+    snprintf(at, cap, "127.0.0.1:%d", (int)ntohs(in.sin_port));
+}
+
+static void google_closes(google *g)
+{
+    close(g->listener);
+    if (g->loop)
+        loop_free(g->loop);
+}
+
+static int google_says(google *g, const char *req, const char **body)
+{
+    static const struct {
+        const char *path;
+        const char *value;
+    } KNOWS[G_ASKS] = {
+        [G_PROJECT]  = { "/project/project-id ", "p-1" },
+        [G_CLUSTER]  = { "/attributes/cluster-name ", "cluster-1" },
+        [G_LOCATION] = { "/attributes/cluster-location ", "europe-west3" },
+        [G_INSTANCE] = { "/instance/name ", "node-1" },
+        [G_ZONE]     = { "/instance/zone ", "projects/1/zones/europe-west3-c" },
+        [G_TOKEN]    = { "/default/token ", "{\"access_token\":\"t-1\",\"expires_in\":3600}" },
+    };
+    for (unsigned i = 0; i < G_ASKS; i++) {
+        if (!strstr(req, KNOWS[i].path))
+            continue;
+        bool fails = g->fails >> i & 1u && g->asked[i] < g->times;
+        g->asked[i]++;
+        *body = fails ? "" : KNOWS[i].value;
+        return fails ? g->status : 200;
+    }
+    g->writes++;
+    snprintf(g->written, sizeof(g->written), "%s", req);
+    *body = "{}";
+    return 200;
+}
+
+static bool google_answers(google *g)
+{
+    struct pollfd p = { .fd = g->listener, .events = POLLIN };
+    (void)loop_run_once(g->loop, 0);
+    if (g->s)
+        (void)sink_tick(g->s, now_mono_ms());
+    else
+        (void)gcemeta_tick(g->meta, now_mono_ms());
+    if (poll(&p, 1, 1) != 1 || (p.fd = accept(g->listener, nullptr, nullptr)) < 0)
+        return false;
+
+    static char req[8192];
+    size_t      have = 0, want = SIZE_MAX;
+    for (int i = 0; i < 2000 && have < want; i++) {
+        (void)loop_run_once(g->loop, 0);
+        ssize_t n = poll(&p, 1, 1) == 1 ? read(p.fd, req + have, sizeof(req) - 1 - have) : 0;
+        have += n > 0 ? (size_t)n : 0;
+        req[have]        = '\0';
+        const char *body = strstr(req, "\r\n\r\n");
+        const char *len  = strstr(req, "Content-Length: ");
+        if (body)
+            want = (size_t)(body + 4 - req) + (len ? strtoul(len + 16, nullptr, 10) : 0);
+    }
+    CHECK(have == want);
+
+    const char *body   = "";
+    int         status = google_says(g, req, &body);
+    char        resp[512];
+    int         len = snprintf(resp, sizeof(resp),
+                               "HTTP/1.1 %d so\r\nContent-Length: %zu\r\n"
+                               "Connection: close\r\n\r\n%s",
+                               status, strlen(body), body);
+    CHECK(!status || write(p.fd, resp, (size_t)len) == len);
+    close(p.fd);
+    return true;
+}
+
+static void google_for(google *g, uint64_t ms)
+{
+    for (uint64_t end = now_mono_ms() + ms; now_mono_ms() < end; mono_advance(100))
+        while (google_answers(g)) {}
+}
+
+static void names_are_asked_for_once_a_minute(google *g)
+{
+    static const struct {
+        unsigned fails;
+        int      status;
+    } MINUTES[] = { { G_NAMES, 404 }, { G_NAMES, 500 }, { G_NAMES, 0 }, { 1u << G_CLUSTER, 404 } };
+    for (size_t i = 0; i < _Countof(MINUTES); i++) {
+        unsigned cluster = g->asked[G_CLUSTER], location = g->asked[G_LOCATION];
+        uint64_t warned = log_said_count(LOG_WARN);
+        g->fails        = MINUTES[i].fails;
+        g->status       = MINUTES[i].status;
+        mono_advance(60000);
+        google_for(g, 5000);
+        CHECK_U64(g->asked[G_CLUSTER], cluster + 1);
+        CHECK_U64(g->asked[G_LOCATION], location + 1);
+        CHECK_U64(log_said_count(LOG_WARN), warned);
+    }
+}
+
+static void test_cloud_logging_asks_again_for_a_missing_name(void)
+{
+#define LABELS(location, cluster)                                                                  \
+    "\"location\":\"" location "\",\"cluster_name\":\"" cluster "\""
+    static const char NAMED[]   = LABELS("europe-west3", "cluster-1");
+    static const char UNNAMED[] = LABELS("europe-west3-c", "");
+    static const char GIVEN[]   = LABELS("here", "mine");
+#undef LABELS
+    enum { ALWAYS = 1000 };
+    static const struct {
+        const char *what;
+        unsigned    fails;
+        unsigned    times;
+        int         status;
+        bool        given;
+        bool        hurried;
+        unsigned    within_ms;
+        const char *first;
+        unsigned    at;
+        unsigned    asked;
+    } RUNS[] = {
+        { "nothing", 0, 0, 0, false, false, 1500, NAMED, G_CLUSTER, 1 },
+        { "names once", G_NAMES, 1, 404, false, false, 3000, NAMED, G_CLUSTER, 2 },
+        { "names", G_NAMES, ALWAYS, 404, false, false, 6500, UNNAMED, G_CLUSTER, 4 },
+        { "names at a stop", G_NAMES, ALWAYS, 404, false, true, 1500, UNNAMED, G_CLUSTER, 1 },
+        { "names given here", G_NAMES, ALWAYS, 404, true, false, 1500, GIVEN, G_CLUSTER, 0 },
+        { "names, says 500", G_NAMES, ALWAYS, 500, false, false, 20000, nullptr, G_CLUSTER, 6 },
+        { "names, hangs up", G_NAMES, ALWAYS, 0, false, false, 20000, nullptr, G_CLUSTER, 6 },
+        { "instance", 1u << G_INSTANCE, ALWAYS, 404, false, false, 20000, nullptr, G_INSTANCE, 6 },
+        { "token", 1u << G_TOKEN, ALWAYS, 404, false, false, 20000, nullptr, G_TOKEN, 6 },
+    };
+    for (size_t i = 0; i < _Countof(RUNS); i++) {
+        setup();
+        google g = { .fails = RUNS[i].fails, .times = RUNS[i].times, .status = RUNS[i].status };
+        char   url[96], metadata[64];
+        google_opens(&g, metadata, sizeof(metadata));
+        snprintf(url, sizeof(url), "http://%s/v2/entries:write", metadata);
+
+        sink_config sc = {
+            .name              = "gcp",
+            .type              = "cloud_logging",
+            .url               = url,
+            .metadata_endpoint = metadata,
+            .cluster           = RUNS[i].given ? "mine" : nullptr,
+            .location          = RUNS[i].given ? "here" : nullptr,
+            .queue_records     = 64,
+            .queue_bytes       = 1u << 20,
+            .batch_entries     = 1,
+            .batch_bytes       = 1u << 20,
+            .batch_timeout_ms  = 100,
+            .batches_in_flight = 1,
+            .timeout_ms        = 5000,
+        };
+        g.s = g.loop ? sink_gcp_new(&sc, g.loop, "node") : nullptr;
+        CHECK(g.s != nullptr);
+        if (g.s) {
+            uint64_t warned = log_said_count(LOG_WARN);
+            CHECK(sink_submit(g.s, make_record(10)));
+            if (RUNS[i].hurried)
+                sink_hurry(g.s);
+            google_for(&g, RUNS[i].within_ms);
+            if (g.asked[RUNS[i].at] != RUNS[i].asked)
+                test_failf(__FILE__, __LINE__, "lacking %s: asked %u time(s), want %u",
+                           RUNS[i].what, g.asked[RUNS[i].at], RUNS[i].asked);
+            CHECK(RUNS[i].fails || log_said_count(LOG_WARN) == warned + 1);
+            CHECK_U64(g.writes, RUNS[i].first != nullptr);
+            if (RUNS[i].first && !strstr(g.written, RUNS[i].first))
+                test_failf(__FILE__, __LINE__, "lacking %s: the first entry has no %s",
+                           RUNS[i].what, RUNS[i].first);
+            if (RUNS[i].first == UNNAMED)
+                names_are_asked_for_once_a_minute(&g);
+
+            g.fails = 0;
+            mono_advance(60000);
+            google_for(&g, 1000);
+            CHECK(sink_submit(g.s, make_record(20)));
+            google_for(&g, 1000);
+            CHECK_U64(g.writes, 2);
+            const char *later = RUNS[i].given ? GIVEN : NAMED;
+            if (!strstr(g.written, later))
+                test_failf(__FILE__, __LINE__, "lacking %s: a minute later an entry has no %s",
+                           RUNS[i].what, later);
+            CHECK_U64(g.asked[G_TOKEN], RUNS[i].at == G_TOKEN ? RUNS[i].asked + 1 : 1);
+            sink_destroy(g.s);
+        }
+        google_closes(&g);
+        teardown();
+    }
+}
+
+static void test_a_token_waits_for_no_missing_name(void)
+{
+    setup();
+    google g = { .fails = G_NAMES, .times = 1000, .status = 404 };
+    char   metadata[64];
+    google_opens(&g, metadata, sizeof(metadata));
+    g.meta = g.loop ? gcemeta_new(g.loop, metadata, nullptr, nullptr) : nullptr;
+    CHECK(g.meta != nullptr);
+    if (g.meta) {
+        google_for(&g, 7000);
+        CHECK(gcemeta_facts(g.meta) != nullptr && gcemeta_token(g.meta) != nullptr);
+        CHECK_U64(g.asked[G_TOKEN], 1);
+
+        mono_advance(2850000);
+        google_for(&g, 1000);
+        unsigned names = g.asked[G_CLUSTER];
+        uint64_t next  = gcemeta_tick(g.meta, now_mono_ms());
+        CHECK(next > 15000 && next < 30000);
+        CHECK_U64(g.asked[G_TOKEN], 1);
+
+        mono_advance(60000);
+        CHECK(google_answers(&g));
+        CHECK_U64(g.asked[G_TOKEN], 2);
+        CHECK_U64(g.asked[G_CLUSTER], names);
+        google_for(&g, 1000);
+        CHECK_U64(g.asked[G_TOKEN], 2);
+        CHECK_U64(g.asked[G_CLUSTER], names + 1);
+        gcemeta_free(g.meta);
+    }
+    google_closes(&g);
     teardown();
 }
 
@@ -3232,5 +3483,8 @@ void suite_sink(void)
              test_put_down_hands_what_is_in_flight_first);
     test_run("sink/rest-counted-from-the-first-empty-tick",
              test_rest_is_counted_from_the_first_empty_tick);
+    test_run("sink/cloud-logging-asks-again-for-a-missing-name",
+             test_cloud_logging_asks_again_for_a_missing_name);
+    test_run("sink/a-token-waits-for-no-missing-name", test_a_token_waits_for_no_missing_name);
     buf_free(&g_rendered);
 }

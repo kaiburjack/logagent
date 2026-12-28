@@ -15,7 +15,7 @@ typedef struct {
     const char *zone;
 } gce_facts;
 
-gcemeta *gcemeta_new(evloop *l, const char *endpoint);
+gcemeta *gcemeta_new(evloop *l, const char *endpoint, const char *cluster, const char *location);
 void     gcemeta_free(gcemeta *g);
 
 uint64_t gcemeta_tick(gcemeta *g, uint64_t now_ms);

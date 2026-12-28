@@ -27,19 +27,18 @@ static constexpr int GM_MAX_LIFETIME_S     = 24 * 3600;
 
 typedef struct {
     const char *path;
-    size_t      field;
     bool        required;
 } fact_spec;
 
 enum { GM_PROJECT, GM_CLUSTER, GM_LOCATION, GM_INSTANCE, GM_ZONE, GM_FACT_COUNT };
+enum { GM_TOKEN = GM_FACT_COUNT };
 
 static const fact_spec FACTS[GM_FACT_COUNT] = {
-    [GM_PROJECT]  = { "/computeMetadata/v1/project/project-id", GM_PROJECT, true },
-    [GM_CLUSTER]  = { "/computeMetadata/v1/instance/attributes/cluster-name", GM_CLUSTER, false },
-    [GM_LOCATION] = { "/computeMetadata/v1/instance/attributes/cluster-location", GM_LOCATION,
-                      false },
-    [GM_INSTANCE] = { "/computeMetadata/v1/instance/name", GM_INSTANCE, true },
-    [GM_ZONE]     = { "/computeMetadata/v1/instance/zone", GM_ZONE, true },
+    [GM_PROJECT]  = { "/computeMetadata/v1/project/project-id", true },
+    [GM_CLUSTER]  = { "/computeMetadata/v1/instance/attributes/cluster-name", false },
+    [GM_LOCATION] = { "/computeMetadata/v1/instance/attributes/cluster-location", false },
+    [GM_INSTANCE] = { "/computeMetadata/v1/instance/name", true },
+    [GM_ZONE]     = { "/computeMetadata/v1/instance/zone", true },
 };
 
 #define GM_TOKEN_PATH "/computeMetadata/v1/instance/service-accounts/default/token"
@@ -56,8 +55,10 @@ struct gcemeta {
     uint64_t next_ms;
 
     char     *raw[GM_FACT_COUNT];
-    gce_facts facts;
-    bool      facts_done;
+    gce_facts facts[GM_FACT_COUNT];
+    unsigned  published;
+    uint64_t  absent_ms;
+    uint64_t  again_ms;
 
     char    *token;
     uint64_t token_serial;
@@ -67,6 +68,13 @@ struct gcemeta {
     char err[192];
     bool have_err;
 };
+
+static uint64_t pause_ms(const gcemeta *g)
+{
+    unsigned shift = g->hurried ? 0 : g->attempt > 6 ? 6 : g->attempt;
+    uint64_t delay = (uint64_t)GM_BACKOFF_BASE << shift;
+    return delay > GM_BACKOFF_MAX ? GM_BACKOFF_MAX : delay;
+}
 
 LA_PRINTF(3, 4) static void fail(gcemeta *g, uint64_t now_ms, const char *fmt, ...);
 
@@ -80,10 +88,7 @@ static void fail(gcemeta *g, uint64_t now_ms, const char *fmt, ...)
     bool first  = !g->have_err;
     g->have_err = true;
 
-    unsigned shift = g->hurried ? 0 : g->attempt > 6 ? 6 : g->attempt;
-    uint64_t delay = (uint64_t)GM_BACKOFF_BASE << shift;
-    if (delay > GM_BACKOFF_MAX)
-        delay = GM_BACKOFF_MAX;
+    uint64_t delay = pause_ms(g);
     g->attempt++;
     g->next_ms = now_ms + delay;
 
@@ -108,19 +113,52 @@ static const char *zone_tail(const char *s)
 
 static void publish_facts(gcemeta *g)
 {
-    g->facts.project_id       = g->raw[GM_PROJECT];
-    g->facts.cluster_name     = g->raw[GM_CLUSTER];
-    g->facts.cluster_location = g->raw[GM_LOCATION];
-    g->facts.instance_name    = g->raw[GM_INSTANCE];
-    g->facts.zone             = g->raw[GM_ZONE] ? zone_tail(g->raw[GM_ZONE]) : nullptr;
-    g->facts_done             = true;
+    bool       first = g->published == 0;
+    gce_facts *f     = &g->facts[g->published++];
+
+    f->project_id       = g->raw[GM_PROJECT];
+    f->cluster_name     = g->raw[GM_CLUSTER];
+    f->cluster_location = g->raw[GM_LOCATION];
+    f->instance_name    = g->raw[GM_INSTANCE];
+    f->zone             = g->raw[GM_ZONE] ? zone_tail(g->raw[GM_ZONE]) : nullptr;
 
     log_info("gce metadata: project %s, cluster %s, location %s, node %s",
-             g->facts.project_id ? g->facts.project_id : "?",
-             g->facts.cluster_name ? g->facts.cluster_name : "(none)",
-             g->facts.cluster_location ? g->facts.cluster_location
-                                       : (g->facts.zone ? g->facts.zone : "?"),
-             g->facts.instance_name ? g->facts.instance_name : "?");
+             f->project_id ? f->project_id : "?", f->cluster_name ? f->cluster_name : "(none)",
+             f->cluster_location ? f->cluster_location : (f->zone ? f->zone : "?"),
+             f->instance_name ? f->instance_name : "?");
+    if (first && !f->cluster_name)
+        log_warn("gce metadata: the server has no cluster-name; entries carry an empty one until "
+                 "it does, or until the sink's cluster setting gives one");
+}
+
+static unsigned next_missing(const gcemeta *g, unsigned step)
+{
+    while (step < GM_FACT_COUNT && g->raw[step])
+        step++;
+    return step;
+}
+
+static void next_step(gcemeta *g, uint64_t now_ms)
+{
+    g->step = next_missing(g, g->step + 1);
+    if (g->step < GM_FACT_COUNT)
+        return;
+    g->again_ms = now_ms + GM_BACKOFF_MAX;
+    if (!g->published)
+        publish_facts(g);
+}
+
+static bool passed_over(gcemeta *g, const http_response *r, uint64_t now_ms)
+{
+    if (g->step == GM_TOKEN || FACTS[g->step].required)
+        return false;
+    if (g->published)
+        return !r->ok || r->status != 200;
+    if (!r->ok || r->status != 404)
+        return false;
+    if (!g->absent_ms)
+        g->absent_ms = now_ms;
+    return g->hurried || now_ms + pause_ms(g) > g->absent_ms + GM_REQUEST_TIMEOUT_MS;
 }
 
 static char *trimmed_copy(const char *s, size_t len)
@@ -195,35 +233,37 @@ static bool parse_token(gcemeta *g, const char *body, size_t len, uint64_t now_m
     return true;
 }
 
+static const char *path_of(unsigned step)
+{
+    return step == GM_TOKEN ? GM_TOKEN_PATH : FACTS[step].path;
+}
+
 static void done(void *ud, const http_response *r)
 {
-    gcemeta *g   = ud;
-    uint64_t now = now_mono_ms();
-
-    bool     token_request = g->facts_done;
-    unsigned step          = g->step;
+    gcemeta    *g    = ud;
+    uint64_t    now  = now_mono_ms();
+    const char *path = path_of(g->step);
 
     g->inflight = false;
 
-    if (!r->ok) {
-        fail(g, now, "%s: %s", token_request ? GM_TOKEN_PATH : FACTS[step].path, r->error);
+    if (passed_over(g, r, now)) {
+        log_debug("gce metadata: no %s on this instance", path);
+        succeeded(g);
+        next_step(g, now);
         return;
     }
 
-    if (r->status == 404 && !token_request && !FACTS[step].required) {
-        log_debug("gce metadata: no %s on this instance", FACTS[step].path);
-        succeeded(g);
-        if (++g->step >= GM_FACT_COUNT)
-            publish_facts(g);
+    if (!r->ok) {
+        fail(g, now, "%s: %s", path, r->error);
         return;
     }
 
     if (r->status != 200) {
-        fail(g, now, "%s: HTTP %d", token_request ? GM_TOKEN_PATH : FACTS[step].path, r->status);
+        fail(g, now, "%s: HTTP %d", path, r->status);
         return;
     }
 
-    if (token_request) {
+    if (g->step == GM_TOKEN) {
         if (parse_token(g, r->body, r->body_len, now))
             succeeded(g);
         return;
@@ -231,21 +271,19 @@ static void done(void *ud, const http_response *r)
 
     char *value = trimmed_copy(r->body, r->body_len);
     if (!value) {
-        fail(g, now, "out of memory storing %s", FACTS[step].path);
+        fail(g, now, "out of memory storing %s", path);
         return;
     }
-    free(g->raw[FACTS[step].field]);
-    g->raw[FACTS[step].field] = value;
+    g->raw[g->step] = value;
     succeeded(g);
-
-    if (++g->step >= GM_FACT_COUNT)
+    if (g->published)
         publish_facts(g);
+    next_step(g, now);
 }
 
 static void start(gcemeta *g, uint64_t now_ms)
 {
-    bool        token_request = g->facts_done;
-    const char *path          = token_request ? GM_TOKEN_PATH : FACTS[g->step].path;
+    const char *path = path_of(g->step);
 
     http_header hdrs[1] = { { "Metadata-Flavor", "Google" } };
 
@@ -256,7 +294,7 @@ static void start(gcemeta *g, uint64_t now_ms)
     }
 }
 
-gcemeta *gcemeta_new(evloop *l, const char *endpoint)
+gcemeta *gcemeta_new(evloop *l, const char *endpoint, const char *cluster, const char *location)
 {
     gcemeta *g = calloc(1, sizeof(*g));
     if (!g)
@@ -290,8 +328,9 @@ gcemeta *gcemeta_new(evloop *l, const char *endpoint)
         .max_response_bytes = GM_MAX_RESPONSE,
     };
     g->http = http_new(l, &hc);
-    if (!g->http) {
-        free(g);
+    if (!g->http || (cluster && !(g->raw[GM_CLUSTER] = strdup(cluster))) ||
+        (location && !(g->raw[GM_LOCATION] = strdup(location)))) {
+        gcemeta_free(g);
         return nullptr;
     }
     return g;
@@ -324,15 +363,17 @@ uint64_t gcemeta_tick(gcemeta *g, uint64_t now_ms)
     if (now_ms < g->next_ms)
         return g->next_ms - now_ms;
 
-    if (!g->facts_done) {
-        start(g, now_ms);
-        return 100;
+    if (g->step == GM_TOKEN && now_ms < g->token_refresh_ms) {
+        unsigned missing = next_missing(g, 0);
+        uint64_t due     = g->token_refresh_ms;
+        if (missing < GM_FACT_COUNT && g->again_ms < due)
+            due = g->again_ms;
+        if (now_ms < due)
+            return due - now_ms;
+        g->step = missing;
     }
-    if (!g->token || now_ms >= g->token_refresh_ms) {
-        start(g, now_ms);
-        return 100;
-    }
-    return g->token_refresh_ms - now_ms;
+    start(g, now_ms);
+    return 100;
 }
 
 void gcemeta_hurry(gcemeta *g)
@@ -343,7 +384,7 @@ void gcemeta_hurry(gcemeta *g)
 
 const gce_facts *gcemeta_facts(const gcemeta *g)
 {
-    return g->facts_done ? &g->facts : nullptr;
+    return g->published ? &g->facts[g->published - 1] : nullptr;
 }
 
 const char *gcemeta_token(const gcemeta *g)

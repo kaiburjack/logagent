@@ -2230,7 +2230,7 @@ sink *sink_gcp_new(const sink_config *sc, evloop *l, const char *node)
                       sc->ca_file ? nullptr : LOGAGENT_GOOGLE_CA_PEM, is_grpc(gs)))
         goto fail;
 
-    gs->meta = gcemeta_new(l, sc->metadata_endpoint);
+    gs->meta = gcemeta_new(l, sc->metadata_endpoint, sc->cluster, sc->location);
     if (!gs->meta)
         goto fail;
     gs->own_meta = true;
