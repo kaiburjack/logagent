@@ -615,6 +615,8 @@ static int pb_map_entry(buf *b, uint32_t field, const char *k, size_t klen, cons
 static bool label_taken(const gcp_sink *gs, const record *r, field_mask mask, const char *key,
                         size_t klen)
 {
+    if (klen == sizeof(GCP_NODE_LABEL) - 1 && memcmp(key, GCP_NODE_LABEL, klen) == 0)
+        return true;
     for (unsigned d = 0; d < WL_COUNT; d++)
         if (r->src->workload[d] && strlen(WORKLOAD_KEYS[d]) == klen &&
             memcmp(WORKLOAD_KEYS[d], key, klen) == 0)

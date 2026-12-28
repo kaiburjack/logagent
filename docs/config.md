@@ -1881,13 +1881,14 @@ members that Google documents for its own logging agent where that agent places 
 | `logging.googleapis.com/operation` | `operation`: its `id`, `producer`, `first` and `last` |
 | `logging.googleapis.com/labels` | entry `labels`, next to the agent's own |
 
-Each member leaves the payload. Application labels never replace the agent's: the workload's
-`app`, `instance` and `component`, names in `enrich.fields` and `label_fields`, and markers like
-`truncated` keep the agent's value. The API refuses a whole request over a repeated key. At most
-32 application labels are taken, with keys up to 512 bytes. A member without the expected shape
-stays in the payload as a field: a `sourceLocation` that is not an object, a `trace_sampled`
-neither `true` nor `false`, a value cut at `max_field_bytes`. `logging.googleapis.com/insertId`
-is not used: the agent's own `insertId` merges a line read twice into one entry.
+Each member leaves the payload. Application labels never replace the agent's: the node, the
+workload's `app`, `instance` and `component`, names in `enrich.fields` and `label_fields`, and
+markers like `truncated` keep the agent's value. The API refuses a whole request over a repeated
+key. At most 32 application labels are taken, with keys up to 512 bytes. A member without the
+expected shape stays in the payload as a field: a `sourceLocation` that is not an object, a
+`trace_sampled` neither `true` nor `false`, a value cut at `max_field_bytes`.
+`logging.googleapis.com/insertId` is not used: the agent's own `insertId` merges a line read twice
+into one entry.
 
 **Shared values are sent once per request.** `entries.write` takes a log name, a resource and
 labels that apply to every entry without its own: the log name and resource whole, labels key by

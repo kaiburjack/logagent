@@ -27866,6 +27866,35 @@ static void scenario_gcp_application_labels_that_sanitise_alike(void)
     env_done(&e);
 }
 
+static const char NODE_LABELLED[] =
+    "{\"message\":\"paid\",\"logging.googleapis.com/labels\":"
+    "{\"compute.googleapis.com/resource_name\":\"from-the-app\",\"tenant\":\"acme\"}}";
+
+static void scenario_gcp_an_application_label_leaves_the_node(void)
+{
+    env e;
+    env_init(&e);
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", NODE_LABELLED);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    static char body[64 * 1024];
+    CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+    CHECK(strstr(body, "\"compute.googleapis.com/resource_name\":\"it-node\"") != nullptr);
+    CHECK(strstr(body, "from-the-app") == nullptr);
+    CHECK(strstr(body, "\"tenant\":\"acme\"") != nullptr);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 static const char BROKEN_MEMBERS[] =
     "{\"message\":\"odd\","
     "\"logging.googleapis.com/sourceLocation\":\"{broken}\","
@@ -28147,6 +28176,33 @@ static void scenario_gcp_grpc_sends_a_repeated_name_once(void)
     CHECK(payload_text_is(&payload, "id", "first"));
     CHECK(payload_text_is(&payload, "x", "two"));
     CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"gcp\"}"), 1);
+
+    env_stop(&e);
+    grpc_gcp_stop(&gg);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_grpc_gcp_an_application_label_leaves_the_node(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    grpc_gcp_config(&e, &gg, "");
+    env_start_config(&e);
+
+    it_append_cri(log, TS, "stdout", "F", NODE_LABELLED);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+
+    CHECK(grpc_last_request(&gg.api));
+    pb_field entry, f;
+    CHECK(grpc_entry(0, &entry));
+    CHECK(grpc_entry_label(&entry, "compute.googleapis.com/resource_name", &f) &&
+          pb_str_is(&f, "it-node"));
+    CHECK(memmem(g_pb_body, g_pb_len, "from-the-app", 12) == nullptr);
+    CHECK(grpc_entry_label(&entry, "tenant", &f) && pb_str_is(&f, "acme"));
 
     env_stop(&e);
     grpc_gcp_stop(&gg);
@@ -34987,6 +35043,8 @@ int main(int argc, char **argv)
              scenario_gcp_lifts_structured_logging_members);
     test_run("cloud logging application labels that sanitise alike",
              scenario_gcp_application_labels_that_sanitise_alike);
+    test_run("cloud logging: an application label leaves the node",
+             scenario_gcp_an_application_label_leaves_the_node);
     test_run("cloud logging halves a request called too large",
              scenario_gcp_halves_a_request_called_too_large);
     test_run("cloud logging halves a request cut short", scenario_gcp_halves_a_request_cut_short);
@@ -35641,6 +35699,8 @@ int main(int argc, char **argv)
              scenario_gcp_grpc_sends_both_messages_of_a_line);
     test_run("cloud logging over grpc sends a repeated name once",
              scenario_gcp_grpc_sends_a_repeated_name_once);
+    test_run("cloud logging over grpc: an application label leaves the node",
+             scenario_grpc_gcp_an_application_label_leaves_the_node);
     test_run("cloud logging over grpc partial success", scenario_grpc_gcp_partial_success);
     test_run("cloud logging over grpc halves a request called too large",
              scenario_grpc_gcp_halves_a_request_called_too_large);
