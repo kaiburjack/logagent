@@ -1021,10 +1021,14 @@ const multiline_rule *pipeline_multiline(void *ud, source *src)
     return src->ml_rule;
 }
 
-static void stalled(const pipeline *p)
+static void send_its_lines(const pipeline *p, const source *src)
 {
-    for (unsigned i = 0; i < p->sink_count; i++)
-        sink_request_flush(p->sinks[i]);
+    for (unsigned i = 0; i < p->sink_count; i++) {
+        uint32_t oldest;
+        if (src->sent_to >> i & 1u && sink_oldest(p->sinks[i], &oldest) &&
+            (int32_t)(src->sent_ms - oldest) >= 0)
+            p->sinks[i]->early = true;
+    }
 }
 
 static uint16_t program_kept(const pipeline *p, uint16_t n, cond_insn **at, uint16_t *room)
@@ -1156,7 +1160,9 @@ static void count_matched(pipeline *p, const route_rule *r)
 
 void pipeline_stall(void *ud)
 {
-    stalled(ud);
+    const pipeline *p = ud;
+    for (unsigned i = 0; i < p->sink_count; i++)
+        sink_request_flush(p->sinks[i]);
 }
 
 uint32_t pipeline_room(void *ud)
@@ -1549,7 +1555,7 @@ bool pipeline_emit(void *ud, const entry *e)
         if (!sink_accepts(p->sinks[i])) {
             restore_preference(&status, e);
             metric_inc(pm(p, e->src, PM_BP_SINK));
-            stalled(p);
+            p->sinks[i]->early = true;
             return false;
         }
     }
@@ -1558,7 +1564,7 @@ bool pipeline_emit(void *ud, const entry *e)
     if (!source_track(e->src, e->safe_end, &seq)) {
         restore_preference(&status, e);
         metric_inc(pm(p, e->src, PM_BP_INFLIGHT));
-        stalled(p);
+        send_its_lines(p, e->src);
         return false;
     }
 
@@ -1624,6 +1630,8 @@ bool pipeline_emit(void *ud, const entry *e)
         return true;
     }
 
+    e->src->sent_to |= sinks;
+    e->src->sent_ms = spec.read_ms;
     while (sinks) {
         unsigned i = (unsigned)__builtin_ctz(sinks);
         if (i >= p->sink_count)

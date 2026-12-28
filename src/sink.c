@@ -323,6 +323,7 @@ bool sink_tick(sink *s, uint64_t now_ms)
         refusals_told(s);
     wait_count(s, now_ms);
     bool more = s->vt->tick ? s->vt->tick(s, now_ms) : false;
+    s->early  = false;
     wait_look(s);
     return more;
 }

@@ -207,7 +207,7 @@ static bool lanes_tick(sink *s, uint64_t now_ms)
         bool part = false;
         if (!rqueue_empty(q) && !whole_batch(ls)) {
             bool timed_out = now_ms - ls->since_ms >= ls->batch_timeout_ms;
-            bool stuck     = ls->flush_now && (ls->hurried || !busy_lanes(ls));
+            bool stuck     = (ls->flush_now || s->early) && (ls->hurried || !busy_lanes(ls));
             sink *to       = timed_out || stuck ? free_lane(ls, now_ms) : nullptr;
             if (to) {
                 hand(ls, to, now_ms);

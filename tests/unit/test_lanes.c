@@ -502,6 +502,44 @@ static void test_told_to_flush(void)
     done(s);
 }
 
+static void test_an_early_send_is_for_one_tick(void)
+{
+    sink *s = lanes(3, 4, 1u << 20, 64);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+
+    CHECK(submit(s, 6));
+    s->early = true;
+    sink_tick(s, 1000);
+    CHECK_U64(g_lane[0]->last_sent, 4);
+    accept(g_lane[0]);
+    sink_tick(s, 1001);
+    CHECK_U64(g_lane[0]->sends, 1);
+    CHECK_U64(rqueue_len(&s->q), 2);
+
+    s->early = true;
+    sink_tick(s, 1002);
+    CHECK_U64(g_lane[0]->sends, 2);
+    CHECK_U64(g_lane[0]->last_sent, 2);
+    CHECK(rqueue_empty(&s->q));
+
+    CHECK(submit(s, 2));
+    s->early = true;
+    sink_tick(s, 1003);
+    accept(g_lane[0]);
+    sink_tick(s, 1004);
+    CHECK_U64(g_made, 1);
+    CHECK_U64(g_lane[0]->sends, 2);
+    CHECK_U64(rqueue_len(&s->q), 2);
+    sink_tick(s, 2003);
+    CHECK_U64(g_lane[0]->sends, 3);
+    accept(g_lane[0]);
+    sink_tick(s, 2004);
+    CHECK(sink_quiet(s));
+    done(s);
+}
+
 static void test_a_refusing_destination_gets_no_more(void)
 {
     sink *s = lanes(3, 4, 1u << 20, 16);
@@ -1042,6 +1080,7 @@ void suite_lanes(void)
     test_run("lanes/told-to-flush", test_told_to_flush);
     test_run("lanes/a-refusing-destination-gets-no-more",
              test_a_refusing_destination_gets_no_more);
+    test_run("lanes/an-early-send-is-for-one-tick", test_an_early_send_is_for_one_tick);
     test_run("lanes/what-is-held-aside-goes-beside-the-next-batch",
              test_what_is_held_aside_goes_beside_the_next_batch);
     test_run("lanes/a-lane-holding-aside-stops-nothing", test_a_lane_holding_aside_stops_nothing);

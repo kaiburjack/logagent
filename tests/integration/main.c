@@ -13224,6 +13224,256 @@ static void scenario_one_sink_stalled_other_flows(void)
     env_done(&e);
 }
 
+static int stub_in(it_stub *s, const env *e, const char *name, int status, it_stub_mode mode)
+{
+    char dir[PATH_MAX];
+    int  port = next_port();
+    snprintf(dir, sizeof(dir), "%s/%s", e->root, name);
+    CHECK(it_mkdirs(dir) == 0 && it_stub_start_mode(s, port, dir, status, mode));
+    return port;
+}
+
+static void requests_beside_an_outage(const char *routes, const char *more, unsigned settled)
+{
+    enum { TEAMS = 4, BATCH = 1000, LOUD = 10 * BATCH };
+    static const char sent[] = "logagent_sink_sent_total{sink=\"up\"}";
+    env     e;
+    it_stub up, down;
+    env_init(&e);
+    int up_port   = stub_in(&up, &e, "up", 204, IT_STUB_PARALLEL);
+    int down_port = stub_in(&down, &e, "down", 503, IT_STUB_HTTP);
+    it_stub_answer_after(&up, 100);
+
+    static const char *const uid[TEAMS] = { UID_A, UID_B, UID_C, UID_D };
+    char *team[TEAMS];
+    for (int i = 0; i < TEAMS; i++) {
+        char pod[16];
+        snprintf(pod, sizeof(pod), "team-%d", i);
+        team[i] = it_make_container_dir(e.root, "prod", pod, uid[i], "app", "0.log");
+        write_lines_at_once(team[i], 1, "{\"level\":\"error\",\"msg\":\"broken\"}");
+        write_lines_at_once(team[i], 2 * BATCH, "{\"level\":\"info\",\"msg\":\"fine\"}");
+    }
+    char *loud = it_make_container_dir(e.root, "prod", "loud-0", UID_E, "app", "0.log");
+
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: up\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 30s\n"
+               "%s"
+               "  - name: down\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "routes:\n"
+               "%s"
+               "  - { match: {}, sinks: [up] }\n",
+               up_port, more, down_port, routes);
+    env_start_config(&e);
+
+    CHECK(it_stub_wait_requests(&down, 1, 10000));
+    if (settled)
+        CHECK(it_wait_metric(e.port, sent, settled, 10000));
+    else
+        CHECK(it_wait_metric(e.port, "logagent_backpressure_total{reason=\"sink_queue_full\"}", 1,
+                             10000));
+    unsigned before = it_stub_requests(&up);
+    write_lines_at_once(loud, LOUD, "{\"level\":\"info\",\"msg\":\"loud\"}");
+    CHECK(it_wait_metric(e.port, sent, settled + LOUD, 15000));
+    CHECK_U64(metric_now(e.port, sent), settled + LOUD);
+    CHECK_U64(it_stub_requests(&up) - before, LOUD / BATCH);
+    CHECK_U64(metric_now(e.port, "logagent_sink_sent_total{sink=\"down\"}"), 0);
+
+    env_stop(&e);
+    it_stub_stop(&up);
+    it_stub_stop(&down);
+    for (int i = 0; i < TEAMS; i++)
+        free(team[i]);
+    free(loud);
+    env_done(&e);
+}
+
+static void scenario_an_outage_leaves_other_requests_whole(void)
+{
+    static const char apart[] = "  - { match: { pod: \"team-*\" }, sinks: [down] }\n";
+    requests_beside_an_outage(apart, "", 0);
+    requests_beside_an_outage(apart, "    batches_in_flight: 2\n", 0);
+    requests_beside_an_outage("  - { match: { pod: \"team-*\" }, sinks: [up, down] }\n", "", 2000);
+    requests_beside_an_outage("  - { match: { min_severity: error }, sinks: [up, down] }\n", "",
+                              4 * 1024);
+}
+
+static void scenario_a_busy_file_hurries_no_other_sink(void)
+{
+    env     e;
+    it_stub busy, calm;
+    env_init(&e);
+    int busy_port = stub_in(&busy, &e, "busy", 204, IT_STUB_PARALLEL);
+    int calm_port = stub_in(&calm, &e, "calm", 204, IT_STUB_HTTP);
+    it_stub_answer_after(&busy, 100);
+
+    char *few  = it_make_container_dir(e.root, "prod", "calm-0", UID_A, "app", "0.log");
+    char *many = it_make_container_dir(e.root, "prod", "busy-0", UID_B, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: busy\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "  - name: calm\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_entries: 11\n"
+               "    batch_timeout: 30s\n"
+               "routes:\n"
+               "  - { match: { pod: \"calm-*\" }, sinks: [calm] }\n"
+               "  - { match: { min_severity: error }, sinks: [calm] }\n"
+               "  - { match: {}, sinks: [busy] }\n",
+               busy_port, calm_port);
+    env_start_config(&e);
+
+    write_lines_at_once(few, 10, "ten of eleven");
+    write_lines_at_once(many, 1, "{\"level\":\"error\",\"msg\":\"the eleventh\"}");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"calm\"}", 11, 8000));
+    write_lines_at_once(few, 10, "ten that wait for an eleventh");
+    CHECK(it_wait_metric(e.port, "logagent_records_live", 10, 8000));
+    write_lines_at_once(many, 5000, "one of five thousand");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"busy\"}", 5000, 15000));
+    CHECK(metric_now(e.port, "logagent_backpressure_total{reason=\"inflight_full\"}") > 0);
+    CHECK_U64(it_stub_requests(&calm), 1);
+
+    env_stop(&e);
+    CHECK_U64(it_stub_requests(&calm), 2);
+    it_stub_stop(&busy);
+    it_stub_stop(&calm);
+    free(few);
+    free(many);
+    env_done(&e);
+}
+
+static void scenario_a_file_waits_for_no_batch_to_fill(void)
+{
+    env     e;
+    it_stub rest, errors;
+    env_init(&e);
+    int rest_port   = stub_in(&rest, &e, "rest", 204, IT_STUB_HTTP);
+    int errors_port = stub_in(&errors, &e, "errors", 204, IT_STUB_HTTP);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    for (int i = 0; i < 10; i++) {
+        write_lines_at_once(log, 1, "{\"level\":\"error\",\"msg\":\"one of ten\"}");
+        write_lines_at_once(log, 199, "{\"level\":\"info\",\"msg\":\"one of many\"}");
+    }
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "  inflight_per_file: 64\n"
+               "sinks:\n"
+               "  - name: rest\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 30s\n"
+               "  - name: errors\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 30s\n"
+               "routes:\n"
+               "  - { match: { min_severity: error }, sinks: [errors] }\n"
+               "  - { match: {}, sinks: [rest] }\n",
+               rest_port, errors_port);
+    env_start_config(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"rest\"}", 1990 - 64, 10000));
+    CHECK_U64(metric_now(e.port, "logagent_sink_sent_total{sink=\"errors\"}"), 10);
+
+    env_stop(&e);
+    it_stub_stop(&rest);
+    it_stub_stop(&errors);
+    free(log);
+    env_done(&e);
+}
+
+static void a_full_queue_waits_for_no_batch_to_fill(const char *type, const char *path)
+{
+    env     e;
+    it_stub stub;
+    env_init(&e);
+    int   port = stub_in(&stub, &e, type, 204, IT_STUB_HTTP);
+    char *log  = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines_at_once(log, 150, "one of ten times what the queue holds");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: small\n"
+               "    type: %s\n"
+               "    url: \"http://127.0.0.1:%d%s\"\n"
+               "    batch_timeout: 30s\n"
+               "    queue_records: 16\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [small] }\n",
+               type, port, path);
+    env_start_config(&e);
+    if (!it_stub_wait_requests(&stub, 9, 10000))
+        test_failf(__FILE__, __LINE__, "%s: %u request(s) of ten", type, it_stub_requests(&stub));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_a_full_queue_waits_for_no_batch_to_fill(void)
+{
+    a_full_queue_waits_for_no_batch_to_fill("loki", "/loki/api/v1/push");
+    a_full_queue_waits_for_no_batch_to_fill("otlp", "/v1/logs");
+}
+
+static void scenario_a_rotated_file_waits_for_no_batch_to_fill(void)
+{
+    enum { BATCH = 1000, LEFT = 10 };
+    env     e;
+    it_stub stub;
+    env_init(&e);
+    int port = stub_in(&stub, &e, "loki", 204, IT_STUB_PARALLEL);
+    it_stub_answer_after(&stub, 1500);
+
+    char *busy = it_make_container_dir(e.root, "prod", "busy-0", UID_A, "app", "0.log");
+    char *log  = it_make_container_dir(e.root, "prod", "api-0", UID_B, "app", "0.log");
+    env_config(&e,
+               "input:\n"
+               "  start_position: beginning\n"
+               "sinks:\n"
+               "  - name: loki\n"
+               "    type: loki\n"
+               "    url: \"http://127.0.0.1:%d/loki/api/v1/push\"\n"
+               "    batch_timeout: 30s\n"
+               "routes:\n"
+               "  - { match: {}, sinks: [loki] }\n",
+               port);
+    env_start_config(&e);
+
+    write_lines_at_once(busy, BATCH, "a whole batch of another file");
+    for (int i = 0; i < 1000 && it_stub_most_at_once(&stub) == 0; i++)
+        it_sleep_ms(10);
+    CHECK_U64(it_stub_most_at_once(&stub), 1);
+    write_lines_at_once(log, LEFT, "written before the rotation");
+    char rotated[PATH_MAX];
+    snprintf(rotated, sizeof(rotated), "%s.20260821-120000", log);
+    CHECK(rename(log, rotated) == 0);
+    write_lines_at_once(log, 1, "written after the rotation");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", BATCH + LEFT, 15000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(busy);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_read_chunk_smaller_than_a_line(void)
 {
     env e;
@@ -35188,6 +35438,14 @@ int main(int argc, char **argv)
     test_run("loki request timeout is enforced", scenario_loki_request_timeout);
     test_run("loki survives a connection reset", scenario_loki_connection_reset);
     test_run("one stalled sink does not stall another", scenario_one_sink_stalled_other_flows);
+    test_run("an outage leaves the requests to other sinks whole",
+             scenario_an_outage_leaves_other_requests_whole);
+    test_run("a busy file hurries no other sink", scenario_a_busy_file_hurries_no_other_sink);
+    test_run("a file waits for no batch to fill", scenario_a_file_waits_for_no_batch_to_fill);
+    test_run("a full queue waits for no batch to fill",
+             scenario_a_full_queue_waits_for_no_batch_to_fill);
+    test_run("a rotated file waits for no batch to fill",
+             scenario_a_rotated_file_waits_for_no_batch_to_fill);
     test_run("read_chunk smaller than a line", scenario_read_chunk_smaller_than_a_line);
     test_run("max_open_files is a ceiling", scenario_max_open_files);
     test_run("files past the limit are a state", scenario_files_past_the_limit_are_a_state);

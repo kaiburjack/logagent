@@ -688,6 +688,7 @@ void source_ack(source *src, uint64_t seq)
         if (end > src->safe_offset)
             src->safe_offset = end;
         if (++src->ring_head == src->ring_tail) {
+            src->sent_to = 0;
             ring_decay(src);
             return;
         }

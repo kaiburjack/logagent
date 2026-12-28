@@ -99,6 +99,7 @@ struct sink {
     } m;
 
     bool     accepts_compact;
+    bool     early;
     bool     resting;
     uint64_t resting_since_ms;
 
@@ -375,7 +376,7 @@ void netsink_returned(const netsink *ns, size_t bytes);
 static inline bool netsink_full(const netsink *ns)
 {
     return ns->rec_count >= ns->batch_entries || ns->rec_bytes >= ns->batch_bytes ||
-           ns->flush_now;
+           ns->flush_now || ns->base.early;
 }
 
 bool netsink_due(netsink *ns, uint64_t now_ms, bool full, uint64_t wake_ms);

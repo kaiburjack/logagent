@@ -225,6 +225,8 @@ struct source {
     uint64_t         ring_last;
     uint64_t         ring_spill;
 
+    uint32_t       sent_to;
+    uint32_t       sent_ms;
     uint64_t       line_bytes;
     uint64_t       line_count;
     uint64_t       ring_head;

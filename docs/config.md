@@ -3975,7 +3975,8 @@ Nothing in the agent grows without bound. It refuses rather than buffers.
 Each sink's queue is capped by both `queue_records` and `queue_bytes`: record sizes vary by three
 orders of magnitude, and only a byte bound really caps memory. A record that not every sink on its
 route can accept goes to none of them: the tailer stops mid-file and keeps its read offset. Nothing
-is dropped, and no sink gets a duplicate.
+is dropped, and no sink gets a duplicate. Files whose records all go to other sinks are read on, and
+the requests to those sinks stay as large as they were.
 
 From outside:
 
@@ -4115,6 +4116,12 @@ When a busy file reaches its allowance, the agent can still read other files
 while the shared sink queue has room. If that queue fills, all files feeding
 it can fall behind. Watch `logagent_unread_bytes` to see whether the agent
 catches up after a burst.
+
+A file at its allowance does not wait for a batch to fill. Every sink that holds lines
+of it and has no request out sends what it has, before `batch_entries` and
+`batch_timeout`. Sinks that hold none of its lines go on filling their batches. So a
+busy container, or one that waits for a sink that is down, does not make the requests
+to other sinks smaller.
 
 Left unset, the allowance follows the sinks: `batch_entries` times `batches_in_flight` of the
 sink that can carry the most, and at least 1024. That covers a batch of a
