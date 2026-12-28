@@ -1233,7 +1233,7 @@ static bool pair_begins(const char *s, size_t len, size_t at, char sep)
         size_t m = n + 1;
         while (m < len && (class_of(s[m]) & C_KEY))
             m++;
-        if (m == n + 1 || m >= len || s[m] != ']')
+        if (m >= len || s[m] != ']')
             break;
         n = m + 1;
     }

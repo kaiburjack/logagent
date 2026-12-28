@@ -1076,6 +1076,7 @@ static void test_a_value_ends_where_the_next_pair_begins(void)
     CHECK_MASKED(&r, "token=abc,user=bob", "token=[REDACTED],user=bob", 1);
     CHECK_MASKED(&r, "secret=abc; path=/", "secret=[REDACTED]; path=/", 1);
     CHECK_MASKED(&r, "{password=abc}", "{password=[REDACTED]}", 1);
+    CHECK_MASKED(&r, "password=hunter2&ids[]=5&ids[]=6&name=bob", "password=[REDACTED]&ids[]=5&ids[]=6&name=bob", 1);
     CHECK_MASKED(&r, "password=x,user:bob", "password=[REDACTED],user:bob", 1);
     CHECK_MASKED(&r, "password=a,=b;:c,d(e]=f,g[h:=i user=bob", "password=[REDACTED] user=bob", 1);
     CHECK_MASKED(&r, "password=x,a[b", "password=[REDACTED]", 1);
