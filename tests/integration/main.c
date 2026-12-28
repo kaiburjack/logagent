@@ -30210,7 +30210,9 @@ static void scenario_otlp_partial_success(void)
 }
 
 #if LOGAGENT_HAVE_H2
-static void scenario_otlp_grpc_partial_success(void)
+static const char TWO_REFUSED[] = "\x0a\x14\x08\x02\x12\x10two were refused";
+
+static void otlp_grpc_counts_a_partial_success(it_grpc_message how)
 {
     env e;
     env_init(&e);
@@ -30220,20 +30222,8 @@ static void scenario_otlp_grpc_partial_success(void)
     snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
     CHECK(it_mkdirs(dir) == 0);
     CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
-
-    static const char MSG[] = "two were refused";
-    char              reply[64];
-    size_t            n     = 0;
-    reply[n++]              = 0x0a;
-    reply[n++]              = (char)(2 + 2 + sizeof(MSG) - 1);
-    reply[n++]              = 0x08;
-    reply[n++]              = 0x02;
-    reply[n++]              = 0x12;
-    reply[n++]              = (char)(sizeof(MSG) - 1);
-    memcpy(reply + n, MSG, sizeof(MSG) - 1);
-    n += sizeof(MSG) - 1;
-    reply[n] = '\0';
-    it_stub_set_reply(&stub, reply);
+    it_stub_set_reply(&stub, TWO_REFUSED);
+    it_stub_grpc_message(&stub, how);
 
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
     otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n    compression: none\n");
@@ -30250,6 +30240,72 @@ static void scenario_otlp_grpc_partial_success(void)
     CHECK(it_metric(e.port, "logagent_otlp_retries_total{sink=\"otlp\"}", &retries));
     CHECK_U64(retries, 0);
     CHECK_U64(it_stub_requests(&stub), 1);
+    CHECK_U64(metric_now(e.port, "logagent_sink_sent_unverified_total{sink=\"otlp\"}"), 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+static void scenario_otlp_grpc_partial_success(void)
+{
+    otlp_grpc_counts_a_partial_success(IT_GRPC_PLAIN);
+}
+
+static void scenario_otlp_grpc_partial_success_gzipped(void)
+{
+    otlp_grpc_counts_a_partial_success(IT_GRPC_GZIPPED);
+}
+
+static void scenario_otlp_grpc_an_unreadable_answer_is_unverified(void)
+{
+    static char longer_than_it_reads[70001];
+    memset(longer_than_it_reads, 'x', sizeof(longer_than_it_reads) - 1);
+    const struct {
+        const char     *what;
+        it_grpc_message how;
+        const char     *reply;
+        unsigned        unverified;
+        bool            trailers_only;
+    } ANSWERS[] = {
+        { "long once unpacked", IT_GRPC_GZIPPED, longer_than_it_reads, 3, false },
+        { "packed otherwise", IT_GRPC_PACKED_OTHERWISE, TWO_REFUSED, 3, false },
+        { "cut short", IT_GRPC_CUT_SHORT, TWO_REFUSED, 3, false },
+        { "empty and packed", IT_GRPC_GZIPPED, "", 0, false },
+        { "empty and said to be packed", IT_GRPC_PACKED_OTHERWISE, "", 0, false },
+        { "missing", IT_GRPC_PLAIN, "", 3, true },
+    };
+
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpgrpc", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&stub, port, dir, 200, IT_STUB_GRPC));
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    otlp_config(&e, port, OTLP_DEFAULTS "    transport: grpc\n    compression: none\n");
+    env_start_config(&e);
+
+    unsigned long long sent = 0, unverified = 0;
+    for (size_t i = 0; i < _Countof(ANSWERS); i++) {
+        it_stub_set_reply(&stub, ANSWERS[i].reply);
+        it_stub_grpc_message(&stub, ANSWERS[i].how);
+        it_stub_grpc_trailers_only(&stub, ANSWERS[i].trailers_only);
+        write_lines_at_once(log, 3, "answered in a way that says little");
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", sent += 3,
+                             10000));
+        unverified += ANSWERS[i].unverified;
+        unsigned long long got =
+            metric_now(e.port, "logagent_sink_sent_unverified_total{sink=\"otlp\"}");
+        if (got != unverified)
+            test_failf(__FILE__, __LINE__, "an answer %s: %llu record(s) unverified, want %llu",
+                       ANSWERS[i].what, got, unverified);
+    }
+    CHECK_U64(agent_count(&e, "not read in full"), 2);
+    CHECK_U64(metric_now(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}"), 0);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -32312,6 +32368,7 @@ typedef struct {
     bool     ok;
     int      code;
     char     message[256];
+    char     body[64];
     size_t   body_len;
     size_t   details_len;
     uint64_t retry_after_ms;
@@ -32324,6 +32381,8 @@ static void grpc_capture(void *ud, const grpc_response *r)
     out->fired       = true;
     out->ok          = r->ok;
     out->code        = r->code;
+    CHECK(r->body != nullptr);
+    snprintf(out->body, sizeof(out->body), "%.*s", (int)r->body_len, r->body ? r->body : "");
     out->body_len    = r->body_len;
     out->details_len = r->details_len;
     out->retry_after_ms = r->retry_after_ms;
@@ -32464,6 +32523,33 @@ static void scenario_grpc_status_with_details(void)
     CHECK_U64(res.details_len, detail.len);
 
     buf_free(&detail);
+    grpc_env_stop(&g);
+out:
+    env_done(&e);
+}
+
+static void scenario_grpc_unpacks_answers(void)
+{
+    env e;
+    env_init(&e);
+    grpc_env g;
+    if (!grpc_env_start(&g, &e))
+        goto out;
+
+    static const char *const ANSWERS[] = { "the first of three", "", "the last" };
+    char                     msg[64];
+    size_t                   n = grpc_test_message(msg, sizeof(msg), "answer packed");
+    it_stub_grpc_message(&g.stub, IT_GRPC_GZIPPED);
+    for (size_t i = 0; i < _Countof(ANSWERS); i++) {
+        it_stub_set_reply(&g.stub, ANSWERS[i]);
+        grpc_result res = { 0 };
+        CHECK(grpc_call(g.gc, "/test.Service/Method", nullptr, msg, n, grpc_capture, &res));
+        CHECK(grpc_pump(g.loop, g.gc, &res, 8000));
+        CHECK(res.ok);
+        CHECK_U64(res.code, 0);
+        CHECK_STR(res.body, ANSWERS[i]);
+    }
+
     grpc_env_stop(&g);
 out:
     env_done(&e);
@@ -35524,6 +35610,10 @@ int main(int argc, char **argv)
     test_run("otlp over grpc headers", scenario_otlp_grpc_headers);
     test_run("otlp over grpc status policy", scenario_otlp_grpc_status_policy);
     test_run("otlp over grpc counts a partial success", scenario_otlp_grpc_partial_success);
+    test_run("otlp over grpc counts a partial success sent gzipped",
+             scenario_otlp_grpc_partial_success_gzipped);
+    test_run("otlp over grpc: an unreadable answer is unverified",
+             scenario_otlp_grpc_an_unreadable_answer_is_unverified);
     test_run("otlp grpc sends keys never indexed", scenario_otlp_grpc_sends_keys_never_indexed);
     test_run("otlp over grpc: pings are not an answer", scenario_otlp_grpc_pings_are_not_an_answer);
     test_run("error kind: a call refused for its credential", scenario_error_kind_grpc_auth);
@@ -35573,6 +35663,7 @@ int main(int argc, char **argv)
     test_run("transport comparison", scenario_transport_comparison);
     test_run("grpc round trip", scenario_grpc_round_trip);
     test_run("grpc status with details", scenario_grpc_status_with_details);
+    test_run("grpc unpacks answers", scenario_grpc_unpacks_answers);
     test_run("grpc trailers only", scenario_grpc_trailers_only);
     test_run("grpc http status is translated", scenario_grpc_http_status_is_translated);
     test_run("grpc reset is not a verdict", scenario_grpc_reset_is_not_a_verdict);

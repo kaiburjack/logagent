@@ -50,7 +50,7 @@ typedef struct {
 
     const char *body;
     size_t      body_len;
-    bool        oversize;
+    const char *unread;
 
     const void *details;
     size_t      details_len;

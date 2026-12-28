@@ -64,6 +64,7 @@ typedef struct {
     char    *secret_values[SINK_MAX_HEADERS];
     uint32_t secret_count;
     bool     secret_complained;
+    bool     unread_said;
 
     grpc_md  grpc_meta[2 * SINK_MAX_HEADERS];
     uint32_t grpc_meta_count;
@@ -762,6 +763,7 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
         return;
     }
     os->ns.unverified_said = false;
+    os->unread_said        = false;
 
     uint64_t rejected = res.rejected;
     if (rejected > os->ns.rec_count) {
@@ -787,9 +789,11 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
 static void settle_unread(otlp_sink *os, const char *how)
 {
     metric_add(os->ns.base.m.unverified, os->ns.rec_count);
-    log_warn("sink %s: the receiver took %u record(s) %s; any it refused are counted as "
-             "delivered",
-             os->ns.base.name, os->ns.rec_count, how);
+    log_msg(os->unread_said ? LOG_DEBUG : LOG_WARN,
+            "sink %s: the receiver took %u record(s) %s; any it refused are counted as "
+            "delivered",
+            os->ns.base.name, os->ns.rec_count, how);
+    os->unread_said = true;
     sink_count_sent(&os->ns.base, os->ns.rec_count);
 }
 
@@ -968,10 +972,14 @@ static void otlp_grpc_done(void *ud, const grpc_response *r)
     if (r->ok && r->code == GRPC_OK) {
         log_debug("sink %s: the receiver took %u record(s) after %llums", os->ns.base.name,
                   os->ns.rec_count, (unsigned long long)(now - os->ns.sent_at));
-        if (r->oversize)
-            settle_unread(os, "over gRPC with an answer not read in full (too long to read)");
-        else
+        if (r->unread) {
+            char how[128];
+            snprintf(how, sizeof(how), "over gRPC with an answer not read in full (%s)",
+                     r->unread);
+            settle_unread(os, how);
+        } else {
             settle_batch(os, r->body, r->body_len);
+        }
         batch_delivered(os, now);
         return;
     }

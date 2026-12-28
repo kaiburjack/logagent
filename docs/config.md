@@ -2347,8 +2347,13 @@ A receiver may accept a request and refuse some of its records. It reports *how 
 
 They are counted as dropped, never as sent, and also in `logagent_otlp_records_rejected_total`. A
 rising rejection rate means the receiver refuses what it is sent; its message is in the agent's
-log. A partial success too long to read (past 64 KB) gives no count. The batch is then counted as
-sent, and a warning says so.
+log.
+
+A gRPC receiver may compress its response. One built on grpc-go does so whenever the sink's
+`compression` is `gzip`, and the agent unpacks it. A response that cannot be read gives no count: one
+longer than 64 KB, packed or unpacked, one missing or cut short, and one compressed other than as
+gzip. The batch then counts as sent, and also in `logagent_sink_sent_unverified_total`. A warning
+says so, once until a response can be read again.
 
 #### Sending straight to Loki
 

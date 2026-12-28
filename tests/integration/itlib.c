@@ -1,4 +1,5 @@
 #include "itlib.h"
+#include "deflate.h"
 #include "test.h"
 
 #if LOGAGENT_HAVE_H2
@@ -1375,6 +1376,21 @@ static size_t grpc_b64(char *out, size_t cap, const unsigned char *in, size_t n)
         (uint8_t *)(n), (uint8_t *)(v), strlen(n), strlen(v), NGHTTP2_NV_FLAG_NONE                  \
     }
 
+static size_t stub_gzip(uint8_t *at, size_t n, size_t cap)
+{
+    gzip_ctx *ctx = gzip_new();
+    buf       gz  = BUF_INIT;
+    bool      ok  = ctx && gzip_stream_begin(ctx, &gz, n) == 0 &&
+               gzip_stream_feed(ctx, &gz, at, n) == 0 && gzip_stream_end(ctx, &gz) == 0 &&
+               gz.len <= cap;
+    size_t    len = ok ? gz.len : 0;
+    if (len)
+        memcpy(at, gz.p, len);
+    buf_free(&gz);
+    gzip_free(ctx);
+    return len;
+}
+
 static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
 {
     if (gc->answered)
@@ -1460,7 +1476,7 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
     }
 
     enum { GRPC_PAD_MAX = 96 };
-    nghttp2_nv head[3 + GRPC_PAD_MAX];
+    nghttp2_nv head[4 + GRPC_PAD_MAX];
     char       pad_names[GRPC_PAD_MAX][24];
     head[0]     = (nghttp2_nv)GRPC_NV(":status", "200");
     head[1]     = (nghttp2_nv)GRPC_NV("content-type", "application/grpc");
@@ -1477,6 +1493,11 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
         longv[longn] = '\0';
         head[nh++]   = (nghttp2_nv)GRPC_NV("x-long", longv);
     }
+    it_grpc_message how = (it_grpc_message)stub_read_count(gc->s, "grpcmessage");
+    if (how == IT_GRPC_GZIPPED)
+        head[nh++] = (nghttp2_nv)GRPC_NV("grpc-encoding", "gzip");
+    else if (how == IT_GRPC_PACKED_OTHERWISE)
+        head[nh++] = (nghttp2_nv)GRPC_NV("grpc-encoding", "x-made-up");
     nghttp2_nv *trailers = gc->trailers;
     trailers[0]          = code < 0 ? (nghttp2_nv)GRPC_NV("x-status", "none was sent")
                                     : (nghttp2_nv)GRPC_NV("grpc-status", code_text);
@@ -1489,13 +1510,16 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
         trailers[nt++] = (nghttp2_nv)GRPC_NV("grpc-retry-pushback-ms", pushback);
     gc->trailer_count = nt;
 
-    static uint8_t message[5 + 64 * 1024];
+    static uint8_t message[5 + 128 * 1024];
     size_t mlen = stub_read_file(gc->s, "reply", (char *)message + 5, sizeof(message) - 5);
-    message[0]  = 0;
-    message[1]  = (uint8_t)(mlen >> 24);
-    message[2]  = (uint8_t)(mlen >> 16);
-    message[3]  = (uint8_t)(mlen >> 8);
-    message[4]  = (uint8_t)mlen;
+    if (how == IT_GRPC_GZIPPED)
+        mlen = stub_gzip(message + 5, mlen, sizeof(message) - 5);
+    size_t said = how == IT_GRPC_CUT_SHORT ? mlen + 1 : mlen;
+    message[0]  = how == IT_GRPC_GZIPPED || how == IT_GRPC_PACKED_OTHERWISE;
+    message[1]  = (uint8_t)(said >> 24);
+    message[2]  = (uint8_t)(said >> 16);
+    message[3]  = (uint8_t)(said >> 8);
+    message[4]  = (uint8_t)said;
     gc->reply          = message;
     gc->reply_len      = 5 + mlen;
     gc->reply_off      = 0;
@@ -2533,6 +2557,7 @@ static const struct {
     { "gather", MODE(IT_STUB_PARALLEL) },
     { "needle", MODE(IT_STUB_PARALLEL) },
     { "grpc", MODE(IT_STUB_GRPC) },
+    { "grpcmessage", MODE(IT_STUB_GRPC) },
     { "pushback", MODE(IT_STUB_GRPC) },
     { "rst", MODE(IT_STUB_GRPC) },
     { "grpcpad", MODE(IT_STUB_GRPC) },
@@ -2757,6 +2782,12 @@ bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_st
     }
     close(lfd);
     return true;
+}
+
+void it_stub_grpc_message(it_stub *s, it_grpc_message how)
+{
+    stub_reads(s, "grpcmessage");
+    stub_write_u64(s, "grpcmessage", (unsigned long)how);
 }
 
 void it_stub_grpc_early(it_stub *s, bool on)

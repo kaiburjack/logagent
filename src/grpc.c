@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "h2limits.h"
+#include "inflate.h"
 #include "log.h"
 #include "proto.h"
 #include "util.h"
@@ -326,7 +327,47 @@ static const char *header(const grpc_client *gc, int which)
     return gc->found[which] ? gc->hdr_text.p + gc->found[which] - 1 : nullptr;
 }
 
-static void answer(grpc_client *gc, grpc_response *r)
+typedef struct {
+    buf    message;
+    size_t max;
+} unpacked;
+
+static bool keep_unpacked(void *ud, const unsigned char *p, size_t n)
+{
+    unpacked *u = ud;
+    return n <= u->max - u->message.len && buf_append(&u->message, p, n) == 0;
+}
+
+static const char *read_message(const grpc_client *gc, grpc_response *r, unpacked *u)
+{
+    if (gc->overflowed)
+        return "too long to read";
+    if (gc->in.len < GRPC_PREFIX_LEN)
+        return "cut short";
+    const unsigned char *p   = (const unsigned char *)gc->in.p;
+    uint32_t             len = ((uint32_t)p[1] << 24) | ((uint32_t)p[2] << 16) |
+                   ((uint32_t)p[3] << 8) | (uint32_t)p[4];
+    if (len > gc->in.len - GRPC_PREFIX_LEN)
+        return "cut short";
+    if (p[0] == 0 || len == 0) {
+        r->body     = gc->in.p + GRPC_PREFIX_LEN;
+        r->body_len = len;
+        return nullptr;
+    }
+
+    gunzip_status st = gunzip(p + GRPC_PREFIX_LEN, len, keep_unpacked, u, nullptr);
+    if (st == GUNZIP_STOPPED)
+        return "too long to read";
+    if (st != GUNZIP_OK)
+        return "compressed, and could not be unpacked";
+    if (u->message.len) {
+        r->body     = u->message.p;
+        r->body_len = u->message.len;
+    }
+    return nullptr;
+}
+
+static void answer(grpc_client *gc, grpc_response *r, unpacked *u)
 {
     r->http_status = gc->status;
 
@@ -391,16 +432,7 @@ static void answer(grpc_client *gc, grpc_response *r)
         }
     }
 
-    r->oversize = gc->overflowed;
-    if (!gc->overflowed && gc->in.len >= GRPC_PREFIX_LEN) {
-        const unsigned char *p   = (const unsigned char *)gc->in.p;
-        uint32_t             len = ((uint32_t)p[1] << 24) | ((uint32_t)p[2] << 16) |
-                       ((uint32_t)p[3] << 8) | (uint32_t)p[4];
-        if (p[0] == 0 && (size_t)len + GRPC_PREFIX_LEN <= gc->in.len) {
-            r->body     = gc->in.p + GRPC_PREFIX_LEN;
-            r->body_len = len;
-        }
-    }
+    r->unread = read_message(gc, r, u);
 }
 
 static void finish(grpc_client *gc, bool ok, const char *error, net_failure why)
@@ -422,10 +454,12 @@ static void finish(grpc_client *gc, bool ok, const char *error, net_failure why)
         loop_timer_set(gc->loop, gc->idle_timer, gc->idle_timeout_ms);
 
     grpc_response r = { .ok = ok, .error = error, .failure = why, .message = "", .body = "" };
+    unpacked      u = { .message = BUF_INIT, .max = gc->max_response_bytes };
     if (ok)
-        answer(gc, &r);
+        answer(gc, &r, &u);
     if (done)
         done(ud, &r);
+    buf_free(&u.message);
 }
 
 LA_PRINTF(3, 4) static void finish_error(grpc_client *gc, net_failure why, const char *fmt, ...);

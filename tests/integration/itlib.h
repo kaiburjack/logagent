@@ -174,6 +174,14 @@ size_t   it_stub_logconfig_status_body(const it_stub *s, char *out, size_t cap);
 void it_stub_grpc_reply(it_stub *s, int grpc_status, const void *details, size_t details_len);
 static constexpr size_t IT_GRPC_DETAILS_MAX = 1024 * 1024;
 
+typedef enum {
+    IT_GRPC_PLAIN,
+    IT_GRPC_GZIPPED,
+    IT_GRPC_PACKED_OTHERWISE,
+    IT_GRPC_CUT_SHORT,
+} it_grpc_message;
+void it_stub_grpc_message(it_stub *s, it_grpc_message how);
+
 void it_stub_grpc_early(it_stub *s, bool on);
 
 void it_stub_grpc_trailers_only(it_stub *s, bool yes);
