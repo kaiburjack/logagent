@@ -1353,6 +1353,9 @@ static bool project_fields(emission *e, parsed_line *out)
             out->lift_incomplete = true;
             continue;
         }
+        if (f->duplicates == DUP_KEEP && v->key_len &&
+            parsed_line_has_key(out, v->key, v->key_len, key_bloom_bit(v->key, v->key_len)))
+            out->keys_plain = false;
         add_field(e->ctx, out, (span){ v->key, v->key_len }, (span){ v->val, v->val_len },
                   map->keys_plain);
     }

@@ -426,7 +426,8 @@ static void test_duplicates_and_caps(void)
     field(&f, 0, "x", "2");
     field(&f, 1, "id", "second");
     select_format(&f, "keep");
-    CHECK(run(&f, dups) && !f.out.lift_incomplete);
+    CHECK(run(&f, "id=first x=2 di=3") && f.out.keys_plain);
+    CHECK(run(&f, dups) && !f.out.lift_incomplete && !f.out.keys_plain);
     CHECK_U64(f.out.field_count, 3);
     CHECK_MEM(f.out.msg, f.out.msg_len, "first");
     field(&f, 2, "id", "second");

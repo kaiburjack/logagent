@@ -1876,6 +1876,11 @@ libraries batch this way too. An entry costs 265 bytes instead of 571 for one bu
 Spring Boot lines, and 423 instead of 536 drawn evenly from a hundred and ten containers. That is
 also less to encrypt. The API's 256 KB limit still applies to each entry as stored.
 
+**A payload has each name once.** The API refuses a whole request in which a payload has one name
+twice. Names repeat when a [format](format.md) keeps the repeated entries of a line, and when they
+differ only in bytes that are not UTF-8. The first is sent, and `logagent_sink_fields_cut_total`
+counts the others.
+
 **The transport is `rest` or `grpc`. The entries are the same either way.**
 
     sinks:

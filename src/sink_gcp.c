@@ -748,21 +748,36 @@ static bool same_name_as_sent(const char *a, size_t an, const char *b, size_t bn
     return i == an && j == bn;
 }
 
-static bool name_already_sent(const record *r, field_mask consumed, unsigned idx,
-                              const log_field *f)
+[[gnu::noinline]] static bool name_already_sent(gcp_sink *gs, const record *r, field_mask consumed,
+                                                unsigned idx, const log_field *f)
 {
-    if (text_ascii(f->key, f->key_len))
-        return false;
     record_field_iter it;
     log_field         e;
     unsigned          i = 0;
     for (record_fields_begin(r, &it); i < idx && record_field_next(&it, &e); i++) {
-        if (field_mask_get(consumed, i) || e.key_len == 0 || text_ascii(e.key, e.key_len))
+        if (field_mask_get(consumed, i) ||
+            !same_name_as_sent(e.key, e.key_len, f->key, f->key_len))
             continue;
-        if (same_name_as_sent(e.key, e.key_len, f->key, f->key_len))
-            return true;
+        gs->entry_cuts++;
+        return true;
     }
     return false;
+}
+
+[[gnu::always_inline]] static inline bool payload_field(gcp_sink *gs, const record *r,
+                                                        field_mask consumed, unsigned idx,
+                                                        uint64_t *names, const log_field *f)
+{
+    if (field_mask_get(consumed, idx) || f->key_len == 0)
+        return false;
+    if (f->key_len == 7 && memcmp(f->key, "message", 7) == 0)
+        return false;
+    if (r->keys_plain)
+        return true;
+    uint64_t bit   = r->shared_keys ? 0 : key_bloom_bit(f->key, f->key_len);
+    bool     maybe = (*names & bit) || !text_ascii(f->key, f->key_len);
+    *names |= bit;
+    return !maybe || !name_already_sent(gs, r, consumed, idx, f);
 }
 
 static int encode_payload(gcp_sink *gs, buf *b, const record *r, record_text msg,
@@ -797,15 +812,10 @@ static int encode_payload(gcp_sink *gs, buf *b, const record *r, record_text msg
         return -1;
     gs->msg_enc = b->len - at;
 
-    idx = 0;
+    uint64_t names = 0;
+    idx            = 0;
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
-        if (field_mask_get(consumed, idx))
-            continue;
-        if (f.key_len == 0)
-            continue;
-        if (f.key_len == 7 && memcmp(f.key, "message", 7) == 0)
-            continue;
-        if (!text_ascii(f.key, f.key_len) && name_already_sent(r, consumed, idx, &f))
+        if (!payload_field(gs, r, consumed, idx, &names, &f))
             continue;
         if (buf_puts_lit(b, ",") != 0 || put_json_str(b, f.key, f.key_len) != 0)
             return -1;
@@ -1123,15 +1133,10 @@ static int encode_payload_pb(gcp_sink *gs, buf *b, const record *r, record_text 
         return -1;
     gs->msg_enc = b->len - at;
 
-    idx = 0;
+    uint64_t names = 0;
+    idx            = 0;
     for (record_fields_begin(r, &it); record_field_next(&it, &f); idx++) {
-        if (field_mask_get(consumed, idx))
-            continue;
-        if (f.key_len == 0)
-            continue;
-        if (f.key_len == 7 && memcmp(f.key, "message", 7) == 0)
-            continue;
-        if (!text_ascii(f.key, f.key_len) && name_already_sent(r, consumed, idx, &f))
+        if (!payload_field(gs, r, consumed, idx, &names, &f))
             continue;
         if (encode_struct_field_pb(b, f.key, f.key_len, f.val, f.val_len, lift_nulls) != 0)
             return -1;

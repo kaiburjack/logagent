@@ -129,7 +129,9 @@ preference unchanged. The default is `prefer: ordered`.
 - **Duplicates** in an imported map default to `first`. Set `duplicates`
   alongside `fields.from` to `last`, `keep` or `reject` to retain the last
   entry, preserve repeated entries, or decline the rule. A scanner can also
-  filter duplicates before projection.
+  filter duplicates before projection. Elasticsearch and Cloud Logging
+  refuse a name that appears twice, so their sinks send the first of the
+  kept entries.
 - **Consumption** is opt-in. A role using `consume: true` removes its
   selected entry from the imported fields. The selectors `message_keys`,
   `time_keys` and `severity_keys` use the configured key lists. The standard
