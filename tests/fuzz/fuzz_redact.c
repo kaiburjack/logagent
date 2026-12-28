@@ -30,6 +30,7 @@ static const struct {
       "SEKRIT11value", false },
     { " Bearer\\tSEKRIT12valuevaluevaluevalue ", "SEKRIT12valuevaluevaluevalue", true },
     { " postgres://app:SEKRIT13value@db/shop ", "SEKRIT13value", true },
+    { " <a:password b='c'>SEKRIT14value</a:password> ", "SEKRIT14value", true },
 };
 static constexpr unsigned NPLANTS = (unsigned)(sizeof PLANTS / sizeof PLANTS[0]);
 

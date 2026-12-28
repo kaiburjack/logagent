@@ -2651,6 +2651,13 @@ of those three signs, a quote or a bracket follows the `@` (`p@ss/word`), only t
 end of the URL or the next `/`, `?`, `#`, `,`, `;` or `&` is a port, so `http://web:8080/a@b` is
 left alone.
 
+**An XML element is a pair as well.** `<password>hunter2</password>` becomes
+`<password>[REDACTED]</password>`, also with a namespace (`<wsse:Password Type="…">`), with one CDATA
+section, and in serialised text, where the brackets are `\u003c` and `\u003e`. The element needs its
+closing tag, because a `<password>` without one is a placeholder in a usage text. An element that
+holds other elements or a comment is not masked as a whole. The elements in it are judged by their
+own names.
+
 **A match hides nothing.** A masked value, and whatever is glued on after it, is scanned too. In
 `token=x_db_password: "y"`, a value is followed by another pair, and both values are masked. A
 credential glued into a key, or a key glued to the end of a credential, is each found.
@@ -2691,7 +2698,13 @@ Masking too much costs a reader a value. Masking too little costs a credential r
   Go;
 - a connection string that is not a URL: `app:hunter2@tcp(db:3306)/shop` of Go's MySQL driver,
   `app/hunter2@db` of Oracle's drivers;
-- a URL written with percent signs throughout (`postgres%3A%2F%2Fapp%3Ahunter2%40db`).
+- a URL or a pair written with percent signs throughout (`postgres%3A%2F%2Fapp%3Ahunter2%40db`,
+  `password%3Dhunter2`), and text whose quotes and brackets are written as `&quot;`, `&lt;` and
+  `&gt;`;
+- a value whose name stands beside it as a value of its own:
+  `{"name":"DB_PASSWORD","value":"hunter2"}`, `<property name="password" value="hunter2"/>`,
+  `<entry key="password">hunter2</entry>`, and the part of a form that follows
+  `Content-Disposition: form-data; name="password"`.
 
 **Routing runs after redaction.** A `message:` glob or a `where:` expression sees what the sinks
 see, so a rule cannot match on a secret, and a rule that globbed for one stops matching. A redacted

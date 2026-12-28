@@ -1307,6 +1307,71 @@ static bool scan_url(const char *s, size_t len, size_t i, size_t *from, size_t *
     return pw && at > pw && !is_mask(s + pw, at - pw) && !lit_ci(s, len, at + 1, "sha256:", 7);
 }
 
+static size_t cdata_end(const char *s, size_t len, size_t j)
+{
+    static constexpr char OPEN[] = "![CDATA[";
+    static constexpr size_t N = sizeof(OPEN) - 1;
+    if (len - j < N || memcmp(s + j, OPEN, N) != 0)
+        return 0;
+    for (j += N; len - j > 2; j++) {
+        sign after = s[j] == ']' && s[j + 1] == ']' ? sign_at(s, len, j + 2) : (sign){ 0 };
+        if (after.c == '>')
+            return j + 2 + after.width;
+        if (s[j] == '!' && len - j >= N && memcmp(s + j, OPEN, N) == 0)
+            break;
+    }
+    return 0;
+}
+
+static bool scan_element(const redact_plan *pl, const char *s, size_t len, size_t i, size_t *from,
+                         size_t *to)
+{
+    size_t j = i, name = i;
+    while (j < len && (key_char(s[j]) || s[j] == ':')) {
+        if (s[j] == ':')
+            name = j + 1;
+        j++;
+    }
+    size_t tag = j - i;
+    sign   x   = sign_at(s, len, j);
+    if (!key_names_secret(pl, s + name, j - name) || (x.c != '>' && !blank_width(s, len, j)))
+        return false;
+    char last = 0;
+    while (j < len && x.c != '>' && x.c != '<') {
+        last = x.c;
+        j += x.width;
+        x = sign_at(s, len, j);
+    }
+    if (x.c != '>' || last == '/')
+        return false;
+
+    size_t next = j + x.width;
+    bool   some = false, section = false;
+    *from       = next;
+    do {
+        j            = next;
+        x            = sign_at(s, len, j);
+        size_t blank = blank_width(s, len, j);
+        next         = j + (blank ? blank : x.width);
+        size_t cdata = x.c == '<' && !section ? cdata_end(s, len, next) : 0;
+        if (x.c == '<' && !cdata)
+            break;
+        if (cdata) {
+            next    = cdata;
+            section = true;
+        }
+        some |= !blank;
+    } while (next < len);
+    sign slash = sign_at(s, len, next);
+    next += slash.width;
+    if (!some || slash.c != '/' || len - next < tag || memcmp(s + next, s + i, tag) != 0)
+        return false;
+    next += tag;
+    *to = j;
+    return (sign_at(s, len, next).c == '>' || blank_width(s, len, next)) &&
+           !is_mask(s + *from, *to - *from);
+}
+
 static bool parameter_begins(const char *s, size_t len, size_t at)
 {
     size_t n = at;
@@ -1624,6 +1689,17 @@ static bool try_pair(const redact_plan *pl, const char *s, size_t len, size_t i,
     return true;
 }
 
+static bool try_element(const redact_plan *pl, const char *s, size_t len, size_t i,
+                        redact_span *spans, uint32_t cap, uint32_t *n, size_t *inner_end)
+{
+    size_t from, to;
+    if (!scan_element(pl, s, len, i, &from, &to))
+        return true;
+    if (to > *inner_end)
+        *inner_end = to;
+    return push_span(spans, cap, n, from, to, len);
+}
+
 static inline bool word_may_be_key(const char *s, size_t len, size_t i, size_t j)
 {
     char n = s[j];
@@ -1662,8 +1738,11 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
         if (i > 0 && s[i - 1] == '\\') {
             size_t code = code_width(s, len, i);
             if (code) {
-                size_t e = csi_end(s, len, i - 1);
+                size_t e   = csi_end(s, len, i - 1);
+                bool   tag = sign_at(s, len, i - 1).c == '<';
                 i = bound = e ? e : i + code;
+                if (tag && !try_element(pl, s, len, i, spans, cap, &n, &inner_end))
+                    return n;
                 continue;
             }
             if (c == 'n' || c == 'r' || c == 't') {
@@ -1703,6 +1782,9 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
             (c_cls & (C_KEY | C_QK)) &&
             (!(p_cls & C_KEY) ||
              ((c_cls & C_QK) && i + 1 < len && (class_of(s[i + 1]) & C_KEY)))) {
+            if (!p_cls && i > 0 && s[i - 1] == '<' &&
+                !try_element(pl, s, len, i, spans, cap, &n, &inner_end))
+                return n;
             if (c_cls & C_WORD) {
                 size_t j = i + 1;
                 while (j < len && (class_of(s[j]) & C_WORD))
@@ -1737,7 +1819,8 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
         if (c == ':' && (p_cls & C_KEY) && pl->urls && scan_url(s, len, i, &from, &to)) {
             if (!push_span(spans, cap, &n, from, to, len))
                 return n;
-            inner_end = to;
+            if (to > inner_end)
+                inner_end = to;
         }
         while (i < len && !(class_of(s[i]) & (C_KEY | C_QK)) && s[i] != '\x1b')
             i++;

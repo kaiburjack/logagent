@@ -457,8 +457,10 @@ static void test_near_misses_cost_a_walk(void)
         "[token]\\u0022 ", "token\\u003d ", "token\\", "token\x1b[0m ", "token\x1b[0m\x1b[1m", "token\x1b[",
         "token\\u001b[0m ", "\x1b[0;", "Bearer\\t ", "basic\\u0009", "bearer\\",
         "x://a:b", "x://a@", "x://a@b:c", "x:\\/\\/a:", "x://a:1/", "a@b:c", "a:b:c\\@", ":", "@",
+        "<token>", "<token ", "<token>x</", "<a:", "<token><![CDATA[", "\\u003ctoken\\u003ex", "<token></token>",
+        "<token>]]><![CDATA[",
     };
-    static char              line[256 * 1024];
+    static char              line[512 * 1024];
     static redact_span       spans[REDACT_MAX_SPANS];
     redact_rule              r = std_rule();
 
@@ -1305,11 +1307,14 @@ static size_t put_piece(char *out, size_t cap, const redact_rule *r)
         "-----BEGIN PRIVATE KEY-----", "-----BEGIN CERTIFICATE-----",
         "db://app:hunter2@h:1/x", "redis://:a/b?c@h", "x:\\/\\/app:p\\u0026w@mq\\/v", "smtp://b@c.d:pw@m",
         "s3://AKIAABCDEFGHIJKLMNOP:x@b", "https://x-access-token:abc@git/x", "x://u:@h,a@b",
+        "<password>x</password>", "<a:Token b='1'>x y</a:Token>", "\\u003cSecret\\u003ex\\u003c/Secret\\u003e",
+        "<token><![CDATA[a<b]]></token>", "<token>token=abc</token>", "<password>x://a:b@c</password>",
     };
     static const char *const NEAR[] = { "pass", "tok", "AKI", "eyX", "----", "Bear", "ya2", "GOO",
                                         "AIz", "oauth", "secre", "--- ", "basicly", "eyJ",
                                         "Bearer\\", "basic\\t", "x://", "x://a:", "@", "a@b:",
-                                        "x:\\/\\/a:b", "x://a@b:22/", "http://h:80/a@b" };
+                                        "x:\\/\\/a:b", "x://a@b:22/", "http://h:80/a@b",
+                                        "<token>", "<password a=", "<token><![CDATA[", "</token>" };
     size_t n = 0;
     switch (rnd(7)) {
     case 0:
@@ -1670,6 +1675,65 @@ static void test_urls_without_a_password(void)
         CHECK_MASKED(&r, LINES[i], LINES[i], 0);
 }
 
+static void test_a_secret_in_an_xml_element(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r, "<password>hunter2</password>", "<password>[REDACTED]</password>", 1);
+    CHECK_MASKED(&r, "login <user>bob</user><Password>a&amp;b c</Password><n>1</n>",
+                 "login <user>bob</user><Password>[REDACTED]</Password><n>1</n>", 1);
+    CHECK_MASKED(&r, "<wsse:Password Type=\"http://o.example/x#PasswordText\">hunter2</wsse:Password>",
+                 "<wsse:Password Type=\"http://o.example/x#PasswordText\">[REDACTED]</wsse:Password>", 1);
+    CHECK_MASKED(&r, "<db-password\n  a='1'>\n  hunter2\n</db-password ><api_key>k</api_key>",
+                 "<db-password\n  a='1'>[REDACTED]</db-password ><api_key>[REDACTED]</api_key>", 2);
+    CHECK_MASKED(&r, "<password><![CDATA[hun<ter</password>2]]></password> <n>1</n>",
+                 "<password>[REDACTED]</password> <n>1</n>", 1);
+    CHECK_MASKED(&r, "<password>token=abc</password><user>bob</user>",
+                 "<password>[REDACTED]</password><user>bob</user>", 1);
+    CHECK_MASKED(&r, "<password>x://a:b@c</password><user>bob</user>",
+                 "<password>[REDACTED]</password><user>bob</user>", 1);
+    CHECK_MASKED(&r, "<password>x://a:b@c token=abc</password><user>bob</user>",
+                 "<password>[REDACTED]</password><user>bob</user>", 1);
+    CHECK_MASKED(&r, "<password><![CDATA[<token>a</token> token=b]]></password><user>bob</user>",
+                 "<password>[REDACTED]</password><user>bob</user>", 1);
+    CHECK_MASKED(&r, "<auth><user>bob</user><password>hunter2</password></auth>",
+                 "<auth><user>bob</user><password>[REDACTED]</password></auth>", 1);
+    CHECK_MASKED(&r, "<password><![CDATA[a]>b]x>c<d!]]></password>", "<password>[REDACTED]</password>", 1);
+    CHECK_MASKED(&r, "<password\r\n  id='1'>hunter2</password>", "<password\r\n  id='1'>[REDACTED]</password>", 1);
+    CHECK_MASKED(&r, "<password>token=</password>", "<password>[REDACTED]</password>", 1);
+    CHECK_MASKED(&r, "<token secret=\"x\">hunter2</token>", "<token secret=\"[REDACTED]\">[REDACTED]</token>", 2);
+
+    CHECK_MASKED(&r, "{\"xml\":\"<password>hunter2<\\/password>\"}",
+                 "{\"xml\":\"<password>[REDACTED]<\\/password>\"}", 1);
+    CHECK_MASKED(&r, "{\"m\":\"{\\\"xml\\\":\\\"<password>hunter2<\\\\/password>\\\"}\"}",
+                 "{\"m\":\"{\\\"xml\\\":\\\"<password>[REDACTED]<\\\\/password>\\\"}\"}", 1);
+    CHECK_MASKED(&r, "{\"xml\":\"\\u003cpassword\\u003ehunter2\\u003c/password\\u003e\\n\"}",
+                 "{\"xml\":\"\\u003cpassword\\u003e[REDACTED]\\u003c/password\\u003e\\n\"}", 1);
+    CHECK_MASKED(&r, "\"\\\\u003Ca:token\\\\tb='1'\\\\u003E\\\\nabc\\\\u003C/a:token\\\\u003E\"",
+                 "\"\\\\u003Ca:token\\\\tb='1'\\\\u003E[REDACTED]\\\\u003C/a:token\\\\u003E\"", 1);
+}
+
+static void test_elements_without_a_secret(void)
+{
+    static const char *const LINES[] = {
+        "usage: mysql -u <user> -p <password> <database>", "login <token>", "login <token> now, bob",
+        "<password></password><token> \t\n</token><secret>\\n\\t</secret>", "<password/>x</password>",
+        "<password a='1'/>x</password>", "<password>[REDACTED]</password>", "<token>a</tokens>",
+        "<tokens>5</tokens><session-timeout>30</session-timeout><username>bob</username>",
+        "<token>a<b>c</b></token>", "<a:token>x</b:token>", "<token>x</token", "<token>x<", "<token>x<!",
+        "<token>x</", "<token", "<token>", "<token ", "<token a", "<", "<a:", "<token><![CDATA[x",
+        "<token><![CDATA[x]]", "<token><![CDATA[x]]></x>", "<token><!-- none --></token>",
+        "List<Token> all = new List<Token>(); if (a<token && b>c) return;", "x<token@host>a</token>",
+        "\\u003ctoken\\u003e", "\\u003ctoken\\u003ex\\u003c", "\\x3ctoken\\x3ex\\x3c/", "<token>x\\u003c/tok",
+        "<token <i>x</token>",
+        "<token>a<xtoken>",
+        "</token><token><![CDATA[x",
+        "a>token>b</token> \\u0026token\\u003eb\\u003c/token\\u003e",
+    };
+    redact_rule r = std_rule();
+    for (size_t i = 0; i < _Countof(LINES); i++)
+        CHECK_MASKED(&r, LINES[i], LINES[i], 0);
+}
+
 static void test_lines_of_common_programs_stay_whole(void)
 {
     static const char *const keys[] = { "password", "passwd", "secret", "token", "api_key", "apikey",
@@ -1704,6 +1768,9 @@ static void test_lines_of_common_programs_stay_whole(void)
         "accepting AMQP connection <0.1.0> (10.0.0.1:5 -> 10.0.0.2:5672) node rabbit@rabbit-0.rabbit:25672",
         "Cloning ssh://git@git.example:7999/shop/web.git at refs/heads/main@{1}: git@git.example:shop/web.git",
         "    at file:///app/node_modules/@scope/pkg/index.js:10:5 render@https://shop.example:8443/a.js:1:2",
+        "Unsatisfied dependency: ObjectProvider<Session> sessions, Map<String, Token> in <html><b>x</b></html>",
+        "web.xml: <session-config><session-timeout>30</session-timeout></session-config> <login>bob</login>",
+        "Usage: client -h <host> -u <user> -p <password> [--cookie <cookie>] <command>",
     };
     redact_rule r = { .key_count = _Countof(keys) };
     for (size_t k = 0; k < _Countof(keys); k++)
@@ -2023,6 +2090,7 @@ static void test_every_prefix_is_read_within_its_bounds(void)
         "\\nTOKEN=ab\\u002Bcd\\/ef\\\\gh\\u003d\\nsecret\\u003dp\\u0026w\\u0026user\\u003dbob, a\\u003d1",
         "token:\\r\\n x password:\\x0D\\x0A y",
         "{\"dsn\":\"amqp:\\/\\/app:h\\u0026t@mq,x\\r\\nredis://:p@ss;w0rd@db:63\"}",
+        "\\u003ca:password b='c'\\u003e <![CDATA[x!]]\\u003e \\u003c\\/a:password\\u003e",
     };
     redact_rule r = std_rule();
     for (size_t i = 0; i < _Countof(LINES); i++) {
@@ -2136,6 +2204,8 @@ void suite_redact(void)
     test_run("redact/jwt_gate_strictness", test_jwt_gate_strictness);
     test_run("redact/a_password_in_a_url", test_a_password_in_a_url);
     test_run("redact/urls_without_a_password", test_urls_without_a_password);
+    test_run("redact/a_secret_in_an_xml_element", test_a_secret_in_an_xml_element);
+    test_run("redact/elements_without_a_secret", test_elements_without_a_secret);
     test_run("redact/lines_of_common_programs_stay_whole", test_lines_of_common_programs_stay_whole);
     test_run("redact/the_proof_clears_no_short_url_with_a_password",
              test_the_proof_clears_no_short_url_with_a_password);
