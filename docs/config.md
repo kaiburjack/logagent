@@ -1323,8 +1323,8 @@ the destination then has none of the records. What the agent does depends on the
 | something else the destination does not send, such as a proxy's `OK` | the records count as sent, and also in `logagent_sink_sent_unverified_total`; logged once, until a usual response comes. Loki sends no body, Cloud Logging a JSON object, an OTLP receiver an export response |
 | empty | the records count as sent. It cannot be told from the destination's own response, so records lost this way show nowhere |
 
-Elasticsearch instead holds every `2xx` it cannot read or match to the batch, because
-the body is the verdict on each document.
+Elasticsearch instead holds every `2xx` whose body is not a bulk response it can read,
+because the body is the verdict on each document.
 
 `timeout` limits the server's silence, counted from the last byte it accepted, so a
 large batch on a slow link is not cut off mid-upload. The attempt fails if the
@@ -1752,8 +1752,10 @@ and container. Lifted fields are kept, each cut to a kilobyte as always. A docum
 still too large with no message left is dropped under `reason="too_large"`, logged
 the same way.
 
-A response the sink cannot match to the batch (unreadable, or naming a different
-number of documents) settles nothing, and the whole request goes again. With document
+A response with `errors: false` accepts the whole request. The sink does not compare how
+many documents it names. A response that reports errors gives each document its result, in
+the order they were sent. If it names a different number of documents, or if the sink cannot
+read it, it settles nothing, and the whole request goes again. With document
 ids this does not duplicate; without them it can. That is the at-least-once contract;
 the alternative is releasing records the server may never have indexed. The retry line quotes
 the first bytes of the response. When a `200` is not a bulk response, that is the only
