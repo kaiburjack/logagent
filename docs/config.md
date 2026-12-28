@@ -2597,6 +2597,10 @@ sections give.
 or logfmt field, or `key=value`, `key: value` or `"key":"value"` in message text. That includes
 text somebody serialised, such as a request body logged as a member of a JSON line, where every
 quote has a backslash: `\"key\":\"value\"` and `key=\"value\"`, through three rounds of escaping.
+Some encoders write such a sign as a number instead, and it counts as the sign it stands for:
+`\u0022key\u0022:\u0022value\u0022` (.NET), `key\u003dvalue` (Gson),
+`\x22key\x22:\x22value\x22` (nginx). nginx also writes a backslash that way, so text that was
+serialised before nginx logged it (`\x5C\x22key\x5C\x22`) is not recognised.
 
 A key matches case-insensitively, as the whole token or its tail after a `-`, `_` or `.`. So
 `password` covers `DB_PASSWORD` and `user.password`, and `api_key` covers `X-Api-Key` (`-` and `_`
@@ -2613,7 +2617,7 @@ A pair is not always written tightly, and a key is not always a bare word. These
 | `'key': 'value'` | apostrophes around the key: Python's `dict` repr |
 | `user[key]=value`, `{"user[key]":"value"}` | a form body's brackets: Rails, PHP; also as a JSON key, and as a lifted field's name |
 | `\nKEY=value`, `\t"key":"value"` | an escape's letter against the key, in serialised text |
-| `\u0026key=value` | a JSON `\uXXXX` escape before the key. Go's encoder writes `&`, `<` and `>` so, and a query string in a JSON line has its pairs behind `\u0026` |
+| `\u0026key=value` | a `\uXXXX` or `\xXX` escape before the key. Go's encoder writes `&`, `<` and `>` so, and a query string in a JSON line has its pairs behind `\u0026` |
 | `\x1b[36mkey=\x1b[0mvalue` | a terminal colour code before the key, the separator or the value: loggers colour output even when it is piped |
 | `key:` and the value on the next line | a value after a line break and its indentation, or a YAML block scalar (`key: \|`) whose every line is the value. An escaped break (`\n`) with nothing indented after it is part of the value |
 | `some.long.property.name.key=value` | a name longer than a key may be, whose last segment is the key |
@@ -2621,7 +2625,9 @@ A pair is not always written tightly, and a key is not always a bare word. These
 **Where a value ends.** A quoted value ends at its closing quote. An unquoted one ends at white
 space, a line break, a quote, or a closing brace or parenthesis. It ends at a comma, a semicolon or
 an ampersand only where that character separates pairs: `password=p@ss,w0rd!` is one value, while
-`a=1, b=2`, `a=1&b=2` and `name=bob, password=x` are lists of pairs. Also:
+`a=1, b=2`, `a=1&b=2` and `name=bob, password=x` are lists of pairs. A character written as a
+number does what the character does: `\u0026` separates pairs, and `\u002B` belongs to the value.
+Also:
 
 - **A wrapped value is taken whole**, to the closer that balances it: `["a","b"]`, `{"k":"v"}`,
   `Some("x")`, `b'x'`. A list of header values or a nested object under a secret's name is masked
@@ -2649,8 +2655,8 @@ A shape is recognised wherever no letter or digit stands before it:
 
 - at the start of a token;
 - after any `-`, `_` or `.` in a token, however long the token and wherever the separator falls;
-- after a colour code, a `\uXXXX` escape, or an escaped line break or tab (`\n`, `\r`, `\t`): a
-  private key after a certificate in a serialised bundle, a token on the line after a word.
+- after a colour code, a `\uXXXX` or `\xXX` escape, or an escaped line break or tab (`\n`, `\r`,
+  `\t`): a private key after a certificate in a serialised bundle, a token on the line after a word.
 
 A credential glued onto an identifier (`trace-<sixty hex digits>-AKIA…`, `prefix.eyJ…`) is found at
 its own boundary.

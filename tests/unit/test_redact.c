@@ -55,13 +55,23 @@ static bool contains(const char *hay, size_t hay_len, const char *needle)
     return false;
 }
 
+static char *exact_copy(const char *s, size_t n)
+{
+    char *p = malloc(n ? n : 1);
+    if (!p)
+        abort();
+    return memcpy(p, s, n);
+}
+
 #define CHECK_MASKED(rule, in, want, want_n)                                                   \
     do {                                                                                       \
-        const char *msg_ = (in);                                                               \
-        size_t      len_ = strlen(in);                                                         \
-        uint32_t    n_   = redact_apply((rule), scratch(), &g_out, &msg_, &len_, nullptr, 0);     \
+        size_t      len_  = strlen(in);                                                        \
+        char       *text_ = exact_copy((in), len_);                                            \
+        const char *msg_  = text_;                                                             \
+        uint32_t    n_    = redact_apply((rule), scratch(), &g_out, &msg_, &len_, nullptr, 0); \
         CHECK_U64(n_, (want_n));                                                               \
         CHECK_MEM(msg_, len_, (want));                                                         \
+        free(text_);                                                                           \
     } while (0)
 
 static void test_shape_after_a_long_token(void)
@@ -442,7 +452,10 @@ static void test_plan_is_the_rule(void)
 
 static void test_near_misses_cost_a_walk(void)
 {
-    static const char *const UNITS[] = { "eyJ-", "AIza-", "-e", "GOOG1-", "a.b_", "\"a" };
+    static const char *const UNITS[] = {
+        "eyJ-", "AIza-", "-e", "GOOG1-", "a.b_", "\"a", "\\u0022", "\\x5C\\x22", "\\u0022token\\u0022 ",
+        "[token]\\u0022 ", "token\\u003d ", "token\\",
+    };
     static char              line[256 * 1024];
     static redact_span       spans[REDACT_MAX_SPANS];
     redact_rule              r = std_rule();
@@ -678,6 +691,9 @@ static void test_pem_as_a_keyed_value(void)
                  "api_key: [REDACTED] done", 1);
     CHECK_MASKED(&r, "api_key: \"-----BEGIN RSA PRIVATE KEY-----\" done",
                  "api_key: \"[REDACTED]\" done", 1);
+    r.shapes = 0;
+    CHECK_MASKED(&r, "api_key: -----BEGIN PRIVATE KEY-----\nMIIsecret\n-----END PRIVATE KEY----- done",
+                 "api_key: [REDACTED] done", 1);
 }
 
 static void test_mask_idempotent(void)
@@ -893,6 +909,11 @@ static void test_a_wrapped_value_is_masked_whole(void)
     CHECK_MASKED(&r, "password={bcrypt}$2a$10$abcdefghij user=bob",
                  "password=[REDACTED] user=bob", 1);
     CHECK_MASKED(&r, "password=[abc def", "password=[REDACTED]", 1);
+    CHECK_MASKED(&r, "{\"secret\":{\"a\":{\"b\":\"x\"},\"c\":\"y\"},\"n\":1}", "{\"secret\":[REDACTED],\"n\":1}", 1);
+    CHECK_MASKED(&r, "token=Some('a b') x", "token=[REDACTED] x", 1);
+    CHECK_MASKED(&r, "{\"m\":\"token=Some(\\\"a b\\\") x\"}", "{\"m\":\"token=[REDACTED] x\"}", 1);
+    CHECK_MASKED(&r, "{user: bob, password: hunter }", "{user: bob, password: [REDACTED] }", 1);
+    CHECK_MASKED(&r, "password=x(", "password=[REDACTED]", 1);
 
     CHECK_MASKED(&r, "{\"msg\":\"login password=abc\",\"user\":\"bob\"}",
                  "{\"msg\":\"login password=[REDACTED]\",\"user\":\"bob\"}", 1);
@@ -937,6 +958,9 @@ static void test_a_value_ends_where_the_next_pair_begins(void)
     CHECK_MASKED(&r, "token=abc,user=bob", "token=[REDACTED],user=bob", 1);
     CHECK_MASKED(&r, "secret=abc; path=/", "secret=[REDACTED]; path=/", 1);
     CHECK_MASKED(&r, "{password=abc}", "{password=[REDACTED]}", 1);
+    CHECK_MASKED(&r, "password=x,user:bob", "password=[REDACTED],user:bob", 1);
+    CHECK_MASKED(&r, "password=a,=b;:c,d(e]=f,g[h:=i user=bob", "password=[REDACTED] user=bob", 1);
+    CHECK_MASKED(&r, "password=x,a[b", "password=[REDACTED]", 1);
 }
 
 static void test_blanks_round_the_separator(void)
@@ -949,6 +973,9 @@ static void test_blanks_round_the_separator(void)
     CHECK_MASKED(&r, "password= hunter2 x", "password= [REDACTED] x", 1);
     CHECK_MASKED(&r, "db_password   =   \"hunter2\"", "db_password   =   \"[REDACTED]\"", 1);
     CHECK_MASKED(&r, "secret\t:\thunter2", "secret\t:\t[REDACTED]", 1);
+    CHECK_MASKED(&r, "secret\\x09:\\x20hunter2\\x09next", "secret\\x09:\\x20[REDACTED]\\x09next", 1);
+    CHECK_MASKED(&r, "{\"h\":\"token:\\u0009hunter2\",\"n\":1} token=\\u0020user=bob",
+                 "{\"h\":\"token:\\u0009[REDACTED]\",\"n\":1} token=\\u0020user=bob", 1);
     CHECK_MASKED(&r, "the password was wrong = rejected", "the password was wrong = rejected", 0);
 }
 
@@ -959,6 +986,12 @@ static void test_where_a_key_begins_and_ends(void)
                  "send: b'GET / HTTP/1.1\\r\\nAuthorization: [REDACTED]\\r\\n'", 1);
     CHECK_MASKED(&r, "{\"stdout\":\"HOME=/root\\nPASSWORD=hunter2\\n\"}",
                  "{\"stdout\":\"HOME=/root\\nPASSWORD=[REDACTED]\\n\"}", 1);
+    CHECK_MASKED(&r, "{\"out\":\"50%\\rTOKEN=abc\\r\"}", "{\"out\":\"50%\\rTOKEN=[REDACTED]\\r\"}", 1);
+    CHECK_MASKED(&r, "Login[password=hunter2, user=bob]", "Login[password=[REDACTED], user=bob]", 1);
+    CHECK_MASKED(&r, "[password] => hunter2", "[password] => [REDACTED]", 1);
+    CHECK_MASKED(&r, "50%\\rAKIAIOSFODNN7EXAMPLE", "50%\\r[REDACTED]", 1);
+    CHECK_MASKED(&r, "conf:password:hunter2", "conf:password:[REDACTED]", 1);
+    CHECK_MASKED(&r, "x\"password\":\"hunter2\"", "x\"password\":\"[REDACTED]\"", 1);
     CHECK_MASKED(&r, "{'user': 'bob', 'password': 'hunter2'}",
                  "{'user': 'bob', 'password': '[REDACTED]'}", 1);
     CHECK_MASKED(&r, "x\\t\"password\":\"hunter2\"", "x\\t\"password\":\"[REDACTED]\"", 1);
@@ -1138,10 +1171,12 @@ static void app(char *out, size_t cap, size_t *n, const char *str)
 
 static size_t put_piece(char *out, size_t cap, const redact_rule *r)
 {
-    static const char *const SEPS[]   = { "=", ":", " = ", " : ", "=>", "\":\"", ": ", "'='", "]=" };
+    static const char *const SEPS[]   = { "=", ":", " = ", " : ", "=>", "\":\"", ": ", "'='", "]=",
+                                          "\\u003d", " \\u003d ", "=\\u003e", "]\\u0022:" };
     static const char *const VALUES[] = { "hunter2", "\"quoted value\"", "'single'", "\\\"esc\\\"",
                                           "Bearer abcdefghijklmnopqrstu", "Basic cm9vdDpyb290",
-                                          "x", "", "[REDACTED]", "a,b;c&d" };
+                                          "x", "", "[REDACTED]", "a,b;c&d", "\\u0022x\\u0022",
+                                          "\\x22a\\x5C\\x22b\\x22", "\\u0027x\\u0027", "p\\u0026w" };
     static const char *const SHAPES[] = {
         "Bearer abcdefghijklmnopqrstuvwxyz", "bearer 0123456789abcdef", "BASIC cm9vdDpyb290",
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2ln", "eyJhbGciOiJIUzI1NiJ9.",
@@ -1159,7 +1194,8 @@ static size_t put_piece(char *out, size_t cap, const redact_rule *r)
         if (!r->key_count)
             break;
         const char *k = r->keys[rnd(r->key_count)];
-        static const char *const PRE[] = { "", "", "X-", "db_", "user.", "\"", "'", "[", "\\n" };
+        static const char *const PRE[] = { "", "", "X-", "db_", "user.", "\"", "'", "[", "\\n",
+                                           "\\u0022", "\\x22", "\\\\u0027", "\\'" };
         const char *pre = PRE[rnd(_Countof(PRE))];
         app(out, cap, &n, pre);
         for (size_t i = 0; k[i] && n + 1 < cap; i++) {
@@ -1172,8 +1208,8 @@ static size_t put_piece(char *out, size_t cap, const redact_rule *r)
                 c = '_';
             out[n++] = c;
         }
-        if (*pre == '"' && n + 1 < cap)
-            out[n++] = '"';
+        if (*pre == '"' || (*pre == '\\' && pre[1] != 'n'))
+            app(out, cap, &n, pre);
         app(out, cap, &n, SEPS[rnd(_Countof(SEPS))]);
         app(out, cap, &n, VALUES[rnd(_Countof(VALUES))]);
         break;
@@ -1465,6 +1501,202 @@ static void test_unicode_escape_before_a_key(void)
     CHECK_MASKED(&r, "{\"q\":\"\\u00g6password=x\"}", "{\"q\":\"\\u00g6password=x\"}", 0);
 }
 
+static void test_signs_written_as_numbers(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r,
+                 "{\"LogLevel\":\"Information\",\"Message\":\"body {\\u0022user\\u0022:\\u0022bob\\u0022,"
+                 "\\u0022password\\u0022:\\u0022hunter2\\u0022}\"}",
+                 "{\"LogLevel\":\"Information\",\"Message\":\"body {\\u0022user\\u0022:\\u0022bob\\u0022,"
+                 "\\u0022password\\u0022:\\u0022[REDACTED]\\u0022}\"}",
+                 1);
+    CHECK_MASKED(&r, "{\"Message\":\"config {\\u0027db_password\\u0027: \\u0027hunter2\\u0027, \\u0027n\\u0027: 1}\"}",
+                 "{\"Message\":\"config {\\u0027db_password\\u0027: \\u0027[REDACTED]\\u0027, \\u0027n\\u0027: 1}\"}",
+                 1);
+    CHECK_MASKED(&r, "{\"level\":\"info\",\"query\":\"user\\u003dbob password\\u003dhunter2\"}",
+                 "{\"level\":\"info\",\"query\":\"user\\u003dbob password\\u003d[REDACTED]\"}", 1);
+    CHECK_MASKED(&r, "{\"q\":\"/x?password\\u003dhunter2\\u0026user\\u003dbob\"}",
+                 "{\"q\":\"/x?password\\u003d[REDACTED]\\u0026user\\u003dbob\"}", 1);
+    CHECK_MASKED(&r, "{\"q\":\"password \\u003d \\\"hunter2\\\" user\\u003dbob\"}",
+                 "{\"q\":\"password \\u003d \\\"[REDACTED]\\\" user\\u003dbob\"}", 1);
+    CHECK_MASKED(&r, "{\"q\":\"{\\\"token\\\"=\\u003e\\\"hunter2\\\", :secret\\u003d\\u003e\\u0027x\\u0027}\"}",
+                 "{\"q\":\"{\\\"token\\\"=\\u003e\\\"[REDACTED]\\\", :secret\\u003d\\u003e\\u0027[REDACTED]\\u0027}\"}",
+                 2);
+    CHECK_MASKED(&r, "{\"m\":\"{\\u0022user[password]\\u0022:\\u0022hunter2\\u0022}\"}",
+                 "{\"m\":\"{\\u0022user[password]\\u0022:\\u0022[REDACTED]\\u0022}\"}", 1);
+    CHECK_MASKED(&r, "\"POST /login HTTP/1.1\" 200 \"{\\x22user\\x22:\\x22bob\\x22,\\x22password\\x22:\\x22hunter2\\x22}\"",
+                 "\"POST /login HTTP/1.1\" 200 \"{\\x22user\\x22:\\x22bob\\x22,\\x22password\\x22:\\x22[REDACTED]\\x22}\"",
+                 1);
+
+    CHECK_MASKED(&r, "id=\\x22AKIAIOSFODNN7EXAMPLE\\x22 x\\x0AAKIAIOSFODNN7EXAMPLE",
+                 "id=\\x22[REDACTED]\\x22 x\\x0A[REDACTED]", 2);
+
+    CHECK_MASKED(&r, "{\"log\":\"{\\\"body\\\":\\\"{\\\\u0022password\\\\u0022:\\\\u0022hunter2\\\\u0022}\\\"}\"}",
+                 "{\"log\":\"{\\\"body\\\":\\\"{\\\\u0022password\\\\u0022:\\\\u0022[REDACTED]\\\\u0022}\\\"}\"}",
+                 1);
+    CHECK_MASKED(&r, "{\\u0022body\\u0022:\\u0022{\\\\\\u0022token\\\\\\u0022:\\\\\\u0022x\\\\\\u0022}\\u0022}",
+                 "{\\u0022body\\u0022:\\u0022{\\\\\\u0022token\\\\\\u0022:\\\\\\u0022[REDACTED]\\\\\\u0022}\\u0022}",
+                 1);
+    CHECK_MASKED(&r, "{\"q\":\"a=b\\u0026password=hunter2\\nnext\"}",
+                 "{\"q\":\"a=b\\u0026password=[REDACTED]\\nnext\"}", 1);
+    CHECK_MASKED(&r, "b'\\x01password=hunter2\\r\\nHost: x' ", "b'\\x01password=[REDACTED]\\r\\nHost: x' ", 1);
+    CHECK_MASKED(&r, "token\\\\\\\\u003dabc\\\\\\\\nx token\\\\\\\\\\\\\\\\u003dabc\\\\\\\\\\\\\\\\nx",
+                 "token\\\\\\\\u003d[REDACTED]\\\\\\\\nx token\\\\\\\\\\\\\\\\u003d[REDACTED]\\\\\\\\\\\\\\\\nx", 2);
+    CHECK_MASKED(&r, "'{\\'password\\': \\'hunter2\\', \\'n\\': 1}'",
+                 "'{\\'password\\': \\'[REDACTED]\\', \\'n\\': 1}'", 1);
+}
+
+static void test_a_value_ends_at_its_own_closing_sign(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r, "{\\u0022password\\u0022:\\u0022hun\\\\\\u0022ter2\\u0022,\\u0022n\\u0022:1}",
+                 "{\\u0022password\\u0022:\\u0022[REDACTED]\\u0022,\\u0022n\\u0022:1}", 1);
+    CHECK_MASKED(&r, "{\\u0022password\\u0022:\\u0022hun\\\\u0022ter2\\u0022,\\u0022n\\u0022:1}",
+                 "{\\u0022password\\u0022:\\u0022[REDACTED]\\u0022,\\u0022n\\u0022:1}", 1);
+    CHECK_MASKED(&r, "{\\u0022password\\u0022:\\u0022hunter2\\\\\\\\\\u0022,\\u0022n\\u0022:1}",
+                 "{\\u0022password\\u0022:\\u0022[REDACTED]\\u0022,\\u0022n\\u0022:1}", 1);
+    CHECK_MASKED(&r, "{\\x22password\\x22:\\x22hun\\x5C\\x22ter2\\x5C\\x5C\\x22,\\x22n\\x22:1}",
+                 "{\\x22password\\x22:\\x22[REDACTED]\\x22,\\x22n\\x22:1}", 1);
+    CHECK_MASKED(&r, "{\\u0022password\\u0022:\\u0022it\\u0027s\\u0022,\\u0022n\\u0022:1}",
+                 "{\\u0022password\\u0022:\\u0022[REDACTED]\\u0022,\\u0022n\\u0022:1}", 1);
+    CHECK_MASKED(&r, "{\\u0022password\\u0022:\\u0022it never closes", "{\\u0022password\\u0022:\\u0022[REDACTED]",
+                 1);
+    CHECK_MASKED(&r, "{\\u0022password\\u0022:12345,\\u0022n\\u0022:1}",
+                 "{\\u0022password\\u0022:[REDACTED],\\u0022n\\u0022:1}", 1);
+    CHECK_MASKED(&r, "{\\u0022token\\u0022:[\\u0022a]b\\u0022,\\u0022c\\u0022],\\u0022n\\u0022:1}",
+                 "{\\u0022token\\u0022:[REDACTED],\\u0022n\\u0022:1}", 1);
+    CHECK_MASKED(&r, "{\\u0022db\\u0022:\\u0022Server=db;Password=hunter2\\u0022,\\u0022n\\u0022:1}",
+                 "{\\u0022db\\u0022:\\u0022Server=db;Password=[REDACTED]\\u0022,\\u0022n\\u0022:1}", 1);
+    CHECK_MASKED(&r, "{\"uri\":\"/l?password=hunter2\\u0026user=bob\"}",
+                 "{\"uri\":\"/l?password=[REDACTED]\\u0026user=bob\"}", 1);
+    CHECK_MASKED(&r, "{\"secret\":\"ab\\n\",\"password\":\"ab\\u005C\",\"user\":\"bob\"}",
+                 "{\"secret\":\"[REDACTED]\",\"password\":\"[REDACTED]\",\"user\":\"bob\"}", 2);
+    CHECK_MASKED(&r, "{\\u0022password\\u0022:\\u0022ab\\u002B\\u0022,\\u0022user\\u0022:\\u0022bob\\u0022}",
+                 "{\\u0022password\\u0022:\\u0022[REDACTED]\\u0022,\\u0022user\\u0022:\\u0022bob\\u0022}", 1);
+    CHECK_MASKED(&r, "{\"q\":\"password=ab\\u2022cd\\u0122ef\"}", "{\"q\":\"password=[REDACTED]\"}", 1);
+    CHECK_MASKED(&r, "C:\\temp password=ab\\cd", "C:\\temp password=[REDACTED]", 1);
+}
+
+static void test_escapes_inside_a_value_belong_to_it(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r, "{\"q\":\"secret\\u003daGk\\u003d\\u0026user\\u003dbob\"}",
+                 "{\"q\":\"secret\\u003d[REDACTED]\\u0026user\\u003dbob\"}", 1);
+    CHECK_MASKED(&r, "{\"out\":\"A=1\\nTOKEN=ab\\u002Bcd\\/ef\\\\gh\\u003d\\nHOME=/root\\n\"}",
+                 "{\"out\":\"A=1\\nTOKEN=[REDACTED]\\nHOME=/root\\n\"}", 1);
+    CHECK_MASKED(&r, "{\"out\":\"A=1\\nTOKEN=k\\u20AC\\u00e4\\u005Cy\\nHOME=/root\\n\"}",
+                 "{\"out\":\"A=1\\nTOKEN=[REDACTED]\\nHOME=/root\\n\"}", 1);
+    CHECK_MASKED(&r, "{\"q\":\"a=1\\u0026token=p\\u0026w\\u0026user=bob\"}",
+                 "{\"q\":\"a=1\\u0026token=[REDACTED]\\u0026user=bob\"}", 1);
+    CHECK_MASKED(&r, "{\"q\":\"token\\u003d\\u005Ba b\\u005D user\\u003dbob\"}",
+                 "{\"q\":\"token\\u003d[REDACTED] user\\u003dbob\"}", 1);
+    CHECK_MASKED(&r, "{\"m\":\"{\\\"out\\\":\\\"A=1\\\\nTOKEN=ab\\\\\\\\cd\\\\nHOME=/root\\\"}\"}",
+                 "{\"m\":\"{\\\"out\\\":\\\"A=1\\\\nTOKEN=[REDACTED]\\\\nHOME=/root\\\"}\"}", 1);
+    CHECK_MASKED(&r, "{\"m\":\"{\\\"out\\\":\\\"A=1\\\\nTOKEN=ab\\\\/cd\\\\\\/ef\\\\nHOME=/root\\\"}\"}",
+                 "{\"m\":\"{\\\"out\\\":\\\"A=1\\\\nTOKEN=[REDACTED]\\\\nHOME=/root\\\"}\"}", 1);
+}
+
+static void test_escaped_signs_without_a_secret(void)
+{
+    static const char *const LINES[] = {
+        "{\"Message\":\"the \\u0022password\\u0022 field is missing\"}",
+        "{\"Message\":\"expected \\u0022user\\u0022, \\u0022password\\u0022, \\u0022token\\u0022\"}",
+        "{\"Message\":\"{\\u0022password\\u0022:\\u0022\\u0022,\\u0022n\\u0022:1}\"}",
+        "{\"Message\":\"\\u0022the password\\u0022: see the manual\"}",
+        "{\"Message\":\"\\u0027password\\u0022: see the manual\"}",
+        "{\"q\":\"tokens\\u003d5 token_count\\u003d7 mypassword\\u003dx\"}",
+        "{\"q\":\"password\\u003d user\\u003dbob\"}",
+        "{\"q\":\"/x?password\\u003d\\u0026user\\u003dbob\"}",
+        "{\"q\":\"the token \\u003cbr\\u003e \\u0026 a session \\u003e 3\"}",
+        "{\"Message\":\"{\\u0022password\\u0022:\\u0022[REDACTED]\\u0022}\"}",
+        "{\\x22password\\x22:\\x22\\x22,\\x22n\\x22:1} the \\x22token\\x22 is missing",
+        "password\\u003", "password\\u003d", "password\\u0022", "password\\x2", "'password\\",
+        "\\x22password\\x22:\\x22", "\\x22password\\x22:", "\\x22password\\x2", "\\x", "\\u", "x",
+        "\\u0022password\\u0022", "\\u0022password\\u0022:", "\\u0022password\\u0022:\\u0022",
+    };
+    redact_rule r = std_rule();
+    for (size_t i = 0; i < _Countof(LINES); i++)
+        CHECK_MASKED(&r, LINES[i], LINES[i], 0);
+}
+
+static void test_texts_that_only_look_like_a_pair(void)
+{
+    static const char *const LINES[] = {
+        "token\\u003tabc token\\u003z token\\x3 1",
+        "C:\\xpassword=1 C:\\upassword=1",
+        "[invalid token]: 5 attempts",
+        "{\"the \\\"password \":5}",
+        "env:\n- name: DB\n  password:\n    secretKeyRef: db", "password:\n  user=bob",
+        "\"password", "\\\"password", "\\\"password\\", "user[password", "[db-password", "password=", "password:",
+    };
+    redact_rule r = std_rule();
+    for (size_t i = 0; i < _Countof(LINES); i++)
+        CHECK_MASKED(&r, LINES[i], LINES[i], 0);
+}
+
+static void test_the_closing_quote_keeps_its_backslash(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r, "{\"m\":\"{\\\"msg\\\":\\\"token=fake\\\",\\\"n\\\":1}\"}",
+                 "{\"m\":\"{\\\"msg\\\":\\\"token=[REDACTED]\\\",\\\"n\\\":1}\"}", 1);
+    CHECK_MASKED(&r, "{\"m\":\"{\\u0022msg\\u0022:\\u0022token=fake\\u0022,\\u0022n\\u0022:1}\"}",
+                 "{\"m\":\"{\\u0022msg\\u0022:\\u0022token=[REDACTED]\\u0022,\\u0022n\\u0022:1}\"}", 1);
+    CHECK_MASKED(&r, "{\"m\":\"{\\\"env\\\":\\\"TOKEN=abc\\\\\\\\\\\",\\\"n\\\":1}\"}",
+                 "{\"m\":\"{\\\"env\\\":\\\"TOKEN=[REDACTED]\\\",\\\"n\\\":1}\"}", 1);
+    CHECK_MASKED(&r, "password=C:\\dir\\ next", "password=[REDACTED] next", 1);
+    CHECK_MASKED(&r, "token=a=\"b\" password=b\"hunter2\"x", "token=[REDACTED]\"b\" password=[REDACTED]", 2);
+    CHECK_MASKED(&r, "{\"a\":\"password=YWJjZGU=\"} {\"a\":\"token: YWJjZA==\"}",
+                 "{\"a\":\"password=[REDACTED]\"} {\"a\":\"token: [REDACTED]\"}", 2);
+    CHECK_MASKED(&r, "curl -H \"X-Api-Key: YWJjZGU=\" -H \"Accept: text/html\"",
+                 "curl -H \"X-Api-Key: [REDACTED]\" -H \"Accept: text/html\"", 1);
+    CHECK_MASKED(&r, "{\"cmd\":\"curl -H \\\"X-Api-Key: YWJjZA==\\\" -H \\\"Accept: text/html\\\"\"}",
+                 "{\"cmd\":\"curl -H \\\"X-Api-Key: [REDACTED]\\\" -H \\\"Accept: text/html\\\"\"}", 1);
+    CHECK_MASKED(&r, "{secret: a=\"token\": \"b\"}", "{secret: [REDACTED]\"token\": \"[REDACTED]\"}", 2);
+}
+
+static void test_a_digest_in_serialised_text(void)
+{
+    redact_rule r = header_rule();
+    CHECK_MASKED(&r,
+                 "{\"hdr\":\"Authorization: Digest username=\\\"bob\\\", realm=\\\"a b\\\", qop=auth, "
+                 "response=\\\"6629fae4\\\"\",\"n\":1}",
+                 "{\"hdr\":\"Authorization: [REDACTED]\",\"n\":1}", 1);
+    CHECK_MASKED(&r,
+                 "{\"out\":\"GET / HTTP/1.1\\nAuthorization: Digest username=\\\"bob\\\", "
+                 "response=\\\"6629fae4\\\"\\r\\nHost: x\\r\\n\"}",
+                 "{\"out\":\"GET / HTTP/1.1\\nAuthorization: [REDACTED]\\r\\nHost: x\\r\\n\"}", 1);
+    CHECK_MASKED(&r,
+                 "{\"m\":\"{\\\"hdr\\\":\\\"Authorization: Digest username=\\\\\\\"bob\\\\\\\", "
+                 "response=\\\\\\\"6629fae4\\\\\\\"\\\",\\\"n\\\":1}\"}",
+                 "{\"m\":\"{\\\"hdr\\\":\\\"Authorization: [REDACTED]\\\",\\\"n\\\":1}\"}", 1);
+    CHECK_MASKED(&r,
+                 "{\"hdr\":\"Authorization: Digest username\\u003d\\u0022bob\\u0022, "
+                 "response\\u003d\\u00226629fae4\\u0022\",\"n\":1}",
+                 "{\"hdr\":\"Authorization: [REDACTED]\",\"n\":1}", 1);
+}
+
+static void test_every_prefix_is_read_within_its_bounds(void)
+{
+    static const char *const LINES[] = {
+        "{\\u0022password\\u0022:\\u0022hun\\\\\\u0022ter2\\u0022,\\u0027token\\u0027 \\u003d\\u003e \\u0027x\\u0027}",
+        "{\\x22user[password]\\x22 : \\x22hun\\x5C\\x22ter2\\x22,\\x22token\\x22:[\\x22a]\\x22,\\x22b\\x22]}",
+        "\\nTOKEN=ab\\u002Bcd\\/ef\\\\gh\\u003d\\nsecret\\u003dp\\u0026w\\u0026user\\u003dbob, a\\u003d1",
+        "token:\\r\\n x password:\\x0D\\x0A y",
+    };
+    redact_rule r = std_rule();
+    for (size_t i = 0; i < _Countof(LINES); i++) {
+        for (size_t n = 1; n <= strlen(LINES[i]); n++) {
+            char       *exact = exact_copy(LINES[i], n);
+            redact_span all[REDACT_MAX_SPANS], some[REDACT_MAX_SPANS];
+            uint32_t    want = redact_scan_all(&r, exact, n, all, REDACT_MAX_SPANS);
+            CHECK_U64(scan_masked(&r, exact, n, some, REDACT_MAX_SPANS), want);
+            for (uint32_t k = 0; k < want; k++)
+                CHECK(all[k].start < all[k].end && all[k].end <= n);
+            free(exact);
+        }
+    }
+}
+
 static void test_bracketed_json_key(void)
 {
     redact_rule r = std_rule();
@@ -1521,6 +1753,22 @@ static void test_value_on_the_next_line(void)
     CHECK_MASKED(&r, "{\"log\":\"password:\\nhunter2\"}", "{\"log\":\"password:[REDACTED]\"}", 1);
     CHECK_MASKED(&r, "password=\\nimda1 x", "password=[REDACTED] x", 1);
     CHECK_MASKED(&r, "password: \\r\\nhunter2", "password: [REDACTED]", 1);
+    CHECK_MASKED(&r, "password:\rnext time", "password:\rnext time", 0);
+    CHECK_MASKED(&r, "password: |\n  a\\\nuser: bob", "password: |\n  [REDACTED]\nuser: bob", 1);
+    CHECK_MASKED(&r, "{\"msg\":\"password: |\\r\\n  hunter2\\r\\n  more\\r\\nuser: bob\"}",
+                 "{\"msg\":\"password: |\\r\\n  [REDACTED]\\r\\nuser: bob\"}", 1);
+    CHECK_MASKED(&r, "password=\\q\\n x password=\\rqn x password=\\r\\q x",
+                 "password=[REDACTED] x password=[REDACTED] x password=[REDACTED] x", 3);
+    CHECK_MASKED(&r, "\"password:\\x0Ahunter2\\x0Auser: bob\"", "\"password:\\x0A[REDACTED]\\x0Auser: bob\"", 1);
+    CHECK_MASKED(&r, "\"password:\\x0D\\x0A  hunter2\\x0D\\x0Auser: bob\"",
+                 "\"password:\\x0D\\x0A  [REDACTED]\\x0D\\x0Auser: bob\"", 1);
+    CHECK_MASKED(&r, "\"{\\x0A  \\x22password\\x22:\\x0A    \\x22hunter2\\x22,\\x0A  \\x22n\\x22: 1\\x0A}\"",
+                 "\"{\\x0A  \\x22password\\x22:\\x0A    \\x22[REDACTED]\\x22,\\x0A  \\x22n\\x22: 1\\x0A}\"", 1);
+    CHECK_MASKED(&r, "\"db:\\x0A  password: |\\x0A    hunter2\\x0A    more\\x0A  user: bob\"",
+                 "\"db:\\x0A  password: |\\x0A    [REDACTED]\\x0A  user: bob\"", 1);
+    CHECK_MASKED(&r, "\"db:\\x0A  password:\\x0A  user: bob\\x0A\" \"password=\\x0Auser=bob\"",
+                 "\"db:\\x0A  password:\\x0A  user: bob\\x0A\" \"password=\\x0Auser=bob\"", 0);
+    CHECK_MASKED(&r, "password:\r hunter2", "password:\r hunter2", 0);
     CHECK_MASKED(&r, "password:\n", "password:\n", 0);
 }
 
@@ -1545,6 +1793,16 @@ void suite_redact(void)
     test_run("redact/jwt_gate_strictness", test_jwt_gate_strictness);
     test_run("redact/colour_codes_are_boundaries", test_colour_codes_are_boundaries);
     test_run("redact/unicode_escape_before_a_key", test_unicode_escape_before_a_key);
+    test_run("redact/signs_written_as_numbers", test_signs_written_as_numbers);
+    test_run("redact/a_value_ends_at_its_own_closing_sign", test_a_value_ends_at_its_own_closing_sign);
+    test_run("redact/escapes_inside_a_value_belong_to_it", test_escapes_inside_a_value_belong_to_it);
+    test_run("redact/escaped_signs_without_a_secret", test_escaped_signs_without_a_secret);
+    test_run("redact/texts_that_only_look_like_a_pair", test_texts_that_only_look_like_a_pair);
+    test_run("redact/the_closing_quote_keeps_its_backslash",
+             test_the_closing_quote_keeps_its_backslash);
+    test_run("redact/a_digest_in_serialised_text", test_a_digest_in_serialised_text);
+    test_run("redact/every_prefix_is_read_within_its_bounds",
+             test_every_prefix_is_read_within_its_bounds);
     test_run("redact/bracketed_json_key", test_bracketed_json_key);
     test_run("redact/value_on_the_next_line", test_value_on_the_next_line);
     test_run("redact/aws_key_boundaries", test_aws_key_boundaries);

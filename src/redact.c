@@ -669,6 +669,92 @@ static bool lit_ci(const char *s, size_t len, size_t i, const char *lit, size_t 
     return true;
 }
 
+static size_t quote_depth(size_t backslashes)
+{
+    return (backslashes ^ (backslashes + 1)) >> 1;
+}
+
+static size_t backslashes_before(const char *s, size_t i)
+{
+    size_t run = 0;
+    while (run < i && run < 8 && s[i - 1 - run] == '\\')
+        run++;
+    return run;
+}
+
+static size_t escape_unit(size_t run)
+{
+    return run >= 8 ? 8 : run >= 4 ? 4 : run >= 2 ? 2 : run;
+}
+
+static bool hex_digit(char c)
+{
+    return (c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'f');
+}
+
+static unsigned hex_value(char c)
+{
+    return c <= '9' ? (unsigned)(c - '0') : (unsigned)((c | 0x20) - 'a') + 10;
+}
+
+static size_t code_width(const char *s, size_t len, size_t k)
+{
+    size_t digits = k >= len ? 0 : s[k] == 'u' ? 4 : s[k] == 'x' ? 2 : 0;
+    if (!digits || len - k <= digits)
+        return 0;
+    for (size_t d = 1; d <= digits; d++)
+        if (!hex_digit(s[k + d]))
+            return 0;
+    return digits + 1;
+}
+
+static size_t run_before_code(const char *s, size_t i)
+{
+    for (size_t n = 3; n <= 5; n += 2)
+        if (i > n && code_width(s, i, i - n) == n)
+            return backslashes_before(s, i - n);
+    return 0;
+}
+
+typedef struct {
+    char   c;
+    size_t run;
+    size_t width;
+} sign;
+
+static bool quote_sign(sign x)
+{
+    return x.c == '"' || x.c == '\'';
+}
+
+static bool separator_sign(sign x)
+{
+    return x.c == '=' || x.c == ':';
+}
+
+static sign escape_at(const char *s, size_t len, size_t j)
+{
+    size_t k = j;
+    while (k < len && k - j < 8 && s[k] == '\\')
+        k++;
+    size_t run = k - j;
+    char   c   = k < len ? s[k] : '\0';
+    size_t own = c == '/' ? run : c == '"' || c == '\'' ? quote_depth(run) : 0;
+    if (own)
+        return own == run ? (sign){ c, run, run + 1 } : (sign){ '\\', run - own, run - own };
+    size_t n = code_width(s, len, k);
+    if (!n)
+        return (sign){ '\\', run, run };
+    if (n == 5 && (s[k + 1] != '0' || s[k + 2] != '0'))
+        return (sign){ '\xff', run, run + n };
+    return (sign){ (char)(hex_value(s[k + n - 2]) << 4 | hex_value(s[k + n - 1])), run, run + n };
+}
+
+[[gnu::always_inline]] static inline sign sign_at(const char *s, size_t len, size_t j)
+{
+    return j < len && s[j] != '\\' ? (sign){ s[j], 0, 1 } : escape_at(s, len, j);
+}
+
 // The scanner and the short Basic check must accept the same JSON escapes.
 static size_t bearer_escape(const char *s, size_t n, char *out)
 {
@@ -916,19 +1002,6 @@ static bool scan_pem(const char *s, size_t len, size_t i, size_t *end)
     }
 }
 
-static size_t quote_depth(size_t backslashes)
-{
-    return backslashes == 1 || backslashes == 3 || backslashes == 7 ? backslashes : 0;
-}
-
-static size_t backslashes_before(const char *s, size_t i)
-{
-    size_t run = 0;
-    while (run < i && run < 8 && s[i - 1 - run] == '\\')
-        run++;
-    return run;
-}
-
 static size_t token_next(const char *s, size_t stop, size_t i, bool gates)
 {
     while (i < stop) {
@@ -947,8 +1020,12 @@ static size_t token_next(const char *s, size_t stop, size_t i, bool gates)
 
 static size_t skip_blanks(const char *s, size_t len, size_t j)
 {
-    while (j < len && (s[j] == ' ' || s[j] == '\t'))
-        j++;
+    while (j < len && (s[j] == ' ' || s[j] == '\t' || s[j] == '\\')) {
+        sign x = sign_at(s, len, j);
+        if (x.c != ' ' && x.c != '\t')
+            break;
+        j += x.width;
+    }
     return j;
 }
 
@@ -973,30 +1050,25 @@ static size_t skip_csi(const char *s, size_t len, size_t j)
     return j;
 }
 
-static bool hex_digit(char c)
+static size_t break_width(const char *s, size_t len, size_t j)
 {
-    return (c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'f');
-}
-
-static bool behind_unicode_escape(const char *s, size_t i)
-{
-    return i >= 6 && s[i - 6] == '\\' && s[i - 5] == 'u' && hex_digit(s[i - 4]) &&
-           hex_digit(s[i - 3]) && hex_digit(s[i - 2]) && hex_digit(s[i - 1]);
-}
-
-static size_t line_break_at(const char *s, size_t len, size_t j)
-{
-    if (j >= len)
-        return 0;
-    if (s[j] == '\n')
-        return 1;
-    if (s[j] == '\r')
-        return j + 1 < len && s[j + 1] == '\n' ? 2 : 0;
-    if (s[j] != '\\' || j + 1 >= len)
+    if (s[j] != '\\' || s[j - 1] != '\\') {
+        sign   x  = sign_at(s, len, j);
+        size_t cr = x.c == '\r' ? x.width : 0;
+        x         = sign_at(s, len, j + cr);
+        if (x.c == '\n')
+            return cr + x.width;
+    }
+    if (j + 1 >= len || s[j] != '\\')
         return 0;
     if (s[j + 1] == 'n')
         return 2;
     return j + 3 < len && s[j + 1] == 'r' && s[j + 2] == '\\' && s[j + 3] == 'n' ? 4 : 0;
+}
+
+static inline size_t line_break_at(const char *s, size_t len, size_t j)
+{
+    return j < len && (s[j] == '\n' || s[j] == '\r' || s[j] == '\\') ? break_width(s, len, j) : 0;
 }
 
 static size_t block_header_end(const char *s, size_t len, size_t j)
@@ -1037,61 +1109,52 @@ static size_t block_scalar_end(const char *s, size_t len, size_t from, size_t *v
     return end;
 }
 
-static inline size_t separator_behind_blank(const char *s, size_t len, size_t j)
+static size_t closing_sign(const char *s, size_t len, size_t at, sign open)
 {
-    static constexpr uint64_t BEHIND = (UINT64_C(1) << '=') | (UINT64_C(1) << ':') |
-                                       (UINT64_C(1) << ' ') | (UINT64_C(1) << '\t');
-    if (j + 1 >= len)
-        return 0;
-    unsigned char x = (unsigned char)s[j + 1];
-    if (x > '=' || !((BEHIND >> x) & 1))
-        return 0;
-    j = skip_blanks(s, len, j + 1);
-    return j < len && (s[j] == '=' || s[j] == ':') ? j : 0;
-}
-
-static size_t quoted_end(const char *s, size_t len, size_t q)
-{
-    char   qc   = s[q];
-    size_t vesc = quote_depth(backslashes_before(s, q));
-    size_t j    = q + 1;
-    if (!vesc) {
-        while (j < len && s[j] != qc) {
-            if (s[j] == '\\' && j + 1 < len)
-                j++;
-            j++;
-        }
-        return j < len ? j + 1 : len;
-    }
-    size_t low = 2 * vesc + 1, run = 0;
-    for (; j < len; j++) {
+    const char *text = s + at + open.run;
+    size_t      n    = open.width - open.run;
+    size_t      low  = open.run ? 4 * escape_unit(open.run) - 1 : 1, run = 0;
+    for (size_t j = at + open.width; j < len; j++) {
         if (s[j] == '\\') {
             run++;
-        } else {
-            if (s[j] == qc && (run & low) == vesc)
-                return j + 1;
-            run = 0;
+            continue;
         }
+        if (s[j] == *text && (run & low) == open.run && len - j >= n && memcmp(s + j, text, n) == 0)
+            return j - open.run;
+        size_t code = n > 1 ? code_width(s, len, j) : 0;
+        if (code && sign_at(s, len, j - 1).c == '\\')
+            j += code - 1 + sign_at(s, len, j + code).width;
+        run = 0;
     }
     return len;
 }
 
+static size_t quoted_end(const char *s, size_t len, size_t at, sign open)
+{
+    size_t close = closing_sign(s, len, at, open);
+    return close < len ? close + open.width : len;
+}
+
 static size_t wrapped_end(const char *s, size_t len, size_t at)
 {
-    char   open  = s[at];
+    char   open  = sign_at(s, len, at).c;
     char   close = open == '(' ? ')' : open == '[' ? ']' : '}';
     size_t depth = 0;
     for (size_t j = at; j < len;) {
-        char c = s[j];
-        if (c == '"' || c == '\'') {
-            j = quoted_end(s, len, j);
+        if (word_char(s[j])) {
+            j++;
             continue;
         }
-        if (c == open)
+        sign x = sign_at(s, len, j);
+        if (quote_sign(x)) {
+            j = quoted_end(s, len, j, x);
+            continue;
+        }
+        if (x.c == open)
             depth++;
-        else if (c == close && --depth == 0)
-            return j + 1;
-        j++;
+        else if (x.c == close && --depth == 0)
+            return j + x.width;
+        j += x.width;
     }
     return len;
 }
@@ -1123,7 +1186,7 @@ static bool pair_begins(const char *s, size_t len, size_t at, char sep)
             break;
         n = m + 1;
     }
-    return n < len && s[n] == sep;
+    return sign_at(s, len, n).c == sep;
 }
 
 static bool parameter_begins(const char *s, size_t len, size_t at)
@@ -1131,59 +1194,69 @@ static bool parameter_begins(const char *s, size_t len, size_t at)
     size_t n = at;
     while (n < len && (class_of(s[n]) & C_KEY))
         n++;
-    return n > at && (n == len || s[n] == '=' || s[n] == ';');
+    char c = sign_at(s, len, n).c;
+    return n > at && (n == len || c == '=' || c == ';');
 }
 
-static size_t unquoted_end(const char *s, size_t len, size_t from, bool colon, bool esc)
+static size_t unquoted_end(const char *s, size_t len, size_t from, bool colon, size_t unit)
 {
-    size_t j = from;
-    while (j < len) {
-        char c = s[j];
-        if (!(class_of(c) & C_VEND)) {
-            if (c == '\\') {
-                if (esc)
-                    break;
-            } else if ((c == '(' || c == '[' || c == '{') &&
-                       (j == from ||
-                        (j + 1 < len &&
-                         (s[j + 1] == '"' || s[j + 1] == '\'' || s[j + 1] == '\\')))) {
-                j = wrapped_end(s, len, j);
-                continue;
-            }
+    char last = 0;
+    for (size_t j = from; j < len;) {
+        if (word_char(s[j])) {
+            last = 0;
             j++;
             continue;
         }
-        if (c == '"' || c == '\'') {
-            bool param = colon && j > from && s[j - 1] == '=';
+        sign   x    = sign_at(s, len, j);
+        size_t next = j + x.width;
+        switch (x.c) {
+        case '"':
+        case '\'': {
+            bool param = colon && last == '=';
             if (!param && !string_prefix(s, from, j))
+                return j;
+            next = quoted_end(s, len, j, x);
+            if (param && (word_char(sign_at(s, len, next).c) ||
+                          separator_sign(sign_at(s, len, skip_blanks(s, len, next)))))
+                return j;
+            break;
+        }
+        case '(':
+        case '[':
+        case '{':
+            if (j == from ||
+                (next < len && (s[next] == '"' || s[next] == '\'' || s[next] == '\\')))
+                next = wrapped_end(s, len, j);
+            break;
+        case '\\':
+            if (x.width == x.run && unit && x.run % (2 * unit))
+                return j;
+            break;
+        case ',':
+        case ';':
+        case '&': {
+            size_t k     = next;
+            bool   blank = k < len && s[k] == ' ';
+            if (blank)
+                k++;
+            if (colon && x.c != '&' &&
+                (x.c == ';' ? parameter_begins(s, len, k) : pair_begins(s, len, k, '='))) {
+                next = k;
                 break;
-            size_t past = quoted_end(s, len, j);
-            if (param) {
-                size_t a = skip_blanks(s, len, past);
-                if (a < len && (s[a] == ':' || s[a] == '='))
-                    break;
             }
-            j = past;
-            continue;
-        }
-        if (c != ',' && c != ';' && c != '&')
+            if (blank || k >= len || s[k] == '\\' || (class_of(s[k]) & C_VEND) ||
+                pair_begins(s, len, k, '=') || pair_begins(s, len, k, ':'))
+                return j;
             break;
-
-        size_t k     = j + 1;
-        bool   blank = k < len && s[k] == ' ';
-        if (blank)
-            k++;
-        if (colon && c != '&' &&
-            (c == ';' ? parameter_begins(s, len, k) : pair_begins(s, len, k, '='))) {
-            j = k;
-            continue;
         }
-        if (blank || k >= len || s[k] == '\\' || (class_of(s[k]) & C_VEND) ||
-            pair_begins(s, len, k, '=') || pair_begins(s, len, k, ':'))
-            break;
-        j++;
+        default:
+            if (class_of(x.c) & C_VEND)
+                return j;
+        }
+        last = x.c == last ? '\0' : x.c;
+        j    = next;
     }
-    return j;
+    return len;
 }
 
 static bool scheme_word(const char *s, size_t from, size_t to)
@@ -1194,6 +1267,19 @@ static bool scheme_word(const char *s, size_t from, size_t to)
         if ((unsigned char)((s[i] | 0x20) - 'a') > 'z' - 'a')
             return false;
     return true;
+}
+
+static size_t key_closed(const char *s, size_t len, size_t k0, size_t j)
+{
+    if (k0 > 0 && s[k0 - 1] == '[' && j < len && s[j] == ']') {
+        sign q = sign_at(s, len, j + 1);
+        return j + 1 + (quote_sign(q) ? q.width : 0);
+    }
+    sign q = sign_at(s, len, j);
+    if (!quote_sign(q) || (q.c == '"' && q.width == q.run + 1) || q.width > k0 ||
+        memcmp(s + k0 - q.width, s + j, q.width) != 0)
+        return j;
+    return j + q.width;
 }
 
 static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t i, size_t *v0,
@@ -1227,45 +1313,27 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
             if (s[j + b] != '\\')
                 return false;
         j += esc + 1;
+    } else {
+        j = key_closed(s, len, k0, j);
     }
 
     if (j < len && s[j] == '\x1b')
         j = skip_csi(s, len, j);
-
-    if (j >= len)
+    j        = skip_blanks(s, len, j);
+    sign sep = sign_at(s, len, j);
+    if (!separator_sign(sep))
         return false;
-    if (s[j] != '=' && s[j] != ':') {
-        char n = s[j];
-        if (n == ' ' || n == '\t') {
-            j = separator_behind_blank(s, len, j);
-            if (!j)
-                return false;
-        } else if (!quoted_key && i > 0 &&
-                   ((n == '\'' && s[i - 1] == '\'') || (n == ']' && s[i - 1] == '['))) {
-            j++;
-            if (n == ']') {
-                size_t q = j;
-                while (q < len && q - j < 8 && s[q] == '\\')
-                    q++;
-                if (q < len && s[q] == '"')
-                    j = q + 1;
-            }
-            j = skip_blanks(s, len, j);
-            if (j >= len || (s[j] != '=' && s[j] != ':'))
-                return false;
-        } else {
-            return false;
-        }
+    bool colon = sep.c == ':';
+    j += sep.width;
+    if (!colon) {
+        sign rocket = sign_at(s, len, j);
+        if (rocket.c == '>')
+            j += rocket.width;
     }
-    bool colon = s[j] == ':';
-    j++;
-    if (!colon && j < len && s[j] == '>')
-        j++;
-    if (j < len && (s[j] == ' ' || s[j] == '\t')) {
-        j = skip_blanks(s, len, j);
-        if (!colon && pair_begins(s, len, j, '='))
-            return false;
-    }
+    size_t tight = j;
+    j            = skip_blanks(s, len, j);
+    if (!colon && j > tight && pair_begins(s, len, j, '='))
+        return false;
     if (j < len && s[j] == '\x1b')
         j = skip_csi(s, len, j);
 
@@ -1280,7 +1348,7 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
             j = from;
     } else if (nl) {
         size_t at = skip_blanks(s, len, j + nl);
-        if (s[j] != '\\' || at != j + nl) {
+        if (sign_at(s, len, j).c != '\\' || at != j + nl) {
             if (at >= len || line_break_at(s, len, at) || pair_begins(s, len, at, '=') ||
                 pair_begins(s, len, at, ':'))
                 return false;
@@ -1288,13 +1356,15 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
         }
     }
 
-    bool serialised = esc != 0 || behind_unicode_escape(s, k0);
+    size_t run = quoted_key ? esc : run_before_code(s, k0);
+    if (!run)
+        run = sep.run;
     if (!key_names_secret(pl, s + k0, klen)) {
         if (k0 == 0 || s[k0 - 1] != '\\' || quoted_key || klen < 2 ||
             (s[k0] != 'n' && s[k0] != 'r' && s[k0] != 't') ||
             !key_names_secret(pl, s + k0 + 1, klen - 1))
             return false;
-        serialised = true;
+        run = backslashes_before(s, k0);
     }
     if (j >= len)
         return false;
@@ -1306,42 +1376,15 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
         return *v1 > *v0 && !is_mask(s + *v0, *v1 - *v0);
     }
 
-    size_t vrun = 0;
-    while (vrun < 8 && j + vrun < len && s[j + vrun] == '\\')
-        vrun++;
-    size_t vesc = j + vrun < len && s[j + vrun] == '"' ? quote_depth(vrun) : 0;
-
-    if (vesc) {
-        size_t low = 2 * vesc + 1, run = 0;
-        j += vesc + 1;
-        *v0 = j;
-        while (j < len) {
-            if (s[j] == '\\') {
-                run++;
-            } else {
-                if (s[j] == '"' && (run & low) == vesc)
-                    break;
-                run = 0;
-            }
-            j++;
-        }
-        *v1     = j < len ? j - vesc : j;
-        *quoted = true;
-    } else if (s[j] == '"' || s[j] == '\'') {
-        char q = s[j];
-        j++;
-        *v0 = j;
-        while (j < len && s[j] != q) {
-            if (s[j] == '\\' && j + 1 < len)
-                j++;
-            j++;
-        }
-        *v1     = j;
-        *quoted = true;
+    size_t unit = escape_unit(run);
+    sign   open = sign_at(s, len, j);
+    *quoted     = quote_sign(open);
+    if (*quoted) {
+        *v0 = j + open.width;
+        *v1 = closing_sign(s, len, j, open);
     } else {
-        *quoted = false;
-        *v0     = j;
-        *v1 = unquoted_end(s, len, j, colon, serialised);
+        *v0 = j;
+        *v1 = unquoted_end(s, len, j, colon, unit);
         size_t tok = *v0;
         while (*v1 < len && (s[*v1] == ' ' || s[*v1] == '\t')) {
             bool known = (*v1 - tok == 6 && lit_ci(s, len, tok, "bearer", 6)) ||
@@ -1350,7 +1393,7 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
             if (!known && !other)
                 break;
             size_t gap = skip_scheme_gap(s, len, *v1);
-            size_t t   = other ? unquoted_end(s, len, gap, true, serialised)
+            size_t t   = other ? unquoted_end(s, len, gap, true, unit)
                                : bearer_token_end(s, len, gap);
             if (t == gap)
                 break;
@@ -1442,8 +1485,12 @@ static inline bool word_may_be_key(const char *s, size_t len, size_t i, size_t j
 {
     char n = s[j];
     if (n == ' ' || n == '\t')
-        return separator_behind_blank(s, len, j) != 0;
-    return i > 0 && ((n == '\'' && s[i - 1] == '\'') || (n == ']' && s[i - 1] == '['));
+        return j + 1 < len && !(class_of(s[j + 1]) & C_WORD) &&
+               separator_sign(sign_at(s, len, skip_blanks(s, len, j)));
+    if (n != '\'' && n != ']' && n != '\\')
+        return false;
+    return key_closed(s, len, i, j) != j ||
+           separator_sign(sign_at(s, len, skip_blanks(s, len, j)));
 }
 
 static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redact_span *spans,
@@ -1467,23 +1514,25 @@ static uint32_t scan_all(const redact_plan *pl, const char *s, size_t len, redac
         }
         uint8_t c_cls = class_of(c);
         uint8_t p_cls = i && i != bound ? class_of(s[i - 1]) : 0;
-        if (c == 'u' && !p_cls && i > 0 && s[i - 1] == '\\' && i + 5 <= len &&
-            behind_unicode_escape(s, i + 5)) {
-            i = bound = i + 5;
-            continue;
-        }
-        if ((c == 'n' || c == 'r' || c == 't') && !p_cls && i > 0 && s[i - 1] == '\\') {
-            size_t resume = i;
-            bool   paired = false;
-            if (r->key_count &&
-                !try_pair(pl, s, len, i, spans, cap, &n, &resume, &quoted_lo, &quoted_hi, &paired))
-                return n;
-            if (paired) {
-                i = resume > i ? resume : i + 1;
+        if (i > 0 && s[i - 1] == '\\') {
+            size_t code = code_width(s, len, i);
+            if (code) {
+                i = bound = i + code;
                 continue;
             }
-            i = bound = i + 1;
-            continue;
+            if (c == 'n' || c == 'r' || c == 't') {
+                size_t resume = i;
+                bool   paired = false;
+                if (r->key_count && !try_pair(pl, s, len, i, spans, cap, &n, &resume, &quoted_lo,
+                                              &quoted_hi, &paired))
+                    return n;
+                if (paired) {
+                    i = resume > i ? resume : i + 1;
+                    continue;
+                }
+                i = bound = i + 1;
+                continue;
+            }
         }
 
         if (r->shapes && (c_cls & C_GATE) && !(p_cls & C_WORD) &&
