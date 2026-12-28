@@ -3874,10 +3874,14 @@ static void test_severity_names_and_numbers(void)
     CHECK(log_severity_parse("600", 3, &v) && v == LOG_SEV_FATAL);
     CHECK(log_severity_parse("700", 3, &v) && v == LOG_SEV_FATAL);
     CHECK(log_severity_parse("800", 3, &v) && v == LOG_SEV_FATAL);
-    CHECK(!log_severity_parse("99", 2, &v));
-    CHECK(log_severity_parse("999999", 6, &v) && v == LOG_SEV_FATAL);
-    CHECK(!log_severity_parse("9999999", 7, &v));
     CHECK(!log_severity_parse("12a", 3, &v));
+
+    static const char *const NO_LEVEL[] = {
+        "8", "9", "61", "99", "801", "900", "1000", "2026", "40000", "999999", "9999999",
+        "18446744073709551716",
+    };
+    for (size_t i = 0; i < _Countof(NO_LEVEL); i++)
+        CHECK(!log_severity_parse(NO_LEVEL[i], strlen(NO_LEVEL[i]), &v));
 }
 
 static void test_severity_vocabulary(void)

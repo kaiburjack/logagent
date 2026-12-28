@@ -1744,9 +1744,9 @@ bool log_severity_parse(const char *s, size_t len, log_severity *out)
     for (size_t i = 0; i < len; i++) {
         if (s[i] < '0' || s[i] > '9')
             return false;
-        if (n > 100000)
-            return false;
         n = n * 10 + (uint64_t)(s[i] - '0');
+        if (n > 800)
+            return false;
     }
 
     if (len <= 1 && n <= 7) {

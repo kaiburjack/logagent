@@ -140,6 +140,32 @@ static bool sev_from_scalar(const json_scalar *v, log_severity *out)
     }
 }
 
+static bool level_word(const char *key, size_t len)
+{
+    return len == 10 && mem_eq("level_name", key, 10);
+}
+
+static bool level_number(const char *level)
+{
+    return (unsigned)(*level - '0') < 10;
+}
+
+static inline bool may_have_level_word(const parsed_line *out)
+{
+    return (out->key_bloom & key_name_bit("level_name")) != 0;
+}
+
+[[gnu::noinline]] static void prefer_level_word(parsed_line *out, const char *level)
+{
+    if (!level_number(level))
+        return;
+    for (uint32_t i = 0; i < out->field_count; i++) {
+        const log_field *f = &out->fields[i];
+        if (level_word(f->key, f->key_len))
+            (void)log_severity_parse(f->val, f->val_len, &out->severity);
+    }
+}
+
 uint32_t parse_key_rank(const char *const *keys, uint32_t count, const char *key, size_t key_len)
 {
     for (uint32_t i = 0; i < count; i++) {
@@ -254,12 +280,15 @@ typedef struct {
     size_t       cap;
     uint32_t     max, ref_count;
     bool         on, nulls;
+    log_severity word;
     copied_ref   refs[PARSE_MAX_FIELDS];
 } lift_state;
 
 [[gnu::always_inline]] static inline void lift_member(lift_state *ls, const json_scan_member *m,
                                                       uint64_t bit)
 {
+    if (level_word(m->key, m->key_len))
+        (void)sev_from_scalar(&m->val, &ls->word);
     if (!ls->on)
         return;
     parsed_line       *out  = ls->out;
@@ -614,6 +643,14 @@ static inline void set_verified_layout(parsed_line *out, const known_layout *lay
     out->infer            = layout->infer;
 }
 
+[[gnu::noinline]] static void prefer_word_in_layout(parsed_line *out, uint64_t roles,
+                                                    const json_scan_member *batch)
+{
+    for (; roles; roles >>= 2, batch++)
+        if ((roles & 3) == PARSE_ROLE_SEVERITY)
+            prefer_level_word(out, batch->val.s);
+}
+
 static bool apply_layout(const parse_layout *layouts, uint8_t slot, const json_scan_member *batch,
                          uint32_t n, const json_parse_config *cfg, size_t cap, parsed_line *out,
                          uint32_t verified)
@@ -670,6 +707,8 @@ static bool apply_layout(const parse_layout *layouts, uint8_t slot, const json_s
     if (exact && longest <= UINT8_MAX)
         set_verified_layout(out, layout, (uint16_t)bytes, (uint8_t)longest);
     out->field_count = field;
+    if (may_have_level_word(out))
+        prefer_word_in_layout(out, layout->roles, batch);
     return true;
 }
 
@@ -792,6 +831,8 @@ static void pattern_number(field_pattern *p, const char *s, size_t i, size_t end
     out->field_count = layout->infer.count;
     out->key_bloom   = layout->key_bloom;
     out->keys_plain  = layout->plain;
+    if (may_have_level_word(out) && pos->sev.val)
+        prefer_level_word(out, s + pos->sev.val);
     set_verified_layout(out, layout, pos->bytes, pos->longest);
     out->matched = true;
     return true;
@@ -841,6 +882,7 @@ bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *c
     ls.ref_count = 0;
     ls.on        = cfg->lift_fields && cfg->max_fields != 0;
     ls.nulls     = cfg->lift_nulls;
+    ls.word      = LOG_SEV_UNKNOWN;
 
     bool     walk  = !cfg->indexed;
     uint32_t mmask = cfg->message_first, tmask = cfg->time_first, smask = cfg->severity_first;
@@ -942,6 +984,9 @@ bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *c
     out->matched           = true;
     out->msg               = own ? msg->s : line;
     out->msg_len           = own ? msg->len : len;
+    if (ls.word != LOG_SEV_UNKNOWN && rs.rank[PARSE_ROLE_SEVERITY] != UINT32_MAX &&
+        level_number(rs.held[PARSE_ROLE_SEVERITY].val.s))
+        out->severity = ls.word;
 
     for (uint32_t i = 0; i < ls.ref_count; i++)
         out->fields[ls.refs[i].field].val = rendered->p + ls.refs[i].off;

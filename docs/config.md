@@ -3483,8 +3483,13 @@ candidate is a field like any other member: `message` beside `msg`, `severity` b
 `time` that says `yesterday`. If a line has several fields of one name, the first is kept.
 
 Severity understands common spellings: names (`warn`, `WARNING`, `err`, `critical`, `panic`),
-syslog's `0`–`7`, bunyan and pino's `10`–`60`, and Cloud Logging's hundreds. Anything else leaves
+syslog's `0`–`7`, bunyan and pino's `10`–`60`, and Cloud Logging's `100`–`800`. Anything else leaves
 it unset rather than guessing `INFO`.
+
+PHP's Monolog counts in hundreds of its own: its `400` is an error, Cloud Logging's is a warning.
+It writes the word beside the number, in `level_name`. So if the level is a number and the object
+also has a `level_name` with a word like those above, the word gives the severity. `level_name` is
+still a field.
 
 **A time from the line counts from a day before the runtime's to five minutes after.** The CRI
 stamp is the node's clock as the line arrived. A time from the line (JSON's or logfmt's time keys,

@@ -1900,6 +1900,66 @@ static void test_layouts_with_a_repeated_name(void)
     setup();
 }
 
+static void test_the_name_of_a_numbered_level(void)
+{
+    static const struct {
+        const char  *level;
+        log_severity want;
+    } rows[] = {
+        { "\"level\":100,\"level_name\":\"DEBUG\"", LOG_SEV_DEBUG },
+        { "\"level\":200,\"level_name\":\"INFO\"", LOG_SEV_INFO },
+        { "\"level\":250,\"level_name\":\"NOTICE\"", LOG_SEV_NOTICE },
+        { "\"level\":300,\"level_name\":\"WARNING\"", LOG_SEV_WARN },
+        { "\"level\":400,\"level_name\":\"ERROR\"", LOG_SEV_ERROR },
+        { "\"level\":500,\"level_name\":\"CRITICAL\"", LOG_SEV_FATAL },
+        { "\"level\":550,\"level_name\":\"ALERT\"", LOG_SEV_FATAL },
+        { "\"level\":600,\"level_name\":\"EMERGENCY\"", LOG_SEV_FATAL },
+        { "\"level_name\":\"ERROR\",\"level\":400", LOG_SEV_ERROR },
+        { "\"level_name\":\"error\",\"id\":7,\"level\":\"400\"", LOG_SEV_ERROR },
+        { "\"level\":400,\"level_name\":\"AUDIT\"", LOG_SEV_WARN },
+        { "\"level\":400,\"level_name\":null", LOG_SEV_WARN },
+        { "\"level\":400,\"level_names\":\"ERROR\"", LOG_SEV_WARN },
+        { "\"level\":400,\"user\":{\"level_name\":\"ERROR\"}", LOG_SEV_WARN },
+        { "\"level\":\"info\",\"level_name\":\"ERROR\"", LOG_SEV_INFO },
+        { "\"id\":7,\"level_name\":\"ERROR\"", LOG_SEV_UNKNOWN },
+    };
+    static const char *const around[][2] = {
+        { "{\"message\":\"order # failed\",\"context\":{\"order\":#},",
+          ",\"channel\":\"local\",\"datetime\":\"2026-12-27T18:00:00.123#+00:00\",\"extra\":{}}" },
+        { "{", ",\"message\":\"order # failed\",\"a\":1,\"b\":2,\"c\":3,\"channel\":\"local\"}" },
+    };
+    setup();
+    parse_config_index(&g_cfg);
+    for (size_t r = 0; r < _Countof(rows) * _Countof(around); r++) {
+        const char *const *with  = around[r % _Countof(around)];
+        const char        *level = rows[r / _Countof(around)].level;
+        log_severity       want  = rows[r / _Countof(around)].want;
+        char               line[300], text[300];
+        parse_layout       layout = { 0 };
+        snprintf(text, sizeof(text), "%s%s%s", with[0], level, with[1]);
+        for (int i = 100; i < 160; i++) {
+            fill_number(line, sizeof(line), text, i);
+            check_cached(&layout, line);
+        }
+        CHECK_U64(layout.keys.count, 1);
+        parsed_line pl;
+        for (unsigned limit = 0; limit < 3; limit++) {
+            g_cfg.lift_fields = limit != 0;
+            g_cfg.max_fields  = limit == 1 ? 1 : 32;
+            CHECK(run(line, &pl));
+            test_checks++;
+            if (pl.severity != want)
+                test_failf(__FILE__, __LINE__, "%s: severity %d, want %d", line, pl.severity, want);
+            CHECK(field(&pl, "level") == nullptr);
+        }
+        if (r / _Countof(around) < 8)
+            CHECK_U64(pl.field_count, 5);
+        if (r / _Countof(around) < 10)
+            CHECK(field(&pl, "level_name") != nullptr);
+    }
+    setup();
+}
+
 static void test_empty_candidate_matches_nothing(void)
 {
     static const char *const keys[] = { "", "level" };
@@ -2028,6 +2088,7 @@ void suite_parse(void)
     test_run("parse/no-member-is-lost", test_no_member_is_lost);
     test_run("parse/layouts-with-a-second-member", test_layouts_with_a_second_member);
     test_run("parse/layouts-with-a-repeated-name", test_layouts_with_a_repeated_name);
+    test_run("parse/the-name-of-a-numbered-level", test_the_name_of_a_numbered_level);
     test_run("parse/key-candidates-by-prefix", test_key_candidates_by_prefix);
     test_run("parse/empty-candidate-matches-nothing", test_empty_candidate_matches_nothing);
     test_run("parse/role-slots-that-overflow", test_role_slots_that_overflow);
