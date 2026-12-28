@@ -219,7 +219,8 @@ common layouts with scan steps and can have narrower recognition rules.
 
 **logfmt is a format, not a bag of pairs.** `t=`, `level=` and `msg=` set the record's
 timestamp, severity and message, through the `parse.json.time_keys`, `severity_keys` and
-`message_keys` lists. Everything else becomes a field. Otherwise a Grafana line would arrive
+`message_keys` lists. Everything else becomes a field, also a second key of these lists, such as
+`message=` beside `msg=`. Otherwise a Grafana line would arrive
 with the whole `logger=... t=... level=... msg=...` string as its message and no level.
 
 A key is letters, digits, `_`, `.` and `-`, with at least one letter or digit. So
@@ -1255,6 +1256,10 @@ workload's value is still sent, but queries do not see it. `scripts/loki-check.s
 tests this against a real Loki, because it relies on how Loki collapses a repeat, not
 on a Loki promise.
 
+The same applies to `severity`. A line with both `level` and `severity` gets its severity
+from `level`, the first of `parse.json.severity_keys`. Its own `severity` is sent as a
+field, but queries see the agent's.
+
 The Elasticsearch sink is not exposed to this. Lifted fields go under `labels.`
 there, and a lifted key cannot contain a dot, so it never reaches
 `kubernetes.pod.name`.
@@ -1881,6 +1886,11 @@ twice. Names repeat when a [format](format.md) keeps the repeated entries of a l
 differ only in bytes that are not UTF-8. The first is sent, and `logagent_sink_fields_cut_total`
 counts the others.
 
+**A field called `message` arrives as `_message`.** In `jsonPayload`, `message` is the record's
+message. A line with both `msg` and `message` therefore shows `msg` as `message` and its own
+`message` as `_message`. If the line has a field `_message` of its own, that field is sent and the
+second message is left out and counted the same way.
+
 **The transport is `rest` or `grpc`. The entries are the same either way.**
 
     sinks:
@@ -2148,7 +2158,7 @@ The record then carries the text twice: as the body and as thirty attributes.
 `message` drops the body only when fields were lifted, *and* no parser named a message, *and* the
 fields hold the whole line. A line no parser recognised keeps its text, which is all it has. So
 does a line whose fields hold less than it: a value cut at `max_field_bytes`, members past
-`max_fields`, a key that is repeated, empty or over 128 bytes, a second `msg` or `time`.
+`max_fields`, a key that is repeated, empty or over 128 bytes.
 The body also stays for joined records, when OTLP cuts an attribute at 1,024 bytes, when
 logfmt leaves text outside the pairs, a quoted value is unfinished, or an access log
 contains a value the parser skips. A configured format keeps the raw body unless
@@ -2694,11 +2704,11 @@ earlier rule set. The message, the severity, the timestamp and what the sinks wr
 Of these, only the severity is changed, by `severity` and `default_severity`. With
 `parse.json.lift_fields: false`, only fields the rules set can be edited.
 
-A member the parser takes as the severity, the time or the message is never a field. These are
-the members named by `parse.json.severity_keys`, `time_keys` and `message_keys`, such as `level`,
-`lvl`, `ts` and `msg`. A rule that removes or renames a field of such a name would never find one,
-so it is refused. The exception is when a rule of the section makes a field of that name, with
-`set` or as the new name of a `rename`.
+The member the parser takes as the severity, the time or the message is not a field, so a rule
+cannot remove or rename it. `parse.json.severity_keys`, `time_keys` and `message_keys` name the
+candidates, such as `level`, `ts` and `msg`. A candidate that is not taken is a field, and rules
+apply to it: `remove: [severity]` changes a line that has both `level` and `severity`, and does
+nothing to a line that has only `severity`.
 
 **The message is not edited, and a line with no message key is its own message.** A JSON line with
 none of `parse.json.message_keys` is sent whole as the record's text, next to its lifted fields. A
@@ -3467,8 +3477,11 @@ JSON scans. The key selection rules below describe automatic lifting.
 ts=2026-08-21T10:11:12Z  severity=ERROR  message="disk full"  fields={disk, pct}
 ```
 
-Candidate keys are tried in your configured order, not the application's. A candidate key is
-consumed even when its value is unusable, so a malformed `time` does not reappear as a field.
+Candidate keys are tried in your configured order, not the application's. The first one with a
+usable value gives the time, the severity or the message, and is not a field. Every other
+candidate is a field like any other member: `message` beside `msg`, `severity` beside `level`, a
+`time` that says `yesterday`. If a line has several fields of one name, the first is kept.
+
 Severity understands common spellings: names (`warn`, `WARNING`, `err`, `critical`, `panic`),
 syslog's `0`–`7`, bunyan and pino's `10`–`60`, and Cloud Logging's hundreds. Anything else leaves
 it unset rather than guessing `INFO`.

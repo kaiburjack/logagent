@@ -27909,6 +27909,45 @@ static void scenario_gcp_keeps_unusable_fields(void)
     env_done(&e);
 }
 
+static const struct {
+    const char *line, *beside;
+} TWO_MESSAGES[] = {
+    { "{\"msg\":\"first\",\"message\":\"second\"}", "second" },
+    { "{\"message\":\"second\",\"user\":\"u\",\"msg\":\"first\"}", "second" },
+    { "{\"msg\":\"first\",\"message\":\"second\",\"_message\":\"own\"}", "own" },
+    { "{\"_message\":\"own\",\"message\":\"second\",\"msg\":\"first\"}", "own" },
+};
+
+static void scenario_gcp_sends_both_messages_of_a_line(void)
+{
+    env e;
+    env_init(&e);
+    gcp_stubs g;
+    gcp_stubs_start(&g, &e, 200);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    gcp_config(&e, &g, "");
+    env_start_config(&e);
+
+    static char body[64 * 1024];
+    for (unsigned i = 0; i < _Countof(TWO_MESSAGES); i++) {
+        it_append_cri(log, TS, "stdout", "F", TWO_MESSAGES[i].line);
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", i + 1, 10000));
+        CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
+        char want[64];
+        snprintf(want, sizeof(want), "\"_message\":\"%s\"", TWO_MESSAGES[i].beside);
+        CHECK(strstr(body, "\"message\":\"first\"") != nullptr);
+        CHECK(strstr(body, want) != nullptr);
+        CHECK_U64(count_substr(body, "\"message\":"), 1);
+        CHECK_U64(count_substr(body, "\"_message\":"), 1);
+    }
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"gcp\"}"), 2);
+
+    env_stop(&e);
+    gcp_stubs_stop(&g);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_gcp_sends_a_repeated_name_once(void)
 {
     env e;
@@ -27916,10 +27955,13 @@ static void scenario_gcp_sends_a_repeated_name_once(void)
     gcp_stubs g;
     gcp_stubs_start(&g, &e, 200);
     char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-    gcp_config(&e, &g, KEEPS_REPEATS);
+    static char extra[1024];
+    snprintf(extra, sizeof(extra), "    label_fields: [_message]\n%s", KEEPS_REPEATS);
+    gcp_config(&e, &g, extra);
     env_start_config(&e);
 
-    it_append_cri(log, TS, "stdout", "F", "id=first x=2 di=3 id=second ia=4 id=third");
+    it_append_cri(log, TS, "stdout", "F",
+                  "id=first x=2 di=3 id=second ia=4 _message=own id=third message=beside message=again");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
     static char body[64 * 1024];
     CHECK(it_stub_last_body(&g.api, body, sizeof(body)) > 0);
@@ -27928,7 +27970,11 @@ static void scenario_gcp_sends_a_repeated_name_once(void)
     CHECK(strstr(body, "\"x\":2") != nullptr);
     CHECK(strstr(body, "\"di\":3") != nullptr);
     CHECK(strstr(body, "\"ia\":4") != nullptr);
-    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"gcp\"}"), 2);
+    CHECK_U64(count_substr(body, "\"message\":"), 1);
+    CHECK_U64(count_substr(body, "\"_message\":"), 2);
+    CHECK(strstr(body, "\"_message\":\"own\"") != nullptr);
+    CHECK(strstr(body, "\"_message\":\"beside\"") != nullptr);
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"gcp\"}"), 3);
 
     env_stop(&e);
     gcp_stubs_stop(&g);
@@ -28051,6 +28097,33 @@ static bool payload_text_is(const pb_field *payload, const char *name, const cha
         seen += f.field == 1 && pb_first(f.data, f.len, 1, &key) && pb_str_is(&key, name);
     return seen == 1 && pb_map_find(payload->data, payload->len, 1, name, &value) &&
            pb_first(value.data, value.len, 3, &text) && pb_str_is(&text, want);
+}
+
+static void scenario_gcp_grpc_sends_both_messages_of_a_line(void)
+{
+    env e;
+    env_init(&e);
+    grpc_gcp gg;
+    grpc_gcp_start(&gg, &e);
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    grpc_gcp_config(&e, &gg, "");
+    env_start_config(&e);
+
+    for (unsigned i = 0; i < _Countof(TWO_MESSAGES); i++) {
+        it_append_cri(log, TS, "stdout", "F", TWO_MESSAGES[i].line);
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", i + 1, 10000));
+        pb_field entry, payload;
+        CHECK(grpc_last_request(&gg.api) && grpc_entry(0, &entry));
+        CHECK(pb_first(entry.data, entry.len, 6, &payload));
+        CHECK(payload_text_is(&payload, "message", "first"));
+        CHECK(payload_text_is(&payload, "_message", TWO_MESSAGES[i].beside));
+    }
+    CHECK_U64(metric_now(e.port, "logagent_sink_fields_cut_total{sink=\"gcp\"}"), 2);
+
+    env_stop(&e);
+    grpc_gcp_stop(&gg);
+    free(log);
+    env_done(&e);
 }
 
 static void scenario_gcp_grpc_sends_a_repeated_name_once(void)
@@ -34427,6 +34500,7 @@ int main(int argc, char **argv)
     test_run("otlp sink body message keeps a line a rule gave a field",
              scenario_otlp_body_message_keeps_a_line_a_rule_gave_a_field);
     test_run("cloud logging keeps unusable fields", scenario_gcp_keeps_unusable_fields);
+    test_run("cloud logging sends both messages of a line", scenario_gcp_sends_both_messages_of_a_line);
     test_run("cloud logging sends a repeated name once", scenario_gcp_sends_a_repeated_name_once);
     test_run("cloud logging lifts the structured-logging members",
              scenario_gcp_lifts_structured_logging_members);
@@ -35073,6 +35147,8 @@ int main(int argc, char **argv)
     test_run("cloud logging over grpc hostile bytes", scenario_grpc_gcp_hostile_bytes);
     test_run("cloud logging over grpc lifts the structured-logging members",
              scenario_gcp_grpc_lifts_structured_logging_members);
+    test_run("cloud logging over grpc sends both messages of a line",
+             scenario_gcp_grpc_sends_both_messages_of_a_line);
     test_run("cloud logging over grpc sends a repeated name once",
              scenario_gcp_grpc_sends_a_repeated_name_once);
     test_run("cloud logging over grpc partial success", scenario_grpc_gcp_partial_success);

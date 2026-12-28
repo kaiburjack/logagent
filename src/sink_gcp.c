@@ -764,14 +764,24 @@ static bool same_name_as_sent(const char *a, size_t an, const char *b, size_t bn
     return false;
 }
 
+[[gnu::noinline]] static bool second_message(gcp_sink *gs, const record *r, field_mask consumed,
+                                             unsigned idx, log_field *f)
+{
+    if (name_already_sent(gs, r, consumed, idx, f))
+        return false;
+    f->key     = "_message";
+    f->key_len = 8;
+    return !name_already_sent(gs, r, consumed, r->field_count, f);
+}
+
 [[gnu::always_inline]] static inline bool payload_field(gcp_sink *gs, const record *r,
                                                         field_mask consumed, unsigned idx,
-                                                        uint64_t *names, const log_field *f)
+                                                        uint64_t *names, log_field *f)
 {
     if (field_mask_get(consumed, idx) || f->key_len == 0)
         return false;
     if (f->key_len == 7 && memcmp(f->key, "message", 7) == 0)
-        return false;
+        return second_message(gs, r, consumed, idx, f);
     if (r->keys_plain)
         return true;
     uint64_t bit   = r->shared_keys ? 0 : key_bloom_bit(f->key, f->key_len);

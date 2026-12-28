@@ -152,7 +152,8 @@ static void test_key_priority(void)
     parsed_line pl;
     CHECK(run("{\"message\":\"second choice\",\"msg\":\"first choice\"}", &pl));
     CHECK_MEM(pl.msg, pl.msg_len, "first choice");
-    CHECK_U64(pl.field_count, 0);
+    CHECK_U64(pl.field_count, 1);
+    check_field(&pl, "message", "second choice");
 }
 
 static void test_numeric_timestamps(void)
@@ -312,7 +313,8 @@ static void test_severity_spellings(void)
 
     CHECK(run("{\"level\":\"purple\"}", &pl));
     CHECK(pl.severity == LOG_SEV_UNKNOWN);
-    CHECK_U64(pl.field_count, 0);
+    CHECK_U64(pl.field_count, 1);
+    check_field(&pl, "level", "purple");
 }
 
 static void test_field_lifting(void)
@@ -406,9 +408,14 @@ static void test_says_when_the_fields_are_not_the_whole_line(void)
         { "{\"k\":{\"deep\":\"0123456789\"}}", 0, 8, true },
         { "{\"a\":\"1\",\"a\":\"2\"}", 0, 0, true },
         { "{\"\":\"1\"}", 0, 0, true },
-        { "{\"msg\":\"m\",\"message\":\"n\"}", 0, 0, true },
-        { "{\"time\":\"yesterday\",\"a\":\"1\"}", 0, 0, true },
-        { "{\"level\":\"loud\",\"a\":\"1\"}", 0, 0, true },
+        { "{\"msg\":\"m\",\"message\":\"n\"}", 0, 0, false },
+        { "{\"time\":\"yesterday\",\"a\":\"1\"}", 0, 0, false },
+        { "{\"level\":\"loud\",\"a\":\"1\"}", 0, 0, false },
+        { "{\"message\":\"n\",\"a\":\"1\",\"b\":\"2\",\"msg\":\"m\"}", 2, 0, true },
+        { "{\"a\":\"1\",\"b\":\"2\",\"msg\":\"m\",\"message\":\"n\"}", 2, 0, true },
+        { "{\"message\":\"0123456789abcdef\",\"msg\":\"m\"}", 0, 8, true },
+        { "{\"msg\":\"m\",\"msg\":\"n\",\"msg\":\"o\"}", 0, 0, true },
+        { "{\"msg\":null,\"message\":\"m\",\"time\":null}", 0, 0, false },
     };
     for (size_t i = 0; i < _Countof(t); i++) {
         setup();
@@ -494,7 +501,7 @@ static void test_wrong_typed_keys(void)
     parsed_line pl;
     CHECK(run("{\"msg\":{\"a\":1},\"x\":1}", &pl));
     CHECK_MEM(pl.msg, pl.msg_len, "{\"msg\":{\"a\":1},\"x\":1}");
-    CHECK(field(&pl, "msg") == nullptr);
+    check_field(&pl, "msg", "{\"a\":1}");
     check_field(&pl, "x", "1");
 }
 
@@ -1492,19 +1499,19 @@ static void test_severity_from_fields(void)
 #undef FLD
 
 #define GOLDEN_0 "M=1 msg=hello ts=- sev=3 fields=[response_code=200;duration=12]"
-#define GOLDEN_1 "M=1 msg=n ts=- sev=0 fields=[]"
-#define GOLDEN_2 "M=1 msg={\"time\":\"2026-08-21T00:00:00Z\",\"ts\":1700000000,\"@timestamp\":\"bad\"} ts=1787270400000000000 sev=0 fields=[]"
+#define GOLDEN_1 "M=1 msg=n ts=- sev=0 fields=[message=m;log=o]"
+#define GOLDEN_2 "M=1 msg={\"time\":\"2026-08-21T00:00:00Z\",\"ts\":1700000000,\"@timestamp\":\"bad\"} ts=1787270400000000000 sev=0 fields=[ts=1700000000;@timestamp=bad]"
 #define GOLDEN_3 "M=1 msg=x ts=1700000000123000000 sev=0 fields=[]"
 #define GOLDEN_4 "M=1 msg=x ts=1700000000000000000 sev=0 fields=[]"
-#define GOLDEN_5 "M=1 msg={\"lvl\":\"warn\",\"severity\":\"error\",\"level\":30} ts=- sev=3 fields=[]"
+#define GOLDEN_5 "M=1 msg={\"lvl\":\"warn\",\"severity\":\"error\",\"level\":30} ts=- sev=3 fields=[lvl=warn;severity=error]"
 #define GOLDEN_6 "M=1 msg={\"a\":{\"b\":[1,2,{\"c\":null}]},\"d\":[true,false],\"e\":{}} ts=- sev=0 fields=[a={\"b\":[1,2,{\"c\":null}]};d=[true,false];e={}]"
 #define GOLDEN_7 "M=1 msg={\"k\":\"va\\x5c\"l\\x5c\\x5cue\\x5cn\",\"e\":\"\\x5cu00e9\\x5cud83d\\x5cude00\",\"bad\":\"\\x5cud800x\"} ts=- sev=0 fields=[k=va\"l\\x5cue\\x0a;e=\\xc3\\xa9\\xf0\\x9f\\x98\\x80;bad=\\xef\\xbf\\xbdx]"
 #define GOLDEN_8 "M=1 msg={\"dup\":1,\"dup\":2,\"x\":\"y\"} ts=- sev=0 fields=[dup=1;x=y]"
-#define GOLDEN_9 "M=1 msg={\"n\":null,\"m\":\"v\",\"t\":true,\"f\":false} ts=- sev=0 fields=[m=v;f=false]"
+#define GOLDEN_9 "M=1 msg={\"n\":null,\"m\":\"v\",\"t\":true,\"f\":false} ts=- sev=0 fields=[m=v;t=true;f=false]"
 #define GOLDEN_10 "M=1 msg={\"\":\"empty key\",\"k\":\"\"} ts=- sev=0 fields=[k=]"
 #define GOLDEN_11 "M=1 msg={\"num\":-0.5e-3,\"big\":18446744073709551616,\"neg\":-9223372036854775808,\"z\":-0} ts=- sev=0 fields=[num=-0.5e-3;big=18446744073709551616;neg=-9223372036854775808;z=-0]"
-#define GOLDEN_12 "M=1 msg={\"msg\":123,\"level\":[\"info\"]} ts=- sev=0 fields=[]"
-#define GOLDEN_13 "M=1 msg=zero ts ts=- sev=0 fields=[]"
+#define GOLDEN_12 "M=1 msg={\"msg\":123,\"level\":[\"info\"]} ts=- sev=0 fields=[msg=123;level=[\"info\"]]"
+#define GOLDEN_13 "M=1 msg=zero ts ts=- sev=0 fields=[time=0]"
 #define GOLDEN_14 "M=1 msg=trim ts=- sev=3 fields=[]"
 #define GOLDEN_15 "M=0 msg=- ts=- sev=0 fields=[]"
 #define GOLDEN_16 "M=0 msg=- ts=- sev=0 fields=[]"
@@ -1512,8 +1519,8 @@ static void test_severity_from_fields(void)
 #define GOLDEN_18 "M=1 msg= \\x09{\"ws\" : \"leading\" , \"n\" : 1 } ts=- sev=0 fields=[ws=leading;n=1]"
 #define GOLDEN_19 "M=1 msg=outer ts=- sev=0 fields=[nested_msg={\"msg\":\"inner\"}]"
 #define GOLDEN_20 "M=1 msg=z ts=1787266800500000000 sev=2 fields=[]"
-#define GOLDEN_21 "M=1 msg={\"t\":\"2026-08-21T00:00:00Z\",\"timestamp\":\"2026-08-22T00:00:00Z\"} ts=1787356800000000000 sev=0 fields=[]"
-#define GOLDEN_22 "M=1 msg={\"ts\":\"not a time\",\"time\":\"2026-08-21T00:00:00Z\",\"ts\":\"2026-08-23T00:00:00Z\"} ts=1787270400000000000 sev=0 fields=[]"
+#define GOLDEN_21 "M=1 msg={\"t\":\"2026-08-21T00:00:00Z\",\"timestamp\":\"2026-08-22T00:00:00Z\"} ts=1787356800000000000 sev=0 fields=[t=2026-08-21T00:00:00Z]"
+#define GOLDEN_22 "M=1 msg={\"ts\":\"not a time\",\"time\":\"2026-08-21T00:00:00Z\",\"ts\":\"2026-08-23T00:00:00Z\"} ts=1787270400000000000 sev=0 fields=[ts=not a time]"
 #define GOLDEN_23 "M=0 msg=- ts=- sev=0 fields=[]"
 #define GOLDEN_24 "M=1 msg=utf8 \\xe2\\x9c\\x93 \\xc3\\xbc ts=- sev=3 fields=[]"
 #define GOLDEN_25 "M=1 msg={\"key with spaces\":\"v\",\"k\\x5cu0000ey\":\"nul\\x5cu0000here\"} ts=- sev=0 fields=[key with spaces=v;k\\x00ey=nul\\x00here]"
@@ -1648,6 +1655,251 @@ static void test_golden(void)
     buf_free(&out);
 }
 
+static void test_members_without_a_role_stay_fields(void)
+{
+    static const struct {
+        const char *line, *want;
+    } cases[] = {
+        { "{\"msg\":\"a\",\"message\":\"b\"}", "M=1 msg=a ts=- sev=0 fields=[message=b]" },
+        { "{\"message\":\"b\",\"msg\":\"a\"}", "M=1 msg=a ts=- sev=0 fields=[message=b]" },
+        { "{\"a\":1,\"message\":\"b\",\"c\":2,\"msg\":\"m\",\"d\":4}",
+          "M=1 msg=m ts=- sev=0 fields=[a=1;message=b;c=2;d=4]" },
+        { "{\"log\":\"l\",\"a\":[1, 2],\"message\":\"b\",\"c\":{\"d\": 2},\"msg\":\"m\"}",
+          "M=1 msg=m ts=- sev=0 fields=[log=l;a=[1,2];message=b;c={\"d\":2}]" },
+        { "{\"message\":\"m\",\"log\":{\"offset\":7}}", "M=1 msg=m ts=- sev=0 fields=[log={\"offset\":7}]" },
+        { "{\"message\":{\"text\":\"b\"},\"msg\":\"a\"}",
+          "M=1 msg=a ts=- sev=0 fields=[message={\"text\":\"b\"}]" },
+        { "{\"msg\":7,\"message\":\"m\"}", "M=1 msg=m ts=- sev=0 fields=[msg=7]" },
+        { "{\"msg\":\"a\",\"msg\":\"b\"}", "M=1 msg=a ts=- sev=0 fields=[msg=b]" },
+        { "{\"msg\":null,\"message\":\"m\"}", "M=1 msg=m ts=- sev=0 fields=[]" },
+        { "{\"time\":\"yesterday\",\"msg\":\"m\"}", "M=1 msg=m ts=- sev=0 fields=[time=yesterday]" },
+        { "{\"time\":\"yesterday\",\"ts\":1700000000,\"msg\":\"m\"}",
+          "M=1 msg=m ts=1700000000000000000 sev=0 fields=[time=yesterday]" },
+        { "{\"t\":0.25,\"timestamp\":1700000001,\"x\":1,\"time\":1700000000,\"msg\":\"m\"}",
+          "M=1 msg=m ts=1700000000000000000 sev=0 fields=[t=0.25;timestamp=1700000001;x=1]" },
+        { "{\"level\":\"audit-9\",\"msg\":\"m\"}", "M=1 msg=m ts=- sev=0 fields=[level=audit-9]" },
+        { "{\"level\":\"x\",\"severity\":\"error\",\"msg\":\"m\"}", "M=1 msg=m ts=- sev=6 fields=[level=x]" },
+        { "{\"level\":\"info\",\"severity\":\"warn\",\"msg\":\"m\"}",
+          "M=1 msg=m ts=- sev=3 fields=[severity=warn]" },
+        { "{\"lvl\":\"debug\",\"severity\":\"warn\",\"level\":\"info\",\"msg\":\"m\"}",
+          "M=1 msg=m ts=- sev=3 fields=[lvl=debug;severity=warn]" },
+        { "{\"severity\":\"warn\",\"message\":\"b\",\"ts\":2,\"level\":\"info\",\"msg\":\"m\",\"time\":1}",
+          "M=1 msg=m ts=1000000000 sev=3 fields=[severity=warn;message=b;ts=2]" },
+    };
+    setup();
+    buf out = BUF_INIT;
+    for (size_t i = 0; i < _Countof(cases); i++) {
+        parsed_line pl;
+        CHECK(run(cases[i].line, &pl));
+        CHECK(!pl.lift_incomplete);
+        render_parsed(&pl, &out);
+        MUST_OK(buf_putc(&out, '\0'));
+        CHECK_STR(out.p, cases[i].want);
+    }
+
+    g_cfg.lift_nulls = true;
+    parsed_line pl;
+    CHECK(run("{\"msg\":null,\"message\":\"m\"}", &pl));
+    CHECK_MEM(pl.msg, pl.msg_len, "m");
+    check_field(&pl, "msg", "null");
+
+    setup();
+    g_cfg.lift_fields = false;
+    CHECK(run("{\"msg\":\"m\",\"message\":\"n\",\"level\":\"loud\"}", &pl));
+    CHECK_U64(pl.field_count, 0);
+
+    setup();
+    g_cfg.severity_keys[0] = "kind";
+    g_cfg.time_keys[0]     = "kind";
+    g_cfg.message_keys[0]  = "kind";
+    CHECK(run("{\"message\":\"m\",\"severity\":\"info\",\"kind\":\"error\",\"ts\":2}", &pl));
+    CHECK_MEM(pl.msg, pl.msg_len, "error");
+    CHECK(pl.severity == LOG_SEV_ERROR && pl.has_ts && pl.ts_ns == 2000000000);
+    check_field(&pl, "message", "m");
+    check_field(&pl, "severity", "info");
+    CHECK_U64(pl.field_count, 2);
+    setup();
+    buf_free(&out);
+}
+
+static void test_cut_values_move_with_their_fields(void)
+{
+    static const struct {
+        const char *line, *want;
+    } cases[] = {
+        { "{\"a\":\"0123456789\",\"message\":\"b\",\"c\":\"abcdefghij\",\"msg\":\"m\",\"d\":\"9876543210\"}",
+          "M=1 msg=m ts=- sev=0 fields=[a=01234...;message=b;c=abcde...;d=98765...]" },
+        { "{\"a\":1,\"message\":\"0123456789\",\"c\":\"abcdefghij\",\"d\":4,\"msg\":\"m\"}",
+          "M=1 msg=m ts=- sev=0 fields=[a=1;message=01234...;c=abcde...;d=4]" },
+        { "{\"log\":\"0123456789\",\"b\":\"abcdefghij\",\"message\":\"9876543210\",\"msg\":\"m\"}",
+          "M=1 msg=m ts=- sev=0 fields=[log=01234...;b=abcde...;message=98765...]" },
+    };
+    setup();
+    g_cfg.max_field_bytes = 8;
+    buf out = BUF_INIT;
+    for (size_t i = 0; i < _Countof(cases); i++) {
+        parsed_line pl;
+        CHECK(run(cases[i].line, &pl));
+        render_parsed(&pl, &out);
+        MUST_OK(buf_putc(&out, '\0'));
+        CHECK_STR(out.p, cases[i].want);
+    }
+    setup();
+    buf_free(&out);
+}
+
+static bool is_text(const char *s, size_t len, const char *want)
+{
+    return s && len == strlen(want) && memcmp(s, want, len) == 0;
+}
+
+static void test_no_member_is_lost(void)
+{
+    static const char *const names[] = {
+        "msg", "message", "log", "level", "severity", "lvl", "time", "ts", "timestamp",
+        "@timestamp", "t", "user", "status", "a.b",
+    };
+    static const struct {
+        const char *json, *text;
+    } values[] = {
+        { "\"w#\"", "w#" }, { "\"w# x\"", "w# x" }, { "#", "#" }, { "{\"k\":#}", "{\"k\":#}" },
+        { "\"info\"", "info" }, { "\"err\"", "err" }, { "40", "40" }, { "true", "true" },
+        { "\"2026-01-02T03:04:05.#Z\"", "2026-01-02T03:04:05.#Z" }, { "17557#", "17557#" },
+    };
+    setup();
+    parse_config_index(&g_cfg);
+    parse_layout layout = { 0 };
+    uint32_t     random = 11;
+    for (unsigned step = 0; step < 40000; step++) {
+        random            = random * 1664525 + 1013904223;
+        uint32_t shape    = (random >> 8) % 50 * 2654435761u;
+        unsigned count    = 1 + (shape >> 5) % 9, used = 0;
+        char     line[1024], text[9][40];
+        unsigned name[9];
+        size_t   n = 0;
+        for (unsigned i = 0; i < count; i++) {
+            shape   = shape * 1664525 + 1013904223;
+            random  = random * 1664525 + 1013904223;
+            name[i] = (shape >> 9) % _Countof(names);
+            while (used >> name[i] & 1)
+                name[i] = (name[i] + 1) % _Countof(names);
+            used |= 1u << name[i];
+            char     json[40];
+            unsigned kind = (random >> 10) % 4 ? (shape >> 17) % _Countof(values)
+                                               : (random >> 17) % _Countof(values);
+            int      mark = (int)(100000 + step % 1000 * 10 + i);
+            fill_number(json, sizeof(json), values[kind].json, mark);
+            fill_number(text[i], sizeof(text[i]), values[kind].text, mark);
+            n += (size_t)snprintf(line + n, sizeof(line) - n, "%c\"%s\":%s", i ? ',' : '{',
+                                  names[name[i]], json);
+        }
+        snprintf(line + n, sizeof(line) - n, "}");
+        check_cached(&layout, line);
+        parsed_line pl;
+        CHECK(run(line, &pl));
+        CHECK(!pl.lift_incomplete);
+        unsigned levels = 0;
+        for (unsigned i = 0; i < count; i++) {
+            const char      *key   = names[name[i]];
+            const log_field *f     = field(&pl, key);
+            bool             found = f && is_text(f->val, f->val_len, text[i]);
+            log_severity     sev;
+            if (!found && pl.msg != line)
+                found = is_text(pl.msg, pl.msg_len, text[i]);
+            if (!found && is_text(pl.ts_key, pl.ts_key_len, key))
+                found = is_text(pl.ts_val, pl.ts_val_len, text[i]);
+            if (!found && log_severity_parse(text[i], strlen(text[i]), &sev) && sev == pl.severity &&
+                strchr("ls", key[0]))
+                found = !levels++;
+            test_checks++;
+            if (!found)
+                test_failf(__FILE__, __LINE__, "%s: %s is gone", line, key);
+        }
+    }
+    CHECK(layout.keys.count > 20);
+    setup();
+}
+
+static void test_layouts_with_a_second_member(void)
+{
+    static const struct {
+        const char *line;
+        bool        learned;
+    } rows[] = {
+        { "{\"msg\":\"a#\",\"message\":\"b#\",\"x\":#}", true },
+        { "{\"x\":#,\"message\":\"b#\",\"y\":\"#\",\"msg\":\"a#\",\"z\":1}", true },
+        { "{\"level\":\"info\",\"severity\":\"WARN\",\"message\":\"m#\",\"log\":{\"id\":#}}", true },
+        { "{\"t\":0.#,\"timestamp\":17557666#,\"time\":17557667#,\"msg\":\"m#\"}", true },
+        { "{\"msg\":\"a#\",\"msg\":\"b#\"}", true },
+        { "{\"time\":\"at #\",\"ts\":17557666#,\"msg\":\"m#\"}", false },
+        { "{\"level\":\"audit-#\",\"severity\":\"info\",\"msg\":\"m#\"}", false },
+        { "{\"msg\":#,\"message\":\"m#\"}", false },
+        { "{\"msg\":#,\"msg\":\"m#\"}", false },
+        { "{\"level\":\"audit-#\",\"msg\":\"m#\"}", false },
+    };
+    setup();
+    parse_config_index(&g_cfg);
+    for (size_t r = 0; r < _Countof(rows); r++) {
+        parse_layout layout = { 0 };
+        for (int i = 10; i < 99; i++) {
+            char line[160];
+            fill_number(line, sizeof(line), rows[r].line, i);
+            uint64_t id = cached_id(&layout, line);
+            CHECK(i == 10 || (id != 0) == rows[r].learned);
+        }
+        CHECK_U64(layout.keys.count, rows[r].learned);
+    }
+
+#define BOTH "{\"msg\":\"a\",\"message\":\"b\",\"x\":1}"
+    static const char *const pairs[][2] = {
+        { BOTH, "{\"msg\":7,\"message\":\"b\",\"x\":1}" },
+        { BOTH, "{\"msg\":\"a\",\"message\":{\"b\":1},\"x\":1}" },
+        { BOTH, "{\"msg\":\"a\",\"other\":\"b\",\"x\":1}" },
+        { BOTH, "{\"msg\":\"a\",\"message\":\"b\",\"log\":\"c\"}" },
+        { BOTH, "{\"text\":\"a\",\"message\":\"b\",\"x\":1}" },
+        { BOTH, "{\"msg\":\"a\",\"message\":\"b\",\"y\":1}" },
+        { BOTH, "{\"msg\":\"a\",\"message\":null,\"x\":1}" },
+        { "{\"msg\":7,\"msg\":\"b\",\"x\":1}", "{\"msg\":\"a\",\"msg\":\"b\",\"x\":1}" },
+        { "{\"level\":\"x\",\"level\":\"info\"}", "{\"level\":\"error\",\"level\":\"info\"}" },
+        { "{\"ts\":\"at\",\"ts\":1755766801,\"x\":1}", "{\"ts\":1755766802,\"ts\":1755766801,\"x\":1}" },
+    };
+#undef BOTH
+    for (size_t i = 0; i < _Countof(pairs); i++) {
+        parse_layout layout = { 0 };
+        for (unsigned again = 0; again < 80; again++) {
+            check_cached(&layout, pairs[i][0]);
+            check_cached(&layout, pairs[i][1]);
+        }
+    }
+    setup();
+}
+
+static void test_layouts_with_a_repeated_name(void)
+{
+    static const char *const names[]  = { "msg", "message", "level", "lvl", "ts", "x" };
+    static const char *const values[] = { "\"w#\"", "#", "\"info\"", "\"error\"", "17557#", "null" };
+    setup();
+    parse_config_index(&g_cfg);
+    uint32_t random = 3;
+    for (unsigned shape = 0; shape < 1296; shape++) {
+        parse_layout layout = { 0 };
+        for (int i = 10000; i < 10040; i++) {
+            char   line[200];
+            size_t n = 0;
+            for (unsigned k = 0, name = shape; k < 4; k++, name /= 6) {
+                char value[20];
+                random = random * 1664525 + 1013904223;
+                fill_number(value, sizeof(value), values[(random >> 8) % _Countof(values)], i);
+                n += (size_t)snprintf(line + n, sizeof(line) - n, "%c\"%s\":%s", k ? ',' : '{',
+                                      names[name % _Countof(names)], value);
+            }
+            snprintf(line + n, sizeof(line) - n, "}");
+            check_cached(&layout, line);
+        }
+    }
+    setup();
+}
+
 static void test_empty_candidate_matches_nothing(void)
 {
     static const char *const keys[] = { "", "level" };
@@ -1771,6 +2023,11 @@ void suite_parse(void)
     test_run("parse/long-values-in-repeated-lines", test_long_values_in_repeated_lines);
     test_run("parse/more-members-than-columns", test_more_members_than_columns);
     test_run("parse/golden", test_golden);
+    test_run("parse/members-without-a-role-stay-fields", test_members_without_a_role_stay_fields);
+    test_run("parse/cut-values-move-with-their-fields", test_cut_values_move_with_their_fields);
+    test_run("parse/no-member-is-lost", test_no_member_is_lost);
+    test_run("parse/layouts-with-a-second-member", test_layouts_with_a_second_member);
+    test_run("parse/layouts-with-a-repeated-name", test_layouts_with_a_repeated_name);
     test_run("parse/key-candidates-by-prefix", test_key_candidates_by_prefix);
     test_run("parse/empty-candidate-matches-nothing", test_empty_candidate_matches_nothing);
     test_run("parse/role-slots-that-overflow", test_role_slots_that_overflow);

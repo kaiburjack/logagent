@@ -216,48 +216,6 @@ static constexpr uint8_t LAYOUT_SPARE_LINES = 6;
 static constexpr uint8_t POSITIONS_RUN = 16;
 static constexpr uint8_t UNKNOWN_LINES = 16;
 
-typedef struct {
-    const char *msg;
-    size_t      msg_len;
-    uint32_t    msg_rank, ts_rank, sev_rank;
-    uint32_t    members;
-} role_state;
-
-[[gnu::noinline]] static void take_role(role_state *rs, parsed_line *out, const char *key,
-                                        size_t key_len, const json_scalar *v, uint32_t mr,
-                                        uint32_t tr, uint32_t sr)
-{
-    if (mr < rs->msg_rank && v->kind == JSON_STRING) {
-        rs->msg      = v->s;
-        rs->msg_len  = v->len;
-        rs->msg_rank = mr;
-    }
-
-    if (tr < rs->ts_rank) {
-        uint64_t ns;
-        uint8_t  digits;
-        if (ts_from_scalar(v, &ns, &digits) && ns != 0) {
-            rs->ts_rank     = tr;
-            out->ts_ns      = ns;
-            out->ts_digits  = digits;
-            out->has_ts     = true;
-            out->ts_key     = key;
-            out->ts_key_len = (uint32_t)key_len;
-            out->ts_val     = v->s;
-            out->ts_val_len = (uint32_t)v->len;
-        }
-    }
-
-    if (sr < rs->sev_rank) {
-        log_severity sev;
-        if (sev_from_scalar(v, &sev)) {
-            rs->sev_rank  = sr;
-            out->severity = sev;
-        }
-    }
-    rs->members++;
-}
-
 [[gnu::noinline]] static bool render_value(buf *rendered, const json_scalar *v, size_t cap,
                                            parsed_line *out, log_field *f, copied_ref *ref)
 {
@@ -287,6 +245,160 @@ typedef struct {
     ref->off   = off;
     f->val     = nullptr;
     f->val_len = (uint32_t)n;
+    return true;
+}
+
+typedef struct {
+    parsed_line *out;
+    buf         *rendered;
+    size_t       cap;
+    uint32_t     max, ref_count;
+    bool         on, nulls;
+    copied_ref   refs[PARSE_MAX_FIELDS];
+} lift_state;
+
+[[gnu::always_inline]] static inline void lift_member(lift_state *ls, const json_scan_member *m,
+                                                      uint64_t bit)
+{
+    if (!ls->on)
+        return;
+    parsed_line       *out  = ls->out;
+    const json_scalar *v    = &m->val;
+    bool               null = v->kind == JSON_NULL && !ls->nulls;
+    if (out->field_count >= ls->max || m->key_len == 0 || m->key_len > PARSE_MAX_KEY_BYTES) {
+        out->lift_incomplete |= !null;
+        return;
+    }
+    if (null)
+        return;
+
+    if (parsed_line_has_key(out, m->key, m->key_len, bit)) {
+        out->lift_incomplete = true;
+        return;
+    }
+    out->key_bloom |= bit;
+
+    log_field *f = &out->fields[out->field_count];
+    f->key       = m->key;
+    f->key_len   = (uint32_t)m->key_len;
+    if (v->s && v->len <= ls->cap) {
+        f->val     = v->s;
+        f->val_len = (uint32_t)v->len;
+    } else if (render_value(ls->rendered, v, ls->cap, out, f, &ls->refs[ls->ref_count])) {
+        ls->ref_count++;
+    } else {
+        ls->on               = false;
+        out->lift_incomplete = true;
+        return;
+    }
+    out->field_count++;
+}
+
+[[gnu::noinline]] static void lift_left_over(lift_state *ls, const json_scan_member *m)
+{
+    lift_member(ls, m, key_bloom_bit(m->key, m->key_len));
+}
+
+enum { ROLES = PARSE_ROLE_SEVERITY + 1 };
+
+typedef struct {
+    uint32_t         rank[ROLES], unfit[ROLES];
+    uint32_t         at[ROLES], turn[ROLES];
+    uint32_t         turns;
+    json_scan_member held[ROLES];
+} role_state;
+
+static bool fill_role(parsed_line *out, unsigned role, const json_scan_member *m)
+{
+    const json_scalar *v = &m->val;
+    if (role == PARSE_ROLE_MESSAGE)
+        return v->kind == JSON_STRING;
+    if (role == PARSE_ROLE_SEVERITY) {
+        log_severity sev;
+        if (!sev_from_scalar(v, &sev))
+            return false;
+        out->severity = sev;
+        return true;
+    }
+
+    uint64_t ns;
+    uint8_t  digits;
+    if (!ts_from_scalar(v, &ns, &digits) || ns == 0)
+        return false;
+    out->ts_ns      = ns;
+    out->ts_digits  = digits;
+    out->has_ts     = true;
+    out->ts_key     = m->key;
+    out->ts_key_len = (uint32_t)m->key_len;
+    out->ts_val     = v->s;
+    out->ts_val_len = (uint32_t)v->len;
+    return true;
+}
+
+[[gnu::noinline]] static void lift_replaced(role_state *rs, lift_state *ls, unsigned role)
+{
+    const json_scan_member *m = &rs->held[role];
+    for (unsigned r = PARSE_ROLE_MESSAGE; r < ROLES; r++)
+        if (r != role && rs->rank[r] != UINT32_MAX && rs->held[r].key == m->key)
+            return;
+
+    log_field *fields = ls->out->fields;
+    uint32_t   at = rs->at[role], last = ls->out->field_count;
+    lift_left_over(ls, m);
+    if (ls->out->field_count == last)
+        return;
+    log_field f = fields[last];
+    memmove(&fields[at + 1], &fields[at], (last - at) * sizeof(f));
+    fields[at] = f;
+    for (uint32_t i = 0; i < ls->ref_count; i++) {
+        uint32_t *field = &ls->refs[i].field;
+        *field          = *field == last ? at : *field + (*field >= at);
+    }
+    for (unsigned r = PARSE_ROLE_MESSAGE; r < ROLES; r++)
+        rs->at[r] += rs->rank[r] != UINT32_MAX && rs->turn[r] > rs->turn[role];
+}
+
+[[gnu::noinline]] static void take_role(role_state *rs, lift_state *ls, const json_scan_member *m,
+                                        const uint32_t rank[static ROLES])
+{
+    bool taken = false;
+    rs->turns++;
+    for (unsigned role = PARSE_ROLE_MESSAGE; role < ROLES; role++) {
+        if (rank[role] >= rs->rank[role])
+            continue;
+        if (!fill_role(ls->out, role, m)) {
+            if (rank[role] < rs->unfit[role])
+                rs->unfit[role] = rank[role];
+            continue;
+        }
+        if (rs->rank[role] != UINT32_MAX)
+            lift_replaced(rs, ls, role);
+        rs->rank[role] = rank[role];
+        rs->held[role] = *m;
+        rs->at[role]   = ls->out->field_count;
+        rs->turn[role] = rs->turns;
+        taken          = true;
+    }
+    if (!taken)
+        lift_left_over(ls, m);
+}
+
+static bool columns_with_roles(const role_state *rs, const json_scan_member *batch, uint32_t n,
+                               bool nulls, uint64_t *roles)
+{
+    *roles = 0;
+    for (unsigned role = PARSE_ROLE_MESSAGE; role < ROLES; role++) {
+        if (rs->rank[role] == UINT32_MAX && rs->unfit[role] == UINT32_MAX)
+            continue;
+        if (rs->unfit[role] <= rs->rank[role])
+            return false;
+        uint32_t column = 0;
+        for (uint32_t i = 0; i < n && batch[i].key != rs->held[role].key; i++)
+            column += batch[i].val.kind != JSON_NULL || nulls;
+        if (*roles >> 2 * column & 3)
+            return false;
+        *roles |= (uint64_t)role << 2 * column;
+    }
     return true;
 }
 
@@ -328,8 +440,13 @@ void parse_note_severity(severity_range *range, const char *key, size_t len)
     }
 }
 
+static unsigned column_role_at(const known_layout *layout, uint32_t column)
+{
+    return (unsigned)(layout->roles >> 2 * column) & 3u;
+}
+
 static bool draft_layout(const json_parse_config *cfg, arena *scratch, const char *line, size_t len,
-                         json_key_draft *draft, known_layout *layout)
+                         uint64_t roles, json_key_draft *draft, known_layout *layout)
 {
     json_scan sc;
     if (!json_scan_begin(&sc, scratch, line, len))
@@ -338,15 +455,14 @@ static bool draft_layout(const json_parse_config *cfg, arena *scratch, const cha
     size_t   from = sc.i - 1;
     uint64_t seen = 0;
     layout->plain = true;
+    layout->roles = roles;
     for (;;) {
         json_scan_member m;
         uint32_t         n;
-        uint8_t          role = PARSE_ROLE_FIELD;
         int              more = json_scan_batch(&sc, &m, 1, &n);
         if (!n)
             return more == 0 && json_draft_end(draft, line + from, len - from);
-        if (more < 0 || !m.val.s || m.key < line || m.key >= line + len ||
-            (m.key_len && !column_role(cfg, &m, &role)))
+        if (more < 0 || !m.val.s || m.key < line || m.key >= line + len)
             return false;
         size_t at = (size_t)(m.key - line) + m.key_len + 1;
         while (line[at] != ':')
@@ -358,12 +474,10 @@ static bool draft_layout(const json_parse_config *cfg, arena *scratch, const cha
             draft->skips_null = true;
             continue;
         }
-        if (!m.key_len)
+        if (!m.key_len ||
+            !json_draft_column(draft, line + from, at - from, (size_t)(m.key - line) - from, m.key_len))
             return false;
-        layout->roles |= (uint64_t)role << 2 * draft->count;
-        if (!json_draft_column(draft, line + from, at - from, (size_t)(m.key - line) - from, m.key_len))
-            return false;
-        if (role == PARSE_ROLE_FIELD) {
+        if (column_role_at(layout, draft->count - 1u) == PARSE_ROLE_FIELD) {
             layout->plain &= record_name_is_plain(m.key, m.key_len);
             parse_note_severity(&layout->infer, m.key, m.key_len);
             seen |= key_bloom_bit(m.key, m.key_len);
@@ -394,7 +508,8 @@ static void forget_layout(parse_layout *layouts, unsigned slot)
 }
 
 [[gnu::noinline]] static void remember_layout(parse_layout *layouts, const json_parse_config *cfg,
-                                              arena *scratch, const char *line, size_t len)
+                                              arena *scratch, const char *line, size_t len,
+                                              uint64_t roles)
 {
     if (layouts->wait) {
         layouts->wait--;
@@ -406,7 +521,7 @@ static void forget_layout(parse_layout *layouts, unsigned slot)
     draft.count      = 0;
     draft.skips_null = false;
     known_layout next = { 0 };
-    if (!draft_layout(cfg, scratch, line, len, &draft, &next))
+    if (!draft_layout(cfg, scratch, line, len, roles, &draft, &next))
         return;
 
     int slot = json_keys_put(&layouts->keys, &draft);
@@ -447,11 +562,6 @@ static void note_layout(parse_layout *layouts, uint8_t slot)
     layouts->last             = slot;
     layouts->run              = 0;
     layouts->known[slot].used = ++layouts->clock;
-}
-
-static unsigned column_role_at(const known_layout *layout, uint32_t column)
-{
-    return (unsigned)(layout->roles >> 2 * column) & 3u;
 }
 
 [[gnu::noinline]] static bool check_remaining_keys(const known_layout *layout, const char *column,
@@ -718,13 +828,19 @@ bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *c
         return false;
     sc.nested_as_text = true;
 
-    role_state rs = { .msg_rank = UINT32_MAX, .ts_rank = UINT32_MAX, .sev_rank = UINT32_MAX };
+    role_state rs;
+    rs.turns = 0;
+    for (unsigned role = 0; role < ROLES; role++)
+        rs.rank[role] = rs.unfit[role] = UINT32_MAX;
 
-    bool       lifting = cfg->lift_fields && cfg->max_fields != 0;
-    uint32_t   max     = cfg->max_fields < PARSE_MAX_FIELDS ? cfg->max_fields : PARSE_MAX_FIELDS;
-    size_t     cap     = cfg->max_field_bytes ? cfg->max_field_bytes : 1024;
-    copied_ref refs[PARSE_MAX_FIELDS];
-    uint32_t   ref_count = 0;
+    lift_state ls;
+    ls.out       = out;
+    ls.rendered  = rendered;
+    ls.cap       = cfg->max_field_bytes ? cfg->max_field_bytes : 1024;
+    ls.max       = cfg->max_fields < PARSE_MAX_FIELDS ? cfg->max_fields : PARSE_MAX_FIELDS;
+    ls.ref_count = 0;
+    ls.on        = cfg->lift_fields && cfg->max_fields != 0;
+    ls.nulls     = cfg->lift_nulls;
 
     bool     walk  = !cfg->indexed;
     uint32_t mmask = cfg->message_first, tmask = cfg->time_first, smask = cfg->severity_first;
@@ -734,12 +850,12 @@ bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *c
         smask = first_bytes(cfg->severity_keys, cfg->severity_key_count);
     }
 
-    if (!lifting || walk)
+    if (!ls.on || walk)
         layouts = nullptr;
     json_scan_member batch[SCAN_BATCH];
+    uint32_t         n     = 0;
     bool             learn = false;
     for (int more = 1; more > 0;) {
-        uint32_t   n;
         json_known known = { .nulls = cfg->lift_nulls };
         if (layouts) {
             known.slot   = layouts->start;
@@ -764,9 +880,9 @@ bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *c
             if (learn)
                 note_unknown(layouts);
             if (same && layouts->known[set].infer.count <= cfg->max_fields &&
-                apply_layout(layouts, set, batch, n, cfg, cap, out, known.matched)) {
+                apply_layout(layouts, set, batch, n, cfg, ls.cap, out, known.matched)) {
                 if (learn) {
-                    remember_layout(layouts, cfg, scratch, line, len);
+                    remember_layout(layouts, cfg, scratch, line, len, layouts->known[set].roles);
                 } else {
                     note_layout(layouts, set);
                     if (pos->id != layouts->known[set].id && layouts->run == POSITIONS_RUN)
@@ -784,9 +900,8 @@ bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *c
             parsed_line_reset(out);
         }
         for (uint32_t b = 0; b < n; b++) {
-            const char        *key     = batch[b].key;
-            size_t             key_len = batch[b].key_len;
-            const json_scalar *v       = &batch[b].val;
+            const char *key     = batch[b].key;
+            size_t      key_len = batch[b].key_len;
 
             uint64_t bit = 0;
             if (key_len) {
@@ -794,82 +909,47 @@ bool parse_line_cached(arena *scratch, buf *rendered, const json_parse_config *c
                 const parse_role_slot *slot = &cfg->role_slot[__builtin_ctzll(bit)];
                 bool                   slow = walk || slot->count == PARSE_SLOT_WALK;
                 if (slot->count || slow) {
-                    uint32_t mr = UINT32_MAX, tr = UINT32_MAX, sr = UINT32_MAX;
+                    uint32_t rank[ROLES] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
                     if (slow) {
                         uint32_t kbit = 1u << ((uint8_t)key[0] & 31u);
                         if (mmask & kbit)
-                            mr = parse_key_rank(cfg->message_keys, cfg->message_key_count, key,
-                                                key_len);
+                            rank[PARSE_ROLE_MESSAGE] = parse_key_rank(
+                                cfg->message_keys, cfg->message_key_count, key, key_len);
                         if (tmask & kbit)
-                            tr = parse_key_rank(cfg->time_keys, cfg->time_key_count, key, key_len);
+                            rank[PARSE_ROLE_TIME] =
+                                parse_key_rank(cfg->time_keys, cfg->time_key_count, key, key_len);
                         if (smask & kbit)
-                            sr = parse_key_rank(cfg->severity_keys, cfg->severity_key_count, key,
-                                                key_len);
+                            rank[PARSE_ROLE_SEVERITY] = parse_key_rank(
+                                cfg->severity_keys, cfg->severity_key_count, key, key_len);
                     } else {
-                        for (uint8_t r = 0; r < slot->count; r++) {
-                            if (slot->len[r] != key_len || !mem_eq(slot->name[r], key, key_len))
-                                continue;
-                            if (slot->role[r] == PARSE_ROLE_MESSAGE)
-                                mr = slot->rank[r];
-                            else if (slot->role[r] == PARSE_ROLE_TIME)
-                                tr = slot->rank[r];
-                            else
-                                sr = slot->rank[r];
-                        }
+                        for (uint8_t r = 0; r < slot->count; r++)
+                            if (slot->len[r] == key_len && mem_eq(slot->name[r], key, key_len))
+                                rank[slot->role[r]] = slot->rank[r];
                     }
-                    if ((mr & tr & sr) != UINT32_MAX) {
-                        take_role(&rs, out, key, key_len, v, mr, tr, sr);
+                    if ((rank[PARSE_ROLE_MESSAGE] & rank[PARSE_ROLE_TIME] &
+                         rank[PARSE_ROLE_SEVERITY]) != UINT32_MAX) {
+                        take_role(&rs, &ls, &batch[b], rank);
                         continue;
                     }
                 }
             }
-
-            if (!lifting)
-                continue;
-            bool null = v->kind == JSON_NULL;
-            if (out->field_count >= max || key_len == 0 || key_len > PARSE_MAX_KEY_BYTES) {
-                out->lift_incomplete |= !(null && !cfg->lift_nulls);
-                continue;
-            }
-            if (null && !cfg->lift_nulls)
-                continue;
-
-            if (parsed_line_has_key(out, key, key_len, bit)) {
-                out->lift_incomplete = true;
-                continue;
-            }
-            out->key_bloom |= bit;
-
-            log_field *f = &out->fields[out->field_count];
-            f->key       = key;
-            f->key_len   = (uint32_t)key_len;
-            if (v->s && v->len <= cap) {
-                f->val     = v->s;
-                f->val_len = (uint32_t)v->len;
-            } else if (render_value(rendered, v, cap, out, f, &refs[ref_count])) {
-                ref_count++;
-            } else {
-                lifting              = false;
-                out->lift_incomplete = true;
-                continue;
-            }
-            out->field_count++;
+            lift_member(&ls, &batch[b], bit);
         }
     }
 
-    out->lift_incomplete |= rs.members > (uint32_t)(rs.msg_rank != UINT32_MAX) +
-                                             (uint32_t)(rs.ts_rank != UINT32_MAX) +
-                                             (uint32_t)(rs.sev_rank != UINT32_MAX);
+    const json_scalar *msg = &rs.held[PARSE_ROLE_MESSAGE].val;
+    bool               own = rs.rank[PARSE_ROLE_MESSAGE] != UINT32_MAX;
+    out->matched           = true;
+    out->msg               = own ? msg->s : line;
+    out->msg_len           = own ? msg->len : len;
 
-    out->matched = true;
-    out->msg     = rs.msg ? rs.msg : line;
-    out->msg_len = rs.msg ? rs.msg_len : len;
+    for (uint32_t i = 0; i < ls.ref_count; i++)
+        out->fields[ls.refs[i].field].val = rendered->p + ls.refs[i].off;
 
-    for (uint32_t i = 0; i < ref_count; i++)
-        out->fields[refs[i].field].val = rendered->p + refs[i].off;
-
-    if (learn && !out->lift_incomplete && !ref_count)
-        remember_layout(layouts, cfg, scratch, line, len);
+    uint64_t roles;
+    if (learn && !out->lift_incomplete && !ls.ref_count &&
+        columns_with_roles(&rs, batch, n, cfg->lift_nulls, &roles))
+        remember_layout(layouts, cfg, scratch, line, len, roles);
 
     return true;
 }

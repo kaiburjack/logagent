@@ -2519,54 +2519,6 @@ static bool bind_edit_rule(binder *b, yaml_node *item, const char *path, edit_ru
     return true;
 }
 
-static bool edit_makes(const edit_table *t, const char *key, size_t len)
-{
-    for (uint32_t i = 0; i < t->count; i++)
-        for (uint16_t k = 0; k < t->rules[i].act_count; k++) {
-            const cond_insn *s = &t->rules[i].acts[k];
-            if (s->op == EDIT_SET && s->n == len && memcmp(s->key, key, len) == 0)
-                return true;
-            const edit_text *to = s->op == EDIT_RENAME ? s->arg : nullptr;
-            if (to && to->len == len && memcmp(to->s, key, len) == 0)
-                return true;
-        }
-    return false;
-}
-
-static bool edit_names_are_fields(binder *b, const yaml_node *n, const edit_table *t)
-{
-    const json_parse_config *jc = &b->c->json;
-    const struct {
-        const char *const *keys;
-        uint32_t           count;
-        const char        *list, *what;
-    } ROLES[] = {
-        { jc->severity_keys, jc->severity_key_count, "severity_keys", "severity" },
-        { jc->time_keys, jc->time_key_count, "time_keys", "time" },
-        { jc->message_keys, jc->message_key_count, "message_keys", "message" },
-    };
-    for (uint32_t i = 0; i < t->count; i++)
-        for (uint16_t k = 0; k < t->rules[i].act_count; k++) {
-            const cond_insn *s = &t->rules[i].acts[k];
-            if (s->op != EDIT_REMOVE && s->op != EDIT_RENAME)
-                continue;
-            for (size_t role = 0; role < _Countof(ROLES); role++)
-                for (uint32_t j = 0; j < ROLES[role].count; j++) {
-                    const char *key = ROLES[role].keys[j];
-                    if (strlen(key) != s->n || memcmp(key, s->key, s->n) != 0 ||
-                        edit_makes(t, key, s->n))
-                        continue;
-                    berr(b, n->u.seq.items[i]->line,
-                         "edit[%u] %s \"%s\", which is one of parse.json.%s: the parser "
-                         "takes it as the record's %s and it is never a field",
-                         i, s->op == EDIT_REMOVE ? "removes" : "renames", key,
-                         ROLES[role].list, ROLES[role].what);
-                    return false;
-                }
-        }
-    return true;
-}
-
 static bool bind_edit(binder *b, yaml_node *root)
 {
     yaml_node *n = yaml_map_get(root, "edit");
@@ -2595,8 +2547,6 @@ static bool bind_edit(binder *b, yaml_node *root)
     }
     t->count = n->u.seq.count;
     edit_table_ready(t);
-    if (!edit_names_are_fields(b, n, t))
-        return false;
 
     if (b->c->json.max_fields + t->adds > PARSE_MAX_FIELDS) {
         berr(b, n->line,

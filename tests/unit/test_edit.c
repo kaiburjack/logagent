@@ -824,19 +824,23 @@ static void test_action_storage(void)
     CHECK(full->acts[EDIT_MAX_ACTS - 1].op == EDIT_SEVERITY);
 }
 
+static void test_members_without_a_role_can_be_edited(void)
+{
+    must_load("edit:\n"
+              "  - remove: [severity, ts]\n"
+              "    rename: { message: detail, lvl: rank }\n");
+    fake_pods pods = { .known = true, .ns_known = true };
+    rec       r    = saying("first");
+    put(&r, "severity", "warn");
+    put(&r, "message", "second");
+    put(&r, "ts", "2");
+    put(&r, "lvl", "loud");
+    apply(&r, &pods);
+    CHECK_STR(shown(&r), "detail=second rank=loud");
+}
+
 static void test_rules_that_cannot_do_what_they_say(void)
 {
-    refused("edit:\n  - rename: { lvl: level }\n", "parse.json.severity_keys");
-    refused("edit:\n  - remove: [severity]\n", "parse.json.severity_keys");
-    refused("edit:\n  - remove: [ts]\n", "parse.json.time_keys");
-    refused("edit:\n  - remove: [a, msg]\n", "parse.json.message_keys");
-    refused("parse:\n  json:\n    severity_keys: [sev]\nedit:\n  - remove: [sev]\n",
-            "parse.json.severity_keys");
-    CHECK(load("edit:\n  - set: { level: high }\n  - remove: [level]\n"));
-    CHECK(load("edit:\n  - rename: { sev: level }\n  - rename: { level: lev }\n"));
-    CHECK(load("edit:\n  - remove: [\"l*\"]\n"));
-    CHECK(load("parse:\n  json:\n    severity_keys: [sev]\nedit:\n  - rename: { lvl: rank }\n"));
-
     char text[1024], long_name[PARSE_MAX_KEY_BYTES + 2];
     memset(long_name, 'k', sizeof(long_name) - 1);
     long_name[sizeof(long_name) - 1] = '\0';
@@ -3439,6 +3443,7 @@ void suite_edit(void)
     test_run("edit/a-severity-is-no-fields", test_a_severity_is_no_fields);
     test_run("edit/a-severity-set-first-keeps-the-first-field-alone",
              test_a_severity_set_first_keeps_the_first_field_alone);
+    test_run("edit/members-without-a-role-can-be-edited", test_members_without_a_role_can_be_edited);
     test_run("edit/rules-that-cannot-do-what-they-say", test_rules_that_cannot_do_what_they_say);
     test_run("edit/a-set-always-finds-room", test_a_set_always_finds_room);
     test_run("edit/needs-the-pods", test_needs_the_pods);

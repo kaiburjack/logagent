@@ -443,6 +443,13 @@ static void append_detail(arena *scratch, parsed_line *out, const char *line, si
     out->msg_len += n;
 }
 
+[[gnu::noinline]] static void lift_replaced(arena *scratch, parsed_line *out,
+                                            const json_parse_config *cfg, token key, token val)
+{
+    add_field_bit(scratch, out, cfg, key.s, key.len, record_name_is_plain(key.s, key.len), val.s,
+                  val.len, key_bloom_bit(key.s, key.len));
+}
+
 // Specialize the same streaming role assignment for both the native scanner
 // and maps already decoded by a pattern. No second scan or pair array.
 [[gnu::always_inline]] static inline bool project_pairs(
@@ -454,6 +461,8 @@ static void append_detail(arena *scratch, parsed_line *out, const char *line, si
 
     const char *msg     = nullptr;
     size_t      msg_len = 0;
+    token    msg_key  = { 0 };
+    token    sev_key  = { 0 }, sev_val = { 0 };
     uint32_t ts_rank  = UINT32_MAX;
     uint32_t sev_rank = UINT32_MAX;
     uint32_t msg_rank = UINT32_MAX;
@@ -498,7 +507,9 @@ static void append_detail(arena *scratch, parsed_line *out, const char *line, si
             uint64_t ns;
             uint8_t  digits;
             if (parse_ts_from_text(v.s, v.len, &ns, &digits) && ns != 0) {
-                out->lift_incomplete |= ts_rank != UINT32_MAX;
+                if (ts_rank != UINT32_MAX)
+                    lift_replaced(scratch, out, cfg, (token){ out->ts_key, out->ts_key_len },
+                                  (token){ out->ts_val, out->ts_val_len });
                 ts_rank         = tr;
                 out->ts_ns      = ns;
                 out->ts_digits  = digits;
@@ -514,16 +525,21 @@ static void append_detail(arena *scratch, parsed_line *out, const char *line, si
         if (sr < sev_rank) {
             log_severity sev;
             if (log_severity_parse(v.s, v.len, &sev)) {
-                out->lift_incomplete |= sev_rank != UINT32_MAX;
+                if (sev_rank != UINT32_MAX)
+                    lift_replaced(scratch, out, cfg, sev_key, sev_val);
                 sev_rank      = sr;
+                sev_key       = k;
+                sev_val       = v;
                 out->severity = sev;
                 continue;
             }
         }
         uint32_t mr = parse_key_rank(cfg->message_keys, cfg->message_key_count, k.s, k.len);
         if (mr < msg_rank) {
-            out->lift_incomplete |= msg_rank != UINT32_MAX;
+            if (msg_rank != UINT32_MAX)
+                lift_replaced(scratch, out, cfg, msg_key, (token){ msg, msg_len });
             msg_rank = mr;
+            msg_key  = k;
             msg      = v.s;
             msg_len  = v.len;
             continue;

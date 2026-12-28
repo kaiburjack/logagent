@@ -175,22 +175,26 @@ static void test_no_word_is_lost(void)
     static const char *const pieces[] = {
         "w#", "\"w#\"", "\"w# and w#\"", "w#:", "(w#)", "k#=v#", "k#=v#", "k#=\"v# x\"", "k#=\"v#\"w#",
         "\"k#\"=\"v#\"", "\"k#\"=v#", "k#={\"a\":\"v# b\"}", "k#=", "=w#", "-.=w#", "\"w#", ",", "-",
-        "level=warn", "msg=w#", "msg=\"w# x\"", "\"msg\"=\"w#\"",
+    };
+    static const char *const once[] = {
+        "level=warn ", "severity=err ", "lvl=w#", "msg=w#", "\"msg\"=\"w#\"", "message=\"w# x\"",
+        "log=w#", "time=w#", "timestamp=2026-01-02T03:04:05.#Z", "ts=175576#", "t=175577#",
     };
     static const char *const spaces[] = { " ", " ", " ", "  ", "\t", "" };
     uint32_t random = 7;
     for (unsigned step = 0; step < 40000; step++) {
         char     line[512];
-        unsigned first = 7001, next = first, format = step % _Countof(formats);
+        unsigned first = 7001, next = first, format = step % _Countof(formats), used = 0;
         size_t   n     = (size_t)snprintf(line, sizeof(line), "%s", formats[format].head);
-        bool     named = false;
         random         = random * 1664525 + 1013904223;
         for (unsigned i = 0, count = 1 + (random >> 8) % 7; i < count; i++) {
             random            = random * 1664525 + 1013904223;
-            const char *piece = pieces[(random >> 8) % _Countof(pieces)];
-            if (strstr(piece, "msg") && named)
+            unsigned    which = (random >> 8) % (_Countof(pieces) + _Countof(once));
+            const char *piece = which < _Countof(pieces) ? pieces[which] : once[which - _Countof(pieces)];
+            if (which >= _Countof(pieces) && used >> (which - _Countof(pieces)) & 1)
                 continue;
-            named |= strstr(piece, "msg") != nullptr;
+            if (which >= _Countof(pieces))
+                used |= 1u << (which - _Countof(pieces));
             for (const char *c = piece; *c; c++)
                 n += (size_t)(*c == '#' ? snprintf(line + n, sizeof(line) - n, "%u", next++)
                                         : snprintf(line + n, sizeof(line) - n, "%c", *c));
@@ -202,7 +206,8 @@ static void test_no_word_is_lost(void)
         for (unsigned word = first; word < next; word++) {
             char text[8];
             snprintf(text, sizeof(text), "%u", word);
-            bool found = holds(pl.msg, pl.msg_len, text, 4);
+            bool found = holds(pl.msg, pl.msg_len, text, 4) ||
+                         (pl.ts_val && holds(pl.ts_val, pl.ts_val_len, text, 4));
             for (uint32_t i = 0; i < pl.field_count && !found; i++)
                 found = holds(pl.fields[i].key, pl.fields[i].key_len, text, 4) ||
                         holds(pl.fields[i].val, pl.fields[i].val_len, text, 4);
@@ -212,6 +217,63 @@ static void test_no_word_is_lost(void)
                            (int)pl.msg_len, pl.msg);
         }
     }
+}
+
+static void test_pairs_without_a_role_stay_fields(void)
+{
+    static const struct {
+        const char  *line, *msg;
+        log_severity severity;
+        uint64_t     seconds;
+        const char  *keys[4], *vals[4];
+    } cases[] = {
+        { "msg=a message=b", "a", LOG_SEV_UNKNOWN, 0, { "message" }, { "b" } },
+        { "message=\"b c\" x=1 msg=a", "a", LOG_SEV_UNKNOWN, 0, { "x", "message" }, { "1", "b c" } },
+        { "log=c message=b msg=a", "a", LOG_SEV_UNKNOWN, 0, { "log", "message" }, { "c", "b" } },
+        { "msg=a msg=b", "a", LOG_SEV_UNKNOWN, 0, { "msg" }, { "b" } },
+        { "severity=warn level=info msg=a", "a", LOG_SEV_INFO, 0, { "severity" }, { "warn" } },
+        { "level=info severity=warn msg=a", "a", LOG_SEV_INFO, 0, { "severity" }, { "warn" } },
+        { "level=loud severity=warn msg=a", "a", LOG_SEV_WARN, 0, { "level" }, { "loud" } },
+        { "lvl=err severity=warn level=info msg=a", "a", LOG_SEV_INFO, 0,
+          { "lvl", "severity" }, { "err", "warn" } },
+        { "ts=1700000001 time=1700000000 msg=a", "a", LOG_SEV_UNKNOWN, 1700000000,
+          { "ts" }, { "1700000001" } },
+        { "time=1700000000 ts=1700000001 msg=a", "a", LOG_SEV_UNKNOWN, 1700000000,
+          { "ts" }, { "1700000001" } },
+        { "time=noon ts=1700000001 msg=a", "a", LOG_SEV_UNKNOWN, 1700000001, { "time" }, { "noon" } },
+        { "level=info level=warn msg=a", "a", LOG_SEV_INFO, 0, { "level" }, { "warn" } },
+        { "time=1700000000 time=1700000001 msg=a", "a", LOG_SEV_UNKNOWN, 1700000000,
+          { "time" }, { "1700000001" } },
+        { "message=b ts=1700000001 severity=warn x=1 msg=a level=info time=1700000000", "a", LOG_SEV_INFO,
+          1700000000, { "x", "message", "severity", "ts" }, { "1", "b", "warn", "1700000001" } },
+        { "severity=warn level=info x=1", nullptr, LOG_SEV_INFO, 0, { "severity", "x" }, { "warn", "1" } },
+    };
+    for (unsigned indexed = 0; indexed < 2; indexed++)
+        for (size_t i = 0; i < _Countof(cases); i++) {
+            json_parse_config cfg = limits();
+            if (indexed)
+                parse_config_index(&cfg);
+            const char *line = cases[i].line;
+            parsed_line pl   = { 0 };
+            CHECK(text_parse(TEXT_LOGFMT, scratch_arena(), &cfg, line, strlen(line), &pl));
+            CHECK(!pl.lift_incomplete && pl.severity == cases[i].severity);
+            CHECK_MEM(pl.msg, pl.msg_len, cases[i].msg ? cases[i].msg : line);
+            CHECK_U64(pl.has_ts ? pl.ts_ns / 1000000000 : 0, cases[i].seconds);
+            unsigned want = 0;
+            for (; want < _Countof(cases[i].keys) && cases[i].keys[want]; want++)
+                if (!field_is(&pl, cases[i].keys[want], cases[i].vals[want]))
+                    test_failf(__FILE__, __LINE__, "%s: %s is not %s", line, cases[i].keys[want],
+                               cases[i].vals[want]);
+            CHECK_U64(pl.field_count, want);
+        }
+
+    static const char dotted[] = "log.level=warn level=info x=1 msg=a";
+    json_parse_config cfg      = limits();
+    cfg.severity_keys[2]       = "log.level";
+    parsed_line pl             = { 0 };
+    CHECK(text_parse(TEXT_LOGFMT, scratch_arena(), &cfg, dotted, sizeof(dotted) - 1, &pl));
+    CHECK(pl.severity == LOG_SEV_INFO && field_is(&pl, "log.level", "warn"));
+    CHECK(pl.field_count == 2 && !pl.keys_plain);
 }
 
 static void test_logfmt_indexed_fields(void)
@@ -1944,9 +2006,11 @@ static void test_logfmt_says_when_the_fields_are_not_the_whole_line(void)
         { "msg=hi a=1 b=2 c=3", 2, 0, true },
         { "msg=hi a=0123456789abcdef", 0, 8, true },
         { "msg=hi a=1 a=2", 0, 0, true },
-        { "message=first msg=second a=1", 0, 0, true },
-        { "ts=2026-08-21T09:00:00Z time=2026-08-21T10:00:00Z a=1", 0, 0, true },
-        { "severity=warn level=info a=1", 0, 0, true },
+        { "message=first msg=second a=1", 0, 0, false },
+        { "ts=2026-08-21T09:00:00Z time=2026-08-21T10:00:00Z a=1", 0, 0, false },
+        { "severity=warn level=info a=1", 0, 0, false },
+        { "message=first a=1 b=2 msg=second", 2, 0, true },
+        { "message=0123456789abcdef msg=second", 0, 8, true },
     };
     for (size_t i = 0; i < _Countof(t); i++) {
         arena a;
@@ -4211,6 +4275,7 @@ void suite_text(void)
     test_run("text/logfmt", test_logfmt);
     test_run("text/text-outside-the-pairs-stays", test_text_outside_the_pairs_stays);
     test_run("text/no-word-is-lost", test_no_word_is_lost);
+    test_run("text/pairs-without-a-role-stay-fields", test_pairs_without_a_role_stay_fields);
     test_run("text/logfmt-indexed-fields", test_logfmt_indexed_fields);
     test_run("text/logfmt-role-collisions", test_logfmt_role_collisions);
     test_run("text/logfmt-probe", test_logfmt_probe);

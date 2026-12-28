@@ -138,8 +138,8 @@ preference unchanged. The default is `prefer: ordered`.
   logfmt projection consumes all three on the same map with first-only
   duplicate handling. It assigns roles in one pass, checking time, severity
   and message in that order. A higher-ranked valid key can replace an
-  earlier assignment. A repeated key that did not win a role can still be
-  lifted as a field.
+  earlier assignment. Every key that does not keep a role is lifted as a
+  field.
 
 Field counts, value lengths and field lifting use the JSON configuration
 limits. The agent marks an incomplete lift when clipping values, dropping

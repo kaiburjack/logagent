@@ -286,17 +286,19 @@ with the last layout. This limits the cost of objects whose names never repeat, 
 with an ID as the name.
 
 The message, severity and timestamp keys must match in order and the values must still qualify.
+Other candidates for these roles, such as `message` beside `msg`, are fields of the layout.
 When the first member and the number of members fit a layout, ordinary field names can still
 change. The parser checks each changed name against the configured roles, updates whether the
 names need sanitising, and rebuilds the key filter from the current names. If two names set the
 same bit, normal field selection checks for duplicates.
 
-A line that no layout describes is a candidate for a new one, unless it repeats a name, exceeds
-a limit or holds a nested value that is parsed into a tree (see below). The pipeline learns from
-every 7th such line. It waits for the 67th after a line that yields no layout, for example
-because of an escaped name, and once it has to give up the least recently used layout to make
-room. Both numbers are prime, so containers that write in turns all get their layouts. Reloading
-the configuration discards them.
+A line that no layout describes is a candidate for a new one, unless two of its fields share a
+name, it exceeds a limit, it holds a nested value that is parsed into a tree (see below), or it
+has a preferred key for the message, severity or time whose value does not qualify. The pipeline
+learns from every 7th such line. It waits for the 67th after a line that yields no layout, for
+example because of an escaped name, and once it has to give up the least recently used layout to
+make room. Both numbers are prime, so containers that write in turns all get their layouts.
+Reloading the configuration discards them.
 
 A full match with field values of at most 255 bytes gives the line a layout ID.
 The scanner records the sum and maximum of the current decoded field lengths.
