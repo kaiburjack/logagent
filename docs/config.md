@@ -3499,6 +3499,12 @@ which of the two is meant. It stays a field.
 Serilog's compact format leaves out the level of an informational event. A line that has its time in
 `@t` and no `@l` is therefore `INFO`.
 
+MongoDB writes its level as a letter in `s`: `F`, `E`, `W`, `I`, or `D1` to `D5` for debug. A line
+that also has MongoDB's `c`, `id` and `ctx` and no level of its own gets its severity from that
+letter. `s` is still a field. So is `t`, whose time is inside an object, and the record keeps the CRI
+stamp. This rule and the one for Serilog belong to the default inference, which the
+[`infer` list](format.md#detail-and-inference) of a named format replaces.
+
 PHP's Monolog counts in hundreds of its own: its `400` is an error, Cloud Logging's is a warning.
 It writes the word beside the number, in `level_name`. So if the level is a number and the object
 also has a `level_name` with a word like those above, the word gives the severity. `level_name` is

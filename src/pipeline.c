@@ -1285,6 +1285,32 @@ static bool compact_event_without_level(const parsed_line *pl)
            !parsed_line_has_key(pl, "@l", 2, key_name_bit("@l"));
 }
 
+static log_severity mongodb_level(const parsed_line *pl)
+{
+    uint64_t names = key_name_bit("s") | key_name_bit("c") | key_name_bit("id") | key_name_bit("ctx");
+    if ((pl->key_bloom & names) != names || !parsed_line_has_key(pl, "ctx", 3, names) ||
+        !parsed_line_has_key(pl, "id", 2, names) || !parsed_line_has_key(pl, "c", 1, names))
+        return LOG_SEV_UNKNOWN;
+    for (uint32_t i = 0; i < pl->field_count; i++) {
+        const log_field *f = &pl->fields[i];
+        if (f->key_len != 1 || *f->key != 's' || !f->val_len)
+            continue;
+        if (*f->val == 'D' &&
+            (f->val_len == 1 || (f->val_len == 2 && f->val[1] >= '1' && f->val[1] <= '5')))
+            return LOG_SEV_DEBUG;
+        if (f->val_len != 1)
+            break;
+        switch (*f->val) {
+        case 'F': return LOG_SEV_FATAL;
+        case 'E': return LOG_SEV_ERROR;
+        case 'W': return LOG_SEV_WARN;
+        case 'I': return LOG_SEV_INFO;
+        default: break;
+        }
+    }
+    return LOG_SEV_UNKNOWN;
+}
+
 static void infer_default(const entry *e, parsed_line *pl)
 {
     if (!e->made &&
@@ -1297,9 +1323,8 @@ static void infer_default(const entry *e, parsed_line *pl)
         pl->severity = LOG_SEV_ERROR;
     if (pl->severity != LOG_SEV_UNKNOWN)
         return;
-    if (compact_event_without_level(pl)) {
-        pl->severity = LOG_SEV_INFO;
-    } else if (pl->field_count && !e->made) {
+    pl->severity = compact_event_without_level(pl) ? LOG_SEV_INFO : mongodb_level(pl);
+    if (pl->severity == LOG_SEV_UNKNOWN && pl->field_count && !e->made) {
         uint32_t first = 0, end = pl->field_count;
         // Only a completely verified layout preserves the positions of
         // possible level and status fields. Keep their original priority.

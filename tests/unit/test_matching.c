@@ -581,6 +581,53 @@ static void test_compact_events_without_a_level(void)
     rig_down(&r);
 }
 
+static void test_levels_of_mongodb(void)
+{
+    static const struct {
+        const char  *members;
+        log_severity want;
+    } rows[] = {
+        { "\"s\":\"F\",\"c\":\"NETWORK\",\"id\":1,\"ctx\":\"main\"", LOG_SEV_FATAL },
+        { "\"s\":\"E\",\"c\":\"NETWORK\",\"id\":1,\"ctx\":\"main\"", LOG_SEV_ERROR },
+        { "\"s\":\"W\",\"c\":\"NETWORK\",\"id\":1,\"ctx\":\"main\",\"svc\":\"R\"", LOG_SEV_WARN },
+        { "\"s\":\"I\",\"c\":\"-\",\"id\":1,\"ctx\":\"main\",\"status\":503", LOG_SEV_INFO },
+        { "\"s\":\"D\",\"c\":\"NETWORK\",\"id\":1,\"ctx\":\"main\"", LOG_SEV_DEBUG },
+        { "\"s\":\"D1\",\"c\":\"NETWORK\",\"id\":1,\"ctx\":\"main\"", LOG_SEV_DEBUG },
+        { "\"s\":\"D5\",\"c\":\"NETWORK\",\"id\":1,\"ctx\":\"main\"", LOG_SEV_DEBUG },
+        { "\"s\":\"D0\",\"c\":\"NETWORK\",\"id\":1,\"ctx\":\"main\"", LOG_SEV_UNKNOWN },
+        { "\"s\":\"D6\",\"c\":\"NETWORK\",\"id\":1,\"ctx\":\"main\"", LOG_SEV_UNKNOWN },
+        { "\"s\":\"D11\",\"c\":\"NETWORK\",\"id\":1,\"ctx\":\"main\"", LOG_SEV_UNKNOWN },
+        { "\"s\":\"I2\",\"c\":\"NETWORK\",\"id\":1,\"ctx\":\"main\"", LOG_SEV_UNKNOWN },
+        { "\"s\":\"X\",\"c\":\"NETWORK\",\"id\":1,\"ctx\":\"main\"", LOG_SEV_UNKNOWN },
+        { "\"s\":\"\",\"c\":\"NETWORK\",\"id\":1,\"ctx\":\"main\"", LOG_SEV_UNKNOWN },
+        { "\"s\":\"E\",\"c\":\"NETWORK\",\"id\":1", LOG_SEV_UNKNOWN },
+        { "\"s\":\"E\",\"c\":\"NETWORK\",\"ctx\":\"main\"", LOG_SEV_UNKNOWN },
+        { "\"s\":\"E\",\"id\":1,\"ctx\":\"main\"", LOG_SEV_UNKNOWN },
+        { "\"c\":\"NETWORK\",\"id\":1,\"ctx\":\"main\"", LOG_SEV_UNKNOWN },
+        { "\"level\":\"debug\",\"s\":\"E\",\"c\":\"NETWORK\",\"id\":1,\"ctx\":\"main\"", LOG_SEV_DEBUG },
+    };
+    rig r;
+    if (!rig_up(&r, "sinks: [{name: a, type: stdout, path: /dev/null}]\n"
+                    "routes: [{match: {}, sinks: [a]}]\n", nullptr))
+        return;
+    source *src = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 64);
+    for (size_t j = 0; j < 40 * _Countof(rows); j++) {
+        char line[300];
+        snprintf(line, sizeof(line),
+                 "{\"t\":{\"$date\":\"2026-12-27T20:00:%02zu.500+00:00\"},%s,\"msg\":\"up\","
+                 "\"attr\":{\"n\":%zu}}", j % 60, rows[j / 40].members, j);
+        entry e = { .src = src, .line_count = 1, .ts_ns = 11, .msg = line, .msg_len = strlen(line) };
+        parsed_line pl;
+        (void)pipeline_preview(r.pipe, &e, &pl);
+        CHECK_MEM(pl.msg, pl.msg_len, "up");
+        CHECK_U64(pl.severity, rows[j / 40].want);
+        if (j < 40)
+            CHECK_U64(pl.field_count, 6);
+    }
+    source_release(src);
+    rig_down(&r);
+}
+
 static void test_json_severity_after_layout_change(void)
 {
     rig r;
@@ -2555,6 +2602,7 @@ void suite_matching(void)
 {
     arena_init(&g_arena, 32 * 1024);
     test_run("matching/compact-events-without-a-level", test_compact_events_without_a_level);
+    test_run("matching/levels-of-mongodb", test_levels_of_mongodb);
     test_run("matching/json-severity-after-layout-change", test_json_severity_after_layout_change);
     test_run("matching/logfmt-severity-after-layout-change", test_logfmt_severity_after_layout_change);
     test_run("matching/layouts-of-each-stream", test_layouts_of_each_stream);
