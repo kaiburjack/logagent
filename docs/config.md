@@ -2618,7 +2618,7 @@ A pair is not always written tightly, and a key is not always a bare word. These
 | `user[key]=value`, `{"user[key]":"value"}` | a form body's brackets: Rails, PHP; also as a JSON key, and as a lifted field's name |
 | `\nKEY=value`, `\t"key":"value"` | an escape's letter against the key, in serialised text |
 | `\u0026key=value` | a `\uXXXX` or `\xXX` escape before the key. Go's encoder writes `&`, `<` and `>` so, and a query string in a JSON line has its pairs behind `\u0026` |
-| `\x1b[36mkey=\x1b[0mvalue` | a terminal colour code before the key, the separator or the value: loggers colour output even when it is piped |
+| `\x1b[36mkey\x1b[0m=value` | terminal colour codes before the key, the separator or the value, with or without blanks: loggers colour output even when it is piped. In serialised text they are `\u001b[36m` |
 | `key:` and the value on the next line | a value after a line break and its indentation, or a YAML block scalar (`key: \|`) whose every line is the value. An escaped break (`\n`) with nothing indented after it is part of the value |
 | `some.long.property.name.key=value` | a name longer than a key may be, whose last segment is the key |
 

@@ -454,7 +454,8 @@ static void test_near_misses_cost_a_walk(void)
 {
     static const char *const UNITS[] = {
         "eyJ-", "AIza-", "-e", "GOOG1-", "a.b_", "\"a", "\\u0022", "\\x5C\\x22", "\\u0022token\\u0022 ",
-        "[token]\\u0022 ", "token\\u003d ", "token\\",
+        "[token]\\u0022 ", "token\\u003d ", "token\\", "token\x1b[0m ", "token\x1b[0m\x1b[1m", "token\x1b[",
+        "token\\u001b[0m ", "\x1b[0;",
     };
     static char              line[256 * 1024];
     static redact_span       spans[REDACT_MAX_SPANS];
@@ -1172,7 +1173,9 @@ static void app(char *out, size_t cap, size_t *n, const char *str)
 static size_t put_piece(char *out, size_t cap, const redact_rule *r)
 {
     static const char *const SEPS[]   = { "=", ":", " = ", " : ", "=>", "\":\"", ": ", "'='", "]=",
-                                          "\\u003d", " \\u003d ", "=\\u003e", "]\\u0022:" };
+                                          "\\u003d", " \\u003d ", "=\\u003e", "]\\u0022:",
+                                          "\x1b[0m=", ":\x1b[0m ", "\x1b[0m \x1b[1m=\x1b[0m \x1b[32m",
+                                          "\\u001b[0m=" };
     static const char *const VALUES[] = { "hunter2", "\"quoted value\"", "'single'", "\\\"esc\\\"",
                                           "Bearer abcdefghijklmnopqrstu", "Basic cm9vdDpyb290",
                                           "x", "", "[REDACTED]", "a,b;c&d", "\\u0022x\\u0022",
@@ -1195,7 +1198,8 @@ static size_t put_piece(char *out, size_t cap, const redact_rule *r)
             break;
         const char *k = r->keys[rnd(r->key_count)];
         static const char *const PRE[] = { "", "", "X-", "db_", "user.", "\"", "'", "[", "\\n",
-                                           "\\u0022", "\\x22", "\\\\u0027", "\\'" };
+                                           "\\u0022", "\\x22", "\\\\u0027", "\\'",
+                                           "\x1b[36m", "\\u001b[1m" };
         const char *pre = PRE[rnd(_Countof(PRE))];
         app(out, cap, &n, pre);
         for (size_t i = 0; k[i] && n + 1 < cap; i++) {
@@ -1488,6 +1492,67 @@ static void test_colour_codes_are_boundaries(void)
     CHECK_MASKED(&r, "\x1b[1mpassword\x1b[0m reset", "\x1b[1mpassword\x1b[0m reset", 0);
 }
 
+static void test_colour_codes_around_a_pair(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r,
+                 "\x1b[36mINFO\x1b[0m[0003] signing in   \x1b[36mpassword\x1b[0m=hunter2 "
+                 "\x1b[36muser\x1b[0m=bob",
+                 "\x1b[36mINFO\x1b[0m[0003] signing in   \x1b[36mpassword\x1b[0m=[REDACTED] "
+                 "\x1b[36muser\x1b[0m=bob",
+                 1);
+    CHECK_MASKED(&r, "\x1b[32msecret\x1b[0m: hunter2 ok", "\x1b[32msecret\x1b[0m: [REDACTED] ok", 1);
+    CHECK_MASKED(&r, "\x1b[1mpassword:\x1b[0m hunter2 ok", "\x1b[1mpassword:\x1b[0m [REDACTED] ok", 1);
+    CHECK_MASKED(&r, "\x1b[33mtoken\x1b[0m \x1b[90m=\x1b[0m \x1b[32mhunter2\x1b[0m ok",
+                 "\x1b[33mtoken\x1b[0m \x1b[90m=\x1b[0m \x1b[32m[REDACTED] ok", 1);
+    CHECK_MASKED(&r,
+                 "\x1b[34;1m\"password\"\x1b[0m\x1b[1;39m:\x1b[0m \x1b[0;32m\"hunter2\"\x1b[0m\x1b[1;39m,",
+                 "\x1b[34;1m\"password\"\x1b[0m\x1b[1;39m:\x1b[0m \x1b[0;32m\"[REDACTED]\"\x1b[0m\x1b[1;39m,",
+                 1);
+    CHECK_MASKED(&r, "{\x1b[36m'token'\x1b[0m : \x1b[32m'hunter2'\x1b[0m}",
+                 "{\x1b[36m'token'\x1b[0m : \x1b[32m'[REDACTED]'\x1b[0m}", 1);
+    CHECK_MASKED(&r, "password=hun\x1b[1;31mt=er2\x1b[0m user=bob", "password=[REDACTED] user=bob", 1);
+    CHECK_MASKED(&r, "password=hunter2,\x1b[36muser\x1b[0m=bob", "password=[REDACTED],\x1b[36muser\x1b[0m=bob", 1);
+    CHECK_MASKED(&r, "password\x1b[?25h=hunter2 \x1b[200~password=hunter2\x1b[201~",
+                 "password\x1b[?25h=[REDACTED] \x1b[200~password=[REDACTED]", 2);
+    CHECK_MASKED(&r, "\x1b[?1h\x1b=password=hunter2", "\x1b[?1h\x1b=password=[REDACTED]", 1);
+    CHECK_MASKED(&r, "password=ab\x1b[0 next", "password=[REDACTED] next", 1);
+}
+
+static void test_colour_codes_in_serialised_text(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r,
+                 "{\"log\":\"\\u001b[36mpassword\\u001b[0m=hunter2\\n\\u001b[36muser\\u001b[0m=bob\"}",
+                 "{\"log\":\"\\u001b[36mpassword\\u001b[0m=[REDACTED]\\n\\u001b[36muser\\u001b[0m=bob\"}",
+                 1);
+    CHECK_MASKED(&r, "{\"log\":\"\\u001B[36mtoken=\\u001B[0mhunter2 \\u001B[36muser=\\u001B[0mbob\"}",
+                 "{\"log\":\"\\u001B[36mtoken=\\u001B[0m[REDACTED] \\u001B[36muser=\\u001B[0mbob\"}", 1);
+    CHECK_MASKED(&r, "out='\\x1b[1msecret\\x1b[0m: \\x1b[32mhunter2'", "out='\\x1b[1msecret\\x1b[0m: \\x1b[32m[REDACTED]'",
+                 1);
+    CHECK_MASKED(&r, "{\"log\":\"\\u001b[33mAKIAIOSFODNN7EXAMPLE\\u001b[0m\"}",
+                 "{\"log\":\"\\u001b[33m[REDACTED]\\u001b[0m\"}", 1);
+    CHECK_MASKED(&r, "{\"m\":\"{\\\"msg\\\":\\\"token=hunter2\\u001b[0\\\",\\\"n\\\":1}\"}",
+                 "{\"m\":\"{\\\"msg\\\":\\\"token=[REDACTED]\\\",\\\"n\\\":1}\"}", 1);
+}
+
+static void test_colour_codes_without_a_secret(void)
+{
+    static const char *const LINES[] = {
+        "the \x1b[1mtoken\x1b[0m is \x1b[31minvalid\x1b[0m",
+        "\x1b[36mpassword\x1b[0m= \x1b[36muser\x1b[0m=bob",
+        "\x1b[36mpassword=\x1b[0m \x1b[36muser=\x1b[0mbob",
+        "\x1b[36msecret\x1b[0m \x1b[36muser\x1b[0m=bob",
+        "{\"log\":\"\\u001b[1mpassword\\u001b[0m reset, \\u001b[1mtoken\\u001b[0m kept\"}",
+        "{\"log\":\"\\u001b[36mpassword=\\u001b[0m \\u001b[36muser=\\u001b[0mbob\"}",
+        "password\x1b", "password\x1b[", "password\x1b[0", "password\x1b[0m", "password\x1b[0m=",
+        "password=\x1b[0m", "password\\u001b[0m", "password\\u001b[0", "password\\u001b",
+    };
+    redact_rule r = std_rule();
+    for (size_t i = 0; i < _Countof(LINES); i++)
+        CHECK_MASKED(&r, LINES[i], LINES[i], 0);
+}
+
 static void test_unicode_escape_before_a_key(void)
 {
     redact_rule r = std_rule();
@@ -1753,6 +1818,8 @@ static void test_value_on_the_next_line(void)
     CHECK_MASKED(&r, "{\"log\":\"password:\\nhunter2\"}", "{\"log\":\"password:[REDACTED]\"}", 1);
     CHECK_MASKED(&r, "password=\\nimda1 x", "password=[REDACTED] x", 1);
     CHECK_MASKED(&r, "password: \\r\\nhunter2", "password: [REDACTED]", 1);
+    CHECK_MASKED(&r, "{\"msg\":\"password:\\r\\n  hunter2\\r\\nuser: bob\"}",
+                 "{\"msg\":\"password:\\r\\n  [REDACTED]\\r\\nuser: bob\"}", 1);
     CHECK_MASKED(&r, "password:\rnext time", "password:\rnext time", 0);
     CHECK_MASKED(&r, "password: |\n  a\\\nuser: bob", "password: |\n  [REDACTED]\nuser: bob", 1);
     CHECK_MASKED(&r, "{\"msg\":\"password: |\\r\\n  hunter2\\r\\n  more\\r\\nuser: bob\"}",
@@ -1792,6 +1859,9 @@ void suite_redact(void)
     test_run("redact/doubled_scheme_under_a_key", test_doubled_scheme_under_a_key);
     test_run("redact/jwt_gate_strictness", test_jwt_gate_strictness);
     test_run("redact/colour_codes_are_boundaries", test_colour_codes_are_boundaries);
+    test_run("redact/colour_codes_around_a_pair", test_colour_codes_around_a_pair);
+    test_run("redact/colour_codes_in_serialised_text", test_colour_codes_in_serialised_text);
+    test_run("redact/colour_codes_without_a_secret", test_colour_codes_without_a_secret);
     test_run("redact/unicode_escape_before_a_key", test_unicode_escape_before_a_key);
     test_run("redact/signs_written_as_numbers", test_signs_written_as_numbers);
     test_run("redact/a_value_ends_at_its_own_closing_sign", test_a_value_ends_at_its_own_closing_sign);
