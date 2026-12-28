@@ -1110,6 +1110,11 @@ static void test_where_a_key_begins_and_ends(void)
     CHECK_MASKED(&r, "50%\\rAKIAIOSFODNN7EXAMPLE", "50%\\r[REDACTED]", 1);
     CHECK_MASKED(&r, "conf:password:hunter2", "conf:password:[REDACTED]", 1);
     CHECK_MASKED(&r, "x\"password\":\"hunter2\"", "x\"password\":\"[REDACTED]\"", 1);
+    CHECK_MASKED(&r, "{\"msg\":\"env:\\nDB_PASSWORD=hunter2\\nPATH=/bin\"}",
+                 "{\"msg\":\"env:\\nDB_PASSWORD=[REDACTED]\\nPATH=/bin\"}", 1);
+    CHECK_MASKED(&r, "{\"msg\":\"\\tdb.password = hunter2\\n\\tdb.user = app\"}",
+                 "{\"msg\":\"\\tdb.password = [REDACTED]\\n\\tdb.user = app\"}", 1);
+    CHECK_MASKED(&r, "\\nDB_PASSWORD=hunter2\\nPATH=/bin", "\\nDB_PASSWORD=[REDACTED]\\nPATH=/bin", 1);
     CHECK_MASKED(&r, "{'user': 'bob', 'password': 'hunter2'}",
                  "{'user': 'bob', 'password': '[REDACTED]'}", 1);
     CHECK_MASKED(&r, "x\\t\"password\":\"hunter2\"", "x\\t\"password\":\"[REDACTED]\"", 1);

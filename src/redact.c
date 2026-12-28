@@ -1577,14 +1577,11 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
     size_t klen = j - k0;
     *resume     = quoted_key ? i + 1 : gate ? gate : j;
 
-    bool letter = false;
-    if (!key_names_secret(pl, s + k0, klen)) {
-        letter = !quoted_key && k0 > 0 && s[k0 - 1] == '\\' &&
-                 (s[k0] == 'n' || s[k0] == 'r' || s[k0] == 't') &&
-                 key_names_secret(pl, s + k0 + 1, klen - 1);
-        if (!letter)
-            return false;
-    }
+    bool letter = !quoted_key && k0 > 0 && s[k0 - 1] == '\\' &&
+                  (s[k0] == 'n' || s[k0] == 'r' || s[k0] == 't') &&
+                  key_names_secret(pl, s + k0 + 1, klen - 1);
+    if (!letter && !key_names_secret(pl, s + k0, klen))
+        return false;
 
     if (quoted_key) {
         if (len - j <= esc || s[j + esc] != '"')
