@@ -1120,6 +1120,10 @@ static void test_common_profiles(void)
         { "klog", "E0203 21:49:52.058394       1 controller.go:157] \"request failed\" err=<\n"
                   "\tService unavailable\n\t{\"code\":503}\n >",
           "request failed", LOG_SEV_ERROR, false },
+        { "klog", "W0824 10:00:02.123456       1 volume.go:88] \"pvc-17\" is still attached to node a",
+          "\"pvc-17\" is still attached to node a", LOG_SEV_WARN, false },
+        { "klog", "W0824 10:00:02.123456       1 volume.go:88] \"vol-1\" mount failed: exit=32 wrong type",
+          "\"vol-1\" mount failed: exit=32 wrong type", LOG_SEV_WARN, false },
         { "logfmt", "level=info msg=ready id=4", "ready", LOG_SEV_INFO, false }
     };
     fixture f;
@@ -1154,6 +1158,25 @@ static void test_common_profiles(void)
     CHECK(run(&f, block));
     CHECK_MEM(f.out.msg, f.out.msg_len, "\"failed\" err=<\n\tone\n\ttwo\n >");
     CHECK(!f.out.field_count);
+    teardown(&f);
+}
+
+static void test_dropped_pair_keeps_the_line(void)
+{
+    fixture f;
+    setup(&f);
+    CHECK(load(&f, "version: 1\n"));
+    select_format(&f, "builtin.logfmt");
+    for (int over = 0; over < 2; over++) {
+        char line[256];
+        snprintf(line, sizeof(line), "level=info msg=ready %0*d=details id=7",
+                 PARSE_MAX_KEY_BYTES + over, 7);
+        CHECK(run(&f, line) && f.out.severity == LOG_SEV_INFO);
+        CHECK(f.out.lift_incomplete == over);
+        CHECK_MEM(f.out.msg, f.out.msg_len, over ? line : "ready");
+        field(&f, 1 - (unsigned)over, "id", "7");
+        CHECK_U64(f.out.field_count, over ? 1 : 2);
+    }
     teardown(&f);
 }
 
@@ -1361,6 +1384,7 @@ void suite_format(void)
     test_run("format/declarative-presets", test_declarative_presets);
     test_run("format/common-profiles", test_common_profiles);
     test_run("format/invalid-format-rules", test_invalid_format_rules);
+    test_run("format/dropped-pair-keeps-the-line", test_dropped_pair_keeps_the_line);
     test_run("format/high-index-consumption", test_high_index_consumption);
     test_run("format/template-projections", test_template_projections);
     test_run("format/proxy-fields-and-ranges", test_proxy_fields_and_ranges);

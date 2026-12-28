@@ -69,15 +69,149 @@ static void test_logfmt(void)
     CHECK(pl.matched);
     CHECK(field_is(&pl, "component", "pilot"));
     CHECK(field_is(&pl, "version", "1.30.3"));
+    CHECK_MEM(pl.msg, pl.msg_len, "starting up component=pilot version=1.30.3 msg=\"all good now\"");
 
-    CHECK(pl.msg_len == strlen("all good now"));
-    CHECK(memcmp(pl.msg, "all good now", pl.msg_len) == 0);
+    pl = run(TEXT_LOGFMT, "component=pilot version=1.30.3 msg=\"all good now\"");
+    CHECK(pl.matched && !pl.lift_incomplete);
+    CHECK_MEM(pl.msg, pl.msg_len, "all good now");
     size_t len;
     CHECK(field(&pl, "msg", &len) == nullptr);
 
     pl = run(TEXT_LOGFMT, "just a sentence with no pairs");
     CHECK(!pl.matched);
     CHECK_U64(pl.field_count, 0);
+}
+
+static void test_text_outside_the_pairs_stays(void)
+{
+#define KLOG_HEAD "W0824 10:00:02.123456       1 volume.go:88] "
+#define ZEROLOG_HEAD "2026-12-18T14:31:06Z WRN "
+    static const struct {
+        text_mode   mode;
+        const char *head, *text, *msg, *keys[3], *vals[3];
+    } cases[] = {
+        { TEXT_KLOG, KLOG_HEAD, "\"kube-system/coredns\" not found in cache, retrying in 5s",
+          nullptr, { nullptr }, { nullptr } },
+        { TEXT_KLOG, KLOG_HEAD, "\"pvc-17\" is still attached to node gke-a-1\r",
+          nullptr, { nullptr }, { nullptr } },
+        { TEXT_KLOG, KLOG_HEAD, "\"vol-1\" mount failed: exit=32 output: wrong fs type",
+          nullptr, { "exit" }, { "32" } },
+        { TEXT_KLOG, KLOG_HEAD, "\"\" is not a name", nullptr, { nullptr }, { nullptr } },
+        { TEXT_KLOG, KLOG_HEAD, "\"rate\" \xe2\x86\x91 id=4", nullptr, { "id" }, { "4" } },
+        { TEXT_KLOG, KLOG_HEAD, "\"updated\" pod=\"a/b\" labels=map[app:web tier:front]",
+          nullptr, { "pod", "labels" }, { "a/b", "map[app:web" } },
+        { TEXT_KLOG, KLOG_HEAD, "\"mount failed\" pod=\"a/b\" for a reason\n\tat once",
+          nullptr, { "pod" }, { "a/b" } },
+        { TEXT_KLOG, KLOG_HEAD, "\"vol-1\" mount failed: err=<\n\tpermission denied\n >",
+          nullptr, { "err" }, { "permission denied" } },
+        { TEXT_KLOG, KLOG_HEAD, "\"msg\"=\"syncing\" \"id\"=\"b-1\" and two more",
+          nullptr, { "id" }, { "b-1" } },
+        { TEXT_KLOG, KLOG_HEAD, "trust/bundle \"msg\"=\"syncing\" \"id\"={\"name\":\"two words\"}",
+          nullptr, { "logger", "id" }, { "trust/bundle", "{\"name\":\"two" } },
+        { TEXT_KLOG, KLOG_HEAD, "\"msg\"=\"syncing\" \"bundle", nullptr, { nullptr }, { nullptr } },
+        { TEXT_KLOG, KLOG_HEAD, "\"id\"=\"b-1\" size=3", nullptr, { "id", "size" }, { "b-1", "3" } },
+        { TEXT_KLOG, KLOG_HEAD, "Skipping \"b-1\" size=3", nullptr, { nullptr }, { nullptr } },
+        { TEXT_KLOG, KLOG_HEAD, "\"Error syncing pod\" err=\"boom\" pod=\"a/b\"",
+          "Error syncing pod", { "err", "pod" }, { "boom", "a/b" } },
+        { TEXT_KLOG, KLOG_HEAD, "\"Error syncing pod\": err=\"boom\", pod=\"a/b\"",
+          "Error syncing pod", { "err", "pod" }, { "boom", "a/b" } },
+        { TEXT_KLOG, KLOG_HEAD, "\"failed\" err=\"not finished", "failed", { "err" }, { "not finished" } },
+        { TEXT_KLOG, KLOG_HEAD, "\"msg\"=\"done\" \"count\"=7 size=3",
+          "done", { "count", "size" }, { "7", "3" } },
+        { TEXT_LOGFMT, "", "level=warn msg=disk almost full on /dev/sda1", nullptr, { nullptr }, { nullptr } },
+        { TEXT_LOGFMT, "", "level=warn msg=\"dial\" err=lookup db.svc: no such host attempt=2",
+          nullptr, { "err", "attempt" }, { "lookup", "2" } },
+        { TEXT_LOGFMT, "", "level=warn msg=\"copied\" 17 files", nullptr, { nullptr }, { nullptr } },
+        { TEXT_LOGFMT, "", "level=warn msg=done \xe2\x9c\x93 id=4", nullptr, { "id" }, { "4" } },
+        { TEXT_LOGFMT, "", "level=warn msg=one -.-=two", nullptr, { nullptr }, { nullptr } },
+        { TEXT_LOGFMT, "", "level=warn msg=one - id=4", nullptr, { "id" }, { "4" } },
+        { TEXT_LOGFMT, "", "level=warn msg=disk almost full\r\n\tat once",
+          nullptr, { nullptr }, { nullptr } },
+        { TEXT_LOGFMT, "", "level=\"warn\", msg=\"copied\", files=\"17\"",
+          "copied", { "files" }, { "17" } },
+        { TEXT_LOGFMT, "", "level=warn msg=\"not finished", "not finished", { nullptr }, { nullptr } },
+        { TEXT_ZEROLOG, ZEROLOG_HEAD, "failed id=q\tretrying", nullptr, { "id" }, { "q" } },
+        { TEXT_ZEROLOG, ZEROLOG_HEAD, "failed id=q\tnext=5s", "failed", { "id", "next" }, { "q", "5s" } },
+    };
+#undef KLOG_HEAD
+#undef ZEROLOG_HEAD
+    for (size_t i = 0; i < _Countof(cases); i++) {
+        char line[256];
+        snprintf(line, sizeof(line), "%s%s", cases[i].head, cases[i].text);
+        parsed_line pl = run(cases[i].mode, line);
+        CHECK(pl.matched && pl.severity == LOG_SEV_WARN);
+        CHECK_MEM(pl.msg, pl.msg_len, cases[i].msg ? cases[i].msg : cases[i].text);
+        unsigned want = 0;
+        while (want < _Countof(cases[i].keys) && cases[i].keys[want]) {
+            if (!field_is(&pl, cases[i].keys[want], cases[i].vals[want]))
+                test_failf(__FILE__, __LINE__, "%s: %s is not %s", cases[i].text, cases[i].keys[want],
+                           cases[i].vals[want]);
+            want++;
+        }
+        CHECK_U64(pl.field_count, want);
+    }
+}
+
+static bool holds(const char *s, size_t len, const char *word, size_t word_len)
+{
+    for (size_t i = 0; i + word_len <= len; i++)
+        if (!memcmp(s + i, word, word_len))
+            return true;
+    return false;
+}
+
+static void test_no_word_is_lost(void)
+{
+    static const struct {
+        text_mode   mode;
+        const char *head;
+    } formats[] = {
+        { TEXT_LOGFMT, "" },
+        { TEXT_KLOG, "W0824 10:00:02.123456       1 volume.go:88] " },
+        { TEXT_ZEROLOG, "2026-12-18T14:31:06Z WRN " },
+        { TEXT_GO, "2026/08/22 13:20:12 " },
+        { TEXT_ISTIO, "2026-08-25T14:07:21.21Z\twarn\t" },
+    };
+    static const char *const pieces[] = {
+        "w#", "\"w#\"", "\"w# and w#\"", "w#:", "(w#)", "k#=v#", "k#=v#", "k#=\"v# x\"", "k#=\"v#\"w#",
+        "\"k#\"=\"v#\"", "\"k#\"=v#", "k#={\"a\":\"v# b\"}", "k#=", "=w#", "-.=w#", "\"w#", ",", "-",
+        "level=warn", "msg=w#", "msg=\"w# x\"", "\"msg\"=\"w#\"",
+    };
+    static const char *const spaces[] = { " ", " ", " ", "  ", "\t", "" };
+    uint32_t random = 7;
+    for (unsigned step = 0; step < 40000; step++) {
+        char     line[512];
+        unsigned first = 7001, next = first, format = step % _Countof(formats);
+        size_t   n     = (size_t)snprintf(line, sizeof(line), "%s", formats[format].head);
+        bool     named = false;
+        random         = random * 1664525 + 1013904223;
+        for (unsigned i = 0, count = 1 + (random >> 8) % 7; i < count; i++) {
+            random            = random * 1664525 + 1013904223;
+            const char *piece = pieces[(random >> 8) % _Countof(pieces)];
+            if (strstr(piece, "msg") && named)
+                continue;
+            named |= strstr(piece, "msg") != nullptr;
+            for (const char *c = piece; *c; c++)
+                n += (size_t)(*c == '#' ? snprintf(line + n, sizeof(line) - n, "%u", next++)
+                                        : snprintf(line + n, sizeof(line) - n, "%c", *c));
+            n += (size_t)snprintf(line + n, sizeof(line) - n, "%s", spaces[(random >> 20) % _Countof(spaces)]);
+        }
+        parsed_line pl = run(formats[format].mode, line);
+        if (!pl.matched)
+            CHECK(pl.msg == line && pl.msg_len == n);
+        for (unsigned word = first; word < next; word++) {
+            char text[8];
+            snprintf(text, sizeof(text), "%u", word);
+            bool found = holds(pl.msg, pl.msg_len, text, 4);
+            for (uint32_t i = 0; i < pl.field_count && !found; i++)
+                found = holds(pl.fields[i].key, pl.fields[i].key_len, text, 4) ||
+                        holds(pl.fields[i].val, pl.fields[i].val_len, text, 4);
+            test_checks++;
+            if (!found)
+                test_failf(__FILE__, __LINE__, "%s: %s is gone, message %.*s", line, text,
+                           (int)pl.msg_len, pl.msg);
+        }
+    }
 }
 
 static void test_logfmt_indexed_fields(void)
@@ -4075,6 +4209,8 @@ void suite_text(void)
     test_run("text/spring-rejects-other-shapes", test_spring_rejects_other_shapes);
     test_run("text/spring-decline-leaves-no-trace", test_spring_decline_leaves_no_trace);
     test_run("text/logfmt", test_logfmt);
+    test_run("text/text-outside-the-pairs-stays", test_text_outside_the_pairs_stays);
+    test_run("text/no-word-is-lost", test_no_word_is_lost);
     test_run("text/logfmt-indexed-fields", test_logfmt_indexed_fields);
     test_run("text/logfmt-role-collisions", test_logfmt_role_collisions);
     test_run("text/logfmt-probe", test_logfmt_probe);

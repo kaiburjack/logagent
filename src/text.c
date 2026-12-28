@@ -340,7 +340,7 @@ static void unescape_pair(arena *scratch, logfmt_pair *pair)
 }
 
 [[gnu::always_inline]] static inline bool next_pair(const char *s, size_t len, size_t *at,
-                                                    logfmt_pair *pair, bool *skipped)
+                                                    logfmt_pair *pair, bool *skipped, bool *text)
 {
     for (size_t i = *at; i < len;) {
         size_t  ks = i;
@@ -349,12 +349,16 @@ static void unescape_pair(arena *scratch, logfmt_pair *pair)
         if (!classes) {
             if (skipped && s[i] != ' ' && s[i] != '\t')
                 *skipped = true;
+            if (text && (s[i] & 0x80))
+                *text = true;
             i++;
             continue;
         }
         if (i >= len || s[i] != '=' || !(classes & KEY_ALNUM)) {
             if (skipped)
                 *skipped = true;
+            if (text)
+                *text = true;
             while (i < len && s[i] != ' ' && s[i] != '\t')
                 i++;
             continue;
@@ -372,10 +376,10 @@ static void unescape_pair(arena *scratch, logfmt_pair *pair)
 }
 
 static inline void lift_logfmt_pairs(arena *scratch, parsed_line *out, const json_parse_config *cfg,
-                                     const char *s, size_t len, bool *skipped)
+                                     const char *s, size_t len, bool *skipped, bool *text)
 {
     logfmt_pair pair;
-    for (size_t i = 0; next_pair(s, len, &i, &pair, skipped);) {
+    for (size_t i = 0; next_pair(s, len, &i, &pair, skipped, text);) {
         unescape_pair(scratch, &pair);
         add_field_bit(scratch, out, cfg, pair.key.s, pair.key.len, pair.plain,
                       pair.val.s, pair.val.len, key_bloom_bit(pair.key.s, pair.key.len));
@@ -385,7 +389,25 @@ static inline void lift_logfmt_pairs(arena *scratch, parsed_line *out, const jso
 static void lift_logfmt(arena *scratch, parsed_line *out, const json_parse_config *cfg,
                         const char *s, size_t len)
 {
-    lift_logfmt_pairs(scratch, out, cfg, s, len, nullptr);
+    lift_logfmt_pairs(scratch, out, cfg, s, len, nullptr, nullptr);
+}
+
+static bool lift_only_pairs(arena *scratch, parsed_line *out, const json_parse_config *cfg,
+                            const char *s, size_t len)
+{
+    bool text = false;
+    lift_logfmt_pairs(scratch, out, cfg, s, len, nullptr, &text);
+    return !text;
+}
+
+[[gnu::noinline]] static bool text_outside(const char *s, size_t len)
+{
+    bool        text = false;
+    bool        more = true;
+    logfmt_pair pair;
+    for (size_t i = 0; more && !text;)
+        more = next_pair(s, len, &i, &pair, nullptr, &text);
+    return text;
 }
 
 static size_t without_cr(const char *line, size_t len)
@@ -457,7 +479,7 @@ static void append_detail(arena *scratch, parsed_line *out, const char *line, si
             if (pairs == count)
                 break;
             pair = scanned[pairs];
-        } else if (!next_pair(line, end, &i, &pair, &skipped))
+        } else if (!next_pair(line, end, &i, &pair, &skipped, nullptr))
             break;
         unescape_pair(scratch, &pair);
         token k = pair.key, v = pair.val;
@@ -518,6 +540,8 @@ static void append_detail(arena *scratch, parsed_line *out, const char *line, si
         return false;
 
     out->lift_incomplete |= skipped;
+    if (skipped && (fields || text_outside(line, len)))
+        msg = nullptr;
     if (!msg)
         out->layout = RECORD_KEYS_LOGFMT;
     return accept(out, out->severity, msg ? msg : line, msg ? msg_len : len);
@@ -576,7 +600,7 @@ static bool looks_like_pairs(const char *s, size_t len, bool *multiword)
 {
     bool        seen = false, skipped = false;
     logfmt_pair pair;
-    for (size_t i = 0; next_pair(s, len, &i, &pair, &skipped);) {
+    for (size_t i = 0; next_pair(s, len, &i, &pair, &skipped, nullptr);) {
         if (skipped || (i < len && s[i] != ' '))
             return false;
         if (pair.val.s[-1] == '"' && mem_find(pair.val.s, ' ', pair.val.len))
@@ -1651,11 +1675,11 @@ static bool parse_zerolog_line(arena *scratch, const json_parse_config *cfg, con
         }
     }
 
-    size_t msg_end = run == len ? head : run;
+    size_t msg_end = head;
+    if (run < len && lift_only_pairs(scratch, out, cfg, line + run, len - run))
+        msg_end = run;
     while (msg_end > i && line[msg_end - 1] == ' ')
         msg_end--;
-    if (run < len)
-        lift_logfmt(scratch, out, cfg, line + run, len - run);
 
     own_time(out, line, (size_t)(sp - line), ts_ns);
     accept(out, lvl->sev, line + i, msg_end - i);
@@ -2308,13 +2332,20 @@ bool text_klog_header(const char *line, size_t len)
     return klog_header(line, len, &sev, &at);
 }
 
-static void klog_quoted_pairs(arena *scratch, parsed_line *out, const json_parse_config *cfg,
-                              const char *s, size_t n)
+static void keep_payload(parsed_line *out, const char *p, size_t n)
+{
+    out->lift_incomplete = true;
+    out->msg     = p;
+    out->msg_len = n;
+}
+
+static bool klog_quoted_pairs(arena *scratch, parsed_line *out, const json_parse_config *cfg,
+                              const char *s, size_t at, size_t n)
 {
     const char *msg     = nullptr;
     size_t      msg_len = 0;
 
-    for (size_t i = skip_byte(s, 0, n, ' '); i < n && s[i] == '"'; i = skip_byte(s, i, n, ' ')) {
+    for (size_t i = at; i < n && s[i] == '"'; i = skip_byte(s, at, n, ' ')) {
         size_t ks   = i + 1;
         i           = find_byte(s, ks, n, '"');
         size_t klen = i - ks;
@@ -2322,7 +2353,7 @@ static void klog_quoted_pairs(arena *scratch, parsed_line *out, const json_parse
             break;
         token v;
         bool  esc;
-        i = pair_value(s, i + 2, n, false, &v, &esc);
+        at = pair_value(s, i + 2, n, false, &v, &esc);
         if (esc) {
             const char *u = logfmt_unescape(scratch, v.s, &v.len);
             if (u)
@@ -2338,6 +2369,9 @@ static void klog_quoted_pairs(arena *scratch, parsed_line *out, const json_parse
 
     out->msg     = msg ? msg : s;
     out->msg_len = msg ? msg_len : n;
+    if (!lift_only_pairs(scratch, out, cfg, s + at, n - at))
+        keep_payload(out, s, n);
+    return msg != nullptr;
 }
 
 // A klog value written as < followed by tabbed lines ends at a space and >.
@@ -2415,7 +2449,8 @@ static void klog_detail(arena *scratch, parsed_line *out, const json_parse_confi
         size_t e = find_byte(p, tail, end, '\n');
         head = without_cr(p, e);
         if (tail < head)
-            lift_logfmt_pairs(scratch, out, cfg, p + tail, head - tail, &out->lift_incomplete);
+            lift_logfmt_pairs(scratch, out, cfg, p + tail, head - tail, &out->lift_incomplete,
+                              nullptr);
         if (!klog_opener(p, head)) {
             if (e == end && !out->lift_incomplete)
                 return;
@@ -2426,9 +2461,7 @@ static void klog_detail(arena *scratch, parsed_line *out, const json_parse_confi
 
     // Keep the entire payload if a limit, malformed block or unparsed tail
     // prevented the fields from representing all of it.
-    out->lift_incomplete = true;
-    out->msg     = p;
-    out->msg_len = len;
+    keep_payload(out, p, len);
 }
 
 static bool parse_klog_line(arena *scratch, const json_parse_config *cfg, const char *line,
@@ -2449,7 +2482,7 @@ static bool parse_klog_line(arena *scratch, const json_parse_config *cfg, const 
         size_t e      = pair_value(p, 0, n, false, &q, &esc);
         bool   closed = q.len + 1 < n;
         if (closed && e < n && p[e] == '=') {
-            klog_quoted_pairs(scratch, out, cfg, p, n);
+            klog_quoted_pairs(scratch, out, cfg, p, 0, n);
         } else if (closed) {
             if (esc) {
                 const char *u = logfmt_unescape(scratch, q.s, &q.len);
@@ -2458,8 +2491,8 @@ static bool parse_klog_line(arena *scratch, const json_parse_config *cfg, const 
             }
             out->msg     = q.s;
             out->msg_len = q.len;
-            if (e < n)
-                lift_logfmt(scratch, out, cfg, p + e, n - e);
+            if (!lift_only_pairs(scratch, out, cfg, p + e, n - e))
+                keep_payload(out, p, n);
         } else {
             out->msg     = p;
             out->msg_len = n;
@@ -2468,12 +2501,8 @@ static bool parse_klog_line(arena *scratch, const json_parse_config *cfg, const 
         size_t pre = find_byte(p, 0, n, ' ');
         if (pre && pre + 2 < n && p[pre + 1] == '"' && !mem_find(p, '=', pre)) {
             add_named(scratch, out, cfg, "logger", p, pre);
-            klog_quoted_pairs(scratch, out, cfg, p + pre + 1, n - pre - 1);
-            if (out->msg == p + pre + 1) {
-                out->msg     = p;
-                out->msg_len = n;
+            if (!klog_quoted_pairs(scratch, out, cfg, p, pre + 1, n))
                 out->field_count = 0;
-            }
         } else {
             out->msg     = p;
             out->msg_len = n;
