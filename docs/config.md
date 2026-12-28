@@ -2652,11 +2652,18 @@ end of the URL or the next `/`, `?`, `#`, `,`, `;` or `&` is a port, so `http://
 left alone.
 
 **An XML element is a pair as well.** `<password>hunter2</password>` becomes
-`<password>[REDACTED]</password>`, also with a namespace (`<wsse:Password Type="…">`), with one CDATA
-section, and in serialised text, where the brackets are `\u003c` and `\u003e`. The element needs its
-closing tag, because a `<password>` without one is a placeholder in a usage text. An element that
-holds other elements or a comment is not masked as a whole. The elements in it are judged by their
-own names.
+`<password>[REDACTED]</password>`, also with a namespace (`<wsse:Password Type="…">`), with one
+CDATA section, and in serialised text, where the brackets are `\u003c` and `\u003e`. The element
+needs its closing tag, because a `<password>` without one is a placeholder in a usage text. An
+element that holds other elements or a comment is not masked as a whole. The elements in it are
+judged by their own names.
+
+**An option and its argument are a pair**, with one dash or two: `--password hunter2`,
+`-token "x"`. So are two neighbours in a list of arguments, the way programs print one:
+`"--password","x"`, `['--password', 'x']`. A usage text looks the same, so an argument without
+quotes counts only if it has a digit in it and does not begin with `<`, `[` or `(`.
+`--password string` and `--token <32 bytes>` stay as they are. An option that begins with `no-` has
+no argument.
 
 **A match hides nothing.** A masked value, and whatever is glued on after it, is scanned too. In
 `token=x_db_password: "y"`, a value is followed by another pair, and both values are masked. A
@@ -2693,6 +2700,13 @@ Masking too much costs a reader a value. Masking too little costs a credential r
 
 **These are not recognised**, unless a shape recognises the secret itself:
 
+- an argument without quotes and without a digit (`--password hunter`), one in a list that begins
+  with a dash, one in a list without quotes (`[mysql, --password, hunter2]` of Java) or on the next
+  line, and one behind an option of a single letter (`-p hunter2`, `curl -u app:hunter2`);
+- a secret in a sentence (`the password is hunter2`), behind nothing but a blank (`login app
+  password hunter2` in a `.netrc` file, the columns of a table), or in an SQL statement without an
+  equal sign (`ALTER USER app PASSWORD 'hunter2'`, `INSERT INTO users (name, password) VALUES
+  ('bob', 'hunter2')`);
 - a token that is the user of a URL (`https://TOKEN@host`) or a part of its path;
 - the piece of a URL's password that an error message repeats: `invalid port ":hun" after host` of
   Go;

@@ -1481,12 +1481,76 @@ static size_t key_closed(const char *s, size_t len, size_t k0, size_t j)
     return j + q.width;
 }
 
+static size_t skip_space(const char *s, size_t len, size_t j)
+{
+    size_t w = blank_width(s, len, j);
+    while (w) {
+        j += w;
+        w = blank_width(s, len, j);
+    }
+    return j;
+}
+
+static bool next_element(const char *s, size_t len, size_t j, sign quote, size_t *v0, size_t *v1)
+{
+    j = skip_space(s, len, j + quote.width);
+    if (j < len && s[j] == ',')
+        j = skip_space(s, len, j + 1);
+    sign open = sign_at(s, len, j);
+    if (open.c != quote.c || open.width != quote.width)
+        return false;
+    *v0 = j + open.width;
+    *v1 = closing_sign(s, len, j, open);
+    return *v1 < len && s[*v0] != '-' &&
+           sign_at(s, len, skip_space(s, len, *v1 + open.width)).c != ':';
+}
+
 static size_t run_between(const char *s, size_t len, size_t from, size_t to)
 {
     size_t run = 0;
     for (size_t k = from; !run && k < to; k++)
         run = sign_at(s, len, k).run;
     return run;
+}
+
+static bool next_argument(const char *s, size_t len, size_t j, size_t *v0, size_t *v1, bool *quoted)
+{
+    static constexpr char OTHERS[] = "-<[(";
+    size_t at   = skip_gap(s, len, j);
+    sign   open = sign_at(s, len, at);
+    if (at == skip_csi(s, len, j) || memchr(OTHERS, open.c, sizeof(OTHERS) - 1))
+        return false;
+    *quoted = quote_sign(open);
+    if (*quoted) {
+        *v0 = at + open.width;
+        *v1 = closing_sign(s, len, at, open);
+        return *v1 < len && !word_char(sign_at(s, len, *v1 + open.width).c);
+    }
+    size_t end = at;
+    while (end < len && (unsigned char)s[end] > ' ')
+        end++;
+    *v0 = at;
+    *v1 = unquoted_end(s, end, at, VALUE_PLAIN, escape_unit(run_between(s, len, j, at)));
+    for (size_t d = at; d < *v1; d++)
+        if (s[d] >= '0' && s[d] <= '9')
+            return true;
+    return false;
+}
+
+static bool match_option(const char *s, size_t len, size_t k0, size_t j, size_t *v0, size_t *v1,
+                         bool *quoted)
+{
+    size_t name = k0;
+    while (name < j && s[name] == '-')
+        name++;
+    if (lit_ci(s, j, name, "no-", 3))
+        return false;
+    sign shut = sign_at(s, len, j);
+    *quoted   = quote_sign(shut) && shut.width <= k0 &&
+                memcmp(s + k0 - shut.width, s + j, shut.width) == 0;
+    bool found = *quoted ? next_element(s, len, j, shut, v0, v1)
+                         : next_argument(s, len, j, v0, v1, quoted);
+    return found && *v1 > *v0 && !is_mask(s + *v0, *v1 - *v0);
 }
 
 static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t i, size_t *v0,
@@ -1536,7 +1600,7 @@ static bool match_pair(const redact_plan *pl, const char *s, size_t len, size_t 
     j        = skip_gap(s, len, j);
     sign sep = sign_at(s, len, j);
     if (!separator_sign(sep))
-        return false;
+        return s[k0] == '-' && match_option(s, len, k0, k0 + klen, v0, v1, quoted);
     bool colon = sep.c == ':';
     j += sep.width;
     if (!colon) {

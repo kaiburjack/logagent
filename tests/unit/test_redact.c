@@ -459,6 +459,8 @@ static void test_near_misses_cost_a_walk(void)
         "x://a:b", "x://a@", "x://a@b:c", "x:\\/\\/a:", "x://a:1/", "a@b:c", "a:b:c\\@", ":", "@",
         "<token>", "<token ", "<token>x</", "<a:", "<token><![CDATA[", "\\u003ctoken\\u003ex", "<token></token>",
         "<token>]]><![CDATA[",
+        "--token ", "--token a ", "--token \"a", "--token {\" ", "\"--token\",", "'--token' '", "\"--token\" \\n",
+        "--token \x1b[\\\"", "-token\\x1b[0m",
     };
     static char              line[512 * 1024];
     static redact_span       spans[REDACT_MAX_SPANS];
@@ -1309,12 +1311,14 @@ static size_t put_piece(char *out, size_t cap, const redact_rule *r)
         "s3://AKIAABCDEFGHIJKLMNOP:x@b", "https://x-access-token:abc@git/x", "x://u:@h,a@b",
         "<password>x</password>", "<a:Token b='1'>x y</a:Token>", "\\u003cSecret\\u003ex\\u003c/Secret\\u003e",
         "<token><![CDATA[a<b]]></token>", "<token>token=abc</token>", "<password>x://a:b@c</password>",
+        "--password a1", "-Token 'b c'", "\"--api_key\",\"x\"", "\\\"--secret\\\", \\\"x\\\"", "'--auth' 'x'",
     };
     static const char *const NEAR[] = { "pass", "tok", "AKI", "eyX", "----", "Bear", "ya2", "GOO",
                                         "AIz", "oauth", "secre", "--- ", "basicly", "eyJ",
                                         "Bearer\\", "basic\\t", "x://", "x://a:", "@", "a@b:",
                                         "x:\\/\\/a:b", "x://a@b:22/", "http://h:80/a@b",
-                                        "<token>", "<password a=", "<token><![CDATA[", "</token>" };
+                                        "<token>", "<password a=", "<token><![CDATA[", "</token>",
+                                        "--password ", "--token x ", "\"--secret\",", "'--auth' '" };
     size_t n = 0;
     switch (rnd(7)) {
     case 0:
@@ -1734,6 +1738,61 @@ static void test_elements_without_a_secret(void)
         CHECK_MASKED(&r, LINES[i], LINES[i], 0);
 }
 
+static void test_a_secret_after_an_option(void)
+{
+    redact_rule r = std_rule();
+    CHECK_MASKED(&r, "+ mysql --user app1 --password hunter2 -h db1",
+                 "+ mysql --user app1 --password [REDACTED] -h db1", 1);
+    CHECK_MASKED(&r, "kubeadm join 10.0.0.1:6443 --token abcdef.0123456789abcdef \\\n\t--ca-cert-hash sha256:12ab",
+                 "kubeadm join 10.0.0.1:6443 --token [REDACTED] \\\n\t--ca-cert-hash sha256:12ab", 1);
+    CHECK_MASKED(&r, "tool -password hunter2 --db-api-key  p@ss,w0rd! --n 1",
+                 "tool -password [REDACTED] --db-api-key  [REDACTED] --n 1", 2);
+    CHECK_MASKED(&r, "Command 'mysql --password hunter9' returned 1",
+                 "Command 'mysql --password [REDACTED]' returned 1", 1);
+    CHECK_MASKED(&r, "+ login --password 'hunter two' --token \"abc\"; ls",
+                 "+ login --password '[REDACTED]' --token \"[REDACTED]\"; ls", 2);
+    CHECK_MASKED(&r, "{\"cmd\":\"login --password \\\"hunter two\\\" -v\"}",
+                 "{\"cmd\":\"login --password \\\"[REDACTED]\\\" -v\"}", 1);
+    CHECK_MASKED(&r, "{\"cmd\":\"--password\\thunter2\\n--token\\t\\\"abc\\\"\\tnext\"}",
+                 "{\"cmd\":\"--password\\t[REDACTED]\\n--token\\t\\\"[REDACTED]\\\"\\tnext\"}", 2);
+
+    CHECK_MASKED(&r, "{\"args\":[\"--user\",\"bob\",\"--password\",\"hunter\",\"-v\"]}",
+                 "{\"args\":[\"--user\",\"bob\",\"--password\",\"[REDACTED]\",\"-v\"]}", 1);
+    CHECK_MASKED(&r, "Command '['mysql', '--password', 'hunter', 'db']' failed",
+                 "Command '['mysql', '--password', '[REDACTED]', 'db']' failed", 1);
+    CHECK_MASKED(&r, "exec [\"mysql\" \"--password\" \"hunter\"]", "exec [\"mysql\" \"--password\" \"[REDACTED]\"]", 1);
+    CHECK_MASKED(&r, "[\n  \"--password\",\n  \"hunter\"\n]", "[\n  \"--password\",\n  \"[REDACTED]\"\n]", 1);
+    CHECK_MASKED(&r, "{\"a\":\"[\\\"--password\\\",\\n \\\"hunter\\\"]\"}",
+                 "{\"a\":\"[\\\"--password\\\",\\n \\\"[REDACTED]\\\"]\"}", 1);
+    CHECK_MASKED(&r, "[\\u0027--password\\u0027, \\u0027hunter\\u0027]",
+                 "[\\u0027--password\\u0027, \\u0027[REDACTED]\\u0027]", 1);
+}
+
+static void test_options_without_a_secret(void)
+{
+    static const char *const LINES[] = {
+        "flag needs an argument: --password", "--password is required", "--password, -p", "--password ",
+        "[--password PASSWORD] [--token <token>] [--cookie [name]]", "--password string   for 2 databases",
+        "  -session\n    \tkeep 1 session\n  -token string\n    \ttoken of 1 user", "--password --user bob1",
+        "--password\n2026-12-28T10:00:00Z next", "- password hunter2", "the --secret-- of 2", "--password ''",
+        "--password '[REDACTED]' --token [REDACTED]", "--password \"never closed 1", "--password foo) 1", "--token foo\"1",
+        "{\"flag\":\"--password\",\"user\":\"bob1\"}", "{\"flag\":\"--password\",\"user\" : \"bob1\"}",
+        "{\"flags\":[\"--password\",\"--user\",\"bob1\"]}", "{\"flags\":[\"--password\"],\"user\":\"bob1\"}",
+        "{\"msg\":\"needs --password \",\"user\":\"bob1\"}", "{\"msg\":\"needs --password\",\"user\":\"bob1\"}",
+        "{\"msg\":\"use --password foo\",\"v1\":2}", "[\"--password\",5]", "[\"--password\",[\"x1\"]]",
+        "[\"--password\",\"\"]",
+        "{'flag': '--password', 'user': 'bob1'}", "['--password', \"x1\"]", "['--password'", "['--password', 'x1",
+        "--token <32 bytes>, --secret [16 hex digits], --password (8 characters or more)",
+        "{\"usage\":\"--token \\u003c32 bytes\\u003e\"}", "pg_dump --no-password db1; tool -no-token 'x' -v",
+        "one of --token/--token-file2 is required",
+        "[\"needs --password\",\"user1\"]",
+        "{\"cmd\":\"run \\\"--password\\\"\",\"b1\":\"c\"}",
+    };
+    redact_rule r = std_rule();
+    for (size_t i = 0; i < _Countof(LINES); i++)
+        CHECK_MASKED(&r, LINES[i], LINES[i], 0);
+}
+
 static void test_lines_of_common_programs_stay_whole(void)
 {
     static const char *const keys[] = { "password", "passwd", "secret", "token", "api_key", "apikey",
@@ -1771,6 +1830,12 @@ static void test_lines_of_common_programs_stay_whole(void)
         "Unsatisfied dependency: ObjectProvider<Session> sessions, Map<String, Token> in <html><b>x</b></html>",
         "web.xml: <session-config><session-timeout>30</session-timeout></session-config> <login>bob</login>",
         "Usage: client -h <host> -u <user> -p <password> [--cookie <cookie>] <command>",
+        "WARNING! Using --password via the CLI is insecure. Use --password-stdin.",
+        "      --token string      Use this token for both discovery-token and tls-bootstrap-token when those 2",
+        "  -W, --password           force password prompt (should happen automatically)",
+        "flag needs an argument: --token\nSee 'kubeadm join --help' for usage.",
+        "usage: backup.py [-h] --api-key API_KEY\nerror: the following arguments are required: --api-key",
+        "I1228 10:00:00.123456       1 flags.go:64] FLAG: --token=\"\" FLAG: --session-timeout=\"30s\"",
     };
     redact_rule r = { .key_count = _Countof(keys) };
     for (size_t k = 0; k < _Countof(keys); k++)
@@ -2091,6 +2156,7 @@ static void test_every_prefix_is_read_within_its_bounds(void)
         "token:\\r\\n x password:\\x0D\\x0A y",
         "{\"dsn\":\"amqp:\\/\\/app:h\\u0026t@mq,x\\r\\nredis://:p@ss;w0rd@db:63\"}",
         "\\u003ca:password b='c'\\u003e <![CDATA[x!]]\\u003e \\u003c\\/a:password\\u003e",
+        "--password \\\"a\\\\\\\"b\\\" --token \\u003cx\\u003e --secret a1 ['--auth', 'x', '--token', 'y'] \"--token\" \"z\"",
     };
     redact_rule r = std_rule();
     for (size_t i = 0; i < _Countof(LINES); i++) {
@@ -2206,6 +2272,8 @@ void suite_redact(void)
     test_run("redact/urls_without_a_password", test_urls_without_a_password);
     test_run("redact/a_secret_in_an_xml_element", test_a_secret_in_an_xml_element);
     test_run("redact/elements_without_a_secret", test_elements_without_a_secret);
+    test_run("redact/a_secret_after_an_option", test_a_secret_after_an_option);
+    test_run("redact/options_without_a_secret", test_options_without_a_secret);
     test_run("redact/lines_of_common_programs_stay_whole", test_lines_of_common_programs_stay_whole);
     test_run("redact/the_proof_clears_no_short_url_with_a_password",
              test_the_proof_clears_no_short_url_with_a_password);
