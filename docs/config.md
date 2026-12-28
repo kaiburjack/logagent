@@ -2037,7 +2037,7 @@ holds the batch for a retry. A response about the entries gives it up:
 **A request refused as too large is halved, not dropped.** The sink stays well under the API's ten
 megabytes, so a size refusal comes from something on the way, such as an egress proxy or a
 gateway. Over REST it is a `413`. Over gRPC it is a proxy's HTTP `413`, which reads as `UNKNOWN`,
-or a server's `RESOURCE_EXHAUSTED` with a message about size and no `RetryInfo`.
+or a server's [own words for it](#a-refusal-for-size-over-grpc).
 
 A request of several entries is sent again at once as requests of half the entries and half the
 bytes, and the byte limit is kept. Requests accepted without such a refusal raise it again, one
@@ -2304,11 +2304,12 @@ boundary and includes `log.record.truncated: "true"`. It counts each cut in
 pod and container.
 
 **A request refused as too large is halved, not dropped.** An ingress taking one megabyte in front
-of a collector taking four responds `413`. A gRPC server responds `RESOURCE_EXHAUSTED` with a
-message about size and no `RetryInfo`. Several records are sent again in requests of half the
-size, in the order taken and ahead of anything read since. The smaller size holds until requests
-are accepted without such a refusal. Then it doubles every five seconds, back to the start. A
-record refused on its own is dropped under `reason="too_large"`.
+of a collector taking four responds `413`. A collector over its own limit responds `400` with
+`request body too large`. A gRPC server uses [its own words](#a-refusal-for-size-over-grpc).
+Several records are sent again in requests of half the size, in the order taken and ahead of
+anything read since. The smaller size holds until requests are accepted without such a refusal.
+Then it doubles every five seconds, back to the start. A record refused on its own is dropped under
+`reason="too_large"`.
 
 `401` and `403` depart from the specification, which calls them permanent. Here the header is
 wrong, not the request, and a Secret rotation or a configuration change fixes it. The sink holds
@@ -2325,6 +2326,19 @@ A `3xx` is the other departure. It is about the url, not the batch: an ingress r
 to `https`, for example. The batch is held as in an outage, and the retry log line names where
 the receiver pointed. gRPC has no redirects; a proxy that redirects a gRPC call has already failed
 it. A `2xx` with [a web page](#what-happens-when-a-push-fails) is held the same way.
+
+#### A refusal for size over gRPC
+
+gRPC has no code for a request that is too large. The server's library ends the call with
+`RESOURCE_EXHAUSTED`, or `OUT_OF_RANGE`, and says in the message what is wrong. The agent knows the
+messages of grpc-go, grpc-java, grpc-dotnet, grpc-js, gRPC's C core, connect-go and tonic. Such a
+call is a refusal for size, and the request goes again in halves, unless the server also says when to
+send it again, with `RetryInfo` or `grpc-retry-pushback-ms`.
+
+A message the agent does not know counts as its code alone says, and the request keeps its size.
+`RESOURCE_EXHAUSTED` is then dropped at OTLP, and repeated by the Cloud Logging sink until it is
+accepted. With `OUT_OF_RANGE` it is the other way round. A lower `batch_bytes` keeps requests below
+such a limit.
 
 #### A partial success is final
 

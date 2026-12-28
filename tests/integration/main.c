@@ -30596,53 +30596,126 @@ static void scenario_otlp_header_longer_than_a_buffer(void)
     env_done(&e);
 }
 
+typedef struct {
+    bool        grpc;
+    int         status;
+    int         code;
+    const char *says;
+} size_refusal;
+
+static void otlp_halves_a_request(const size_refusal *how)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    char    dir[512];
+    snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
+    CHECK(it_mkdirs(dir) == 0);
+    CHECK(it_stub_start_mode(&stub, port, dir, 200, how->grpc ? IT_STUB_GRPC : IT_STUB_HTTP));
+    if (how->grpc)
+        it_stub_grpc_reply(&stub, 0, nullptr, 0);
+    it_stub_max_body(&stub, 2500, how->status);
+    if (how->says)
+        it_stub_max_says(&stub, how->code, how->says);
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 40, "a line that is one of forty in a request something calls too large");
+    otlp_config(&e, port,
+                how->grpc ? OTLP_DEFAULTS "    compression: none\n    transport: grpc\n"
+                          : OTLP_DEFAULTS "    compression: none\n");
+    start_split_test(&e);
+
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 40, 20000));
+    unsigned long long dropped = 1;
+    CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", &dropped));
+    CHECK_U64(dropped, 0);
+    size_t refusals = lines_saying(&e, "was refused as too large");
+    CHECK(refusals >= 1);
+    unsigned long long split = 0;
+    CHECK(it_metric(e.port, "logagent_sink_requests_split_total{sink=\"otlp\"}", &split));
+    CHECK_U64(split, refusals);
+
+    write_lines(log, 40, "a line that is one of forty in a request something calls too large");
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 80, 20000));
+    check_split_retry(&e, "otlp", refusals);
+    CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
 static void scenario_otlp_halves_a_request_called_too_large(void)
 {
-    for (int grpc = 0; grpc < 2; grpc++) {
-#if !LOGAGENT_HAVE_H2
-        if (grpc)
-            break;
+    otlp_halves_a_request(&(size_refusal){ .status = 413 });
+#if LOGAGENT_HAVE_H2
+    otlp_halves_a_request(&(size_refusal){ .grpc = true, .status = 413 });
 #endif
+}
+
+static void scenario_otlp_halves_a_request_a_collector_says_is_too_large(void)
+{
+    otlp_halves_a_request(
+        &(size_refusal){ .status = 400, .says = "http: request body too large" });
+}
+
+static void scenario_otlp_repeats_a_request_that_may_yet_be_taken(void)
+{
+    env e;
+    env_init(&e);
+    it_stub stub;
+    int     port = next_port();
+    CHECK(it_stub_start(&stub, port, e.root, 200));
+    it_stub_max_body(&stub, 2500, 503);
+    it_stub_max_says(&stub, 0, "http: request body too large");
+
+    char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines(log, 40, "a line that is one of forty in a request refused for the time being");
+    otlp_config(&e, port, OTLP_DEFAULTS "    compression: none\n");
+    env_start_config(&e);
+    CHECK(it_wait_metric(e.port, "logagent_sink_errors_total{sink=\"otlp\",kind=\"server\"}", 2,
+                         10000));
+    it_stub_max_body(&stub, 0, 503);
+    CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 40, 10000));
+    CHECK_U64(metric_now(e.port, "logagent_sink_requests_split_total{sink=\"otlp\"}"), 0);
+
+    env_stop(&e);
+    it_stub_stop(&stub);
+    free(log);
+    env_done(&e);
+}
+
+#if LOGAGENT_HAVE_H2
+static const size_refusal SIZE_REFUSALS[] = {
+    { true, 200, GRPC_RESOURCE_EXHAUSTED,
+      "Received message exceeds the maximum configured message size." },
+    { true, 200, GRPC_OUT_OF_RANGE,
+      "Error, decoded message length too large: found 5000 bytes, the limit is: 2500 bytes" },
+};
+
+static void scenario_otlp_grpc_halves_a_request_whatever_the_wording(void)
+{
+    for (size_t i = 0; i < _Countof(SIZE_REFUSALS); i++)
+        otlp_halves_a_request(&SIZE_REFUSALS[i]);
+}
+
+static void scenario_grpc_gcp_halves_a_request_whatever_the_wording(void)
+{
+    for (size_t i = 0; i < _Countof(SIZE_REFUSALS); i++) {
         env e;
         env_init(&e);
-        it_stub stub;
-        int     port = next_port();
-        char    dir[512];
-        snprintf(dir, sizeof(dir), "%s/otlpstub", e.root);
-        CHECK(it_mkdirs(dir) == 0);
-        CHECK(it_stub_start_mode(&stub, port, dir, 200, grpc ? IT_STUB_GRPC : IT_STUB_HTTP));
-        if (grpc)
-            it_stub_grpc_reply(&stub, 0, nullptr, 0);
-        it_stub_max_body(&stub, 2500, 413);
-
-        char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
-        write_lines(log, 40, "a line that is one of forty in a request something calls too large");
-        otlp_config(&e, port,
-                    grpc ? OTLP_DEFAULTS "    compression: none\n    transport: grpc\n"
-                         : OTLP_DEFAULTS "    compression: none\n");
-        start_split_test(&e);
-
-        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 40, 20000));
-        unsigned long long dropped = 1;
-        CHECK(it_metric(e.port, "logagent_sink_dropped_total{sink=\"otlp\"}", &dropped));
-        CHECK_U64(dropped, 0);
-        size_t refusals = lines_saying(&e, "was refused as too large");
-        CHECK(refusals >= 1);
-        unsigned long long split = 0;
-        CHECK(it_metric(e.port, "logagent_sink_requests_split_total{sink=\"otlp\"}", &split));
-        CHECK_U64(split, refusals);
-
-        write_lines(log, 40, "a line that is one of forty in a request something calls too large");
-        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"otlp\"}", 80, 20000));
-        check_split_retry(&e, "otlp", refusals);
-        CHECK(it_wait_metric_below(e.port, "logagent_records_live", 1, 5000));
-
-        env_stop(&e);
-        it_stub_stop(&stub);
-        free(log);
+        grpc_gcp gg;
+        grpc_gcp_start(&gg, &e);
+        it_stub_max_says(&gg.api, SIZE_REFUSALS[i].code, SIZE_REFUSALS[i].says);
+        grpc_gcp_config(&e, &gg, "");
+        gcp_halves_a_request_called_too_large(&e, &gg.api, 1500);
+        grpc_gcp_stop(&gg);
         env_done(&e);
     }
 }
+#endif
 
 static void gcp_says_a_token_too_long(env *e, it_stub *meta, it_stub *api)
 {
@@ -34783,6 +34856,16 @@ int main(int argc, char **argv)
     test_run("otlp sink delivers", scenario_otlp_delivers);
     test_run("otlp halves a request called too large",
              scenario_otlp_halves_a_request_called_too_large);
+    test_run("otlp halves a request a collector says is too large",
+             scenario_otlp_halves_a_request_a_collector_says_is_too_large);
+    test_run("otlp repeats a request that may yet be taken",
+             scenario_otlp_repeats_a_request_that_may_yet_be_taken);
+#if LOGAGENT_HAVE_H2
+    test_run("otlp over grpc halves a request whatever the wording",
+             scenario_otlp_grpc_halves_a_request_whatever_the_wording);
+    test_run("cloud logging over grpc halves a request whatever the wording",
+             scenario_grpc_gcp_halves_a_request_whatever_the_wording);
+#endif
     test_run("otlp drops a record too large alone", scenario_otlp_drops_a_record_too_large_alone);
     test_run("otlp sizes the resource and body together", scenario_otlp_sizes_resource_and_body);
     test_run("otlp sends a record heavier than a batch",

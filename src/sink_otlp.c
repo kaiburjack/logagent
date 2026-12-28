@@ -944,11 +944,11 @@ static void otlp_http_done(void *ud, const http_response *r)
     }
 
     bool redirect = r->ok && r->status >= 300 && r->status < 400;
-    if (r->ok && r->status == 413) {
-        request_too_large(os, why);
-        return;
-    }
     if (r->ok && !redirect && !otlp_http_retryable(r->status)) {
+        if (r->status == 413 || netsink_mentions(r, "request body too large", false)) {
+            request_too_large(os, why);
+            return;
+        }
         char what[512];
         int  n = (int)(r->body_len > 300 ? 300 : r->body_len);
         snprintf(what, sizeof(what), "HTTP %d: %.*s", r->status, n, r->body ? r->body : "");

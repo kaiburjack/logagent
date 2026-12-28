@@ -1248,6 +1248,7 @@ typedef struct {
     size_t     trailer_count;
     char       code_text[16];
     char       pushback[64];
+    char       says[256];
     bool early;
     bool hang_up;
 } grpc_conn;
@@ -1393,8 +1394,13 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
     grpc_read_reply(gc->s, &code, &trailers_only);
 
     unsigned long maxbody = stub_read_count(gc->s, "maxbody");
-    if (maxbody && gc->seen >= 5 && gc->seen - 5 > maxbody)
-        http = (int)stub_read_count(gc->s, "maxstatus");
+    snprintf(gc->says, sizeof(gc->says), "the stub said so");
+    if (maxbody && gc->seen >= 5 && gc->seen - 5 > maxbody) {
+        if (stub_read_file(gc->s, "maxsays", gc->says, sizeof(gc->says)))
+            code = (int)stub_read_count(gc->s, "maxgrpc");
+        else
+            http = (int)stub_read_count(gc->s, "maxstatus");
+    }
 
     stub_note(gc->s, (unsigned long long)(gc->seen >= 5 ? gc->seen - 5 : 0),
               http == 0 ? 200 : http);
@@ -1476,7 +1482,7 @@ static void grpc_answer(nghttp2_session *sess, grpc_conn *gc, int32_t stream_id)
                                     : (nghttp2_nv)GRPC_NV("grpc-status", code_text);
     size_t nt = 1;
     if (code > 0)
-        trailers[nt++] = (nghttp2_nv)GRPC_NV("grpc-message", "the stub said so");
+        trailers[nt++] = (nghttp2_nv)GRPC_NV("grpc-message", gc->says);
     if (details[0])
         trailers[nt++] = (nghttp2_nv)GRPC_NV("grpc-status-details-bin", details);
     if (pushback[0])
@@ -2028,7 +2034,7 @@ static void stub_serve(it_stub *s, int lfd)
                              "rpc error: code = ResourceExhausted desc = grpc: received message "
                              "larger than max (%ld vs. %lu)",
                              req.body_len, maxbody);
-                else
+                else if (!stub_read_file(s, "maxsays", refusal, sizeof(refusal)))
                     snprintf(refusal, sizeof(refusal), "stub says %d", status);
             }
             stub_note(s, (unsigned long long)req.body_len, status);
@@ -2514,6 +2520,7 @@ static const struct {
     { "replybytes", MODE(IT_STUB_HTTP) | MODE(IT_STUB_GRPC) },
     { "bulkrule", MODE(IT_STUB_HTTP) | MODE(IT_STUB_PARALLEL) },
     { "maxbody", FAMILY | MODE(IT_STUB_GRPC) },
+    { "maxsays", MODE(IT_STUB_HTTP) | MODE(IT_STUB_GRPC) },
     { "headerbytes", MODE(IT_STUB_HTTP) },
     { "cut", MODE(IT_STUB_HTTP) },
     { "dropkept", MODE(IT_STUB_HTTP) },
@@ -2671,6 +2678,13 @@ void it_stub_max_body(it_stub *s, unsigned long long bytes, int status)
     stub_reads(s, "maxbody");
     stub_write_u64(s, "maxstatus", (unsigned long)status);
     stub_write_u64(s, "maxbody", (unsigned long)bytes);
+}
+
+void it_stub_max_says(it_stub *s, int grpc_status, const char *text)
+{
+    stub_reads(s, "maxsays");
+    stub_write_u64(s, "maxgrpc", (unsigned long)grpc_status);
+    stub_write_file(s, "maxsays", text);
 }
 
 bool it_stub_start_mode(it_stub *s, int port, const char *dir, int status, it_stub_mode mode)

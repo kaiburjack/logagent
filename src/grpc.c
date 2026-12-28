@@ -77,15 +77,30 @@ bool grpc_code_is_auth(int code)
 
 bool grpc_response_too_large(const grpc_response *r)
 {
+    static const char *const EXHAUSTED[] = {
+        "larger than max",
+        "larger than configured max",
+        "byte http.MaxBytesReader limit",
+        "exceeds maximum",
+        "exceeds the maximum configured message size",
+        "decompresses to a size larger than",
+        "exceeded while decompressing message",
+        "too large",
+    };
     if (!r->ok)
         return false;
     if (r->http_status == 413)
         return true;
-    if (r->code != GRPC_RESOURCE_EXHAUSTED || r->retry_named || !r->message)
+    if (r->retry_named || !r->message)
         return false;
-    return strstr(r->message, "larger than max") != nullptr ||
-           strstr(r->message, "exceeds maximum") != nullptr ||
-           strstr(r->message, "too large") != nullptr;
+    if (r->code == GRPC_OUT_OF_RANGE)
+        return strstr(r->message, "message length too large") != nullptr;
+    if (r->code != GRPC_RESOURCE_EXHAUSTED)
+        return false;
+    for (size_t i = 0; i < _Countof(EXHAUSTED); i++)
+        if (strstr(r->message, EXHAUSTED[i]))
+            return true;
+    return false;
 }
 
 const char *grpc_response_reason(const grpc_response *r, char *out, size_t cap)

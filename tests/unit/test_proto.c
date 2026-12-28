@@ -583,7 +583,15 @@ static void test_grpc_response_too_large(void)
 
     static const char *const SIZE[] = {
         "grpc: received message larger than max (5242880 vs. 4194304)",
-        "Received message exceeds maximum size",
+        "grpc: message after decompression larger than max (5242880 vs. 4194304)",
+        "SERVER: Received message larger than max (5242880 vs. 4194304)",
+        "gRPC message exceeds maximum size 4194304: 5242880",
+        "Decompressed gRPC message exceeds maximum size 4194304",
+        "Received message exceeds the maximum configured message size.",
+        "Received message that decompresses to a size larger than 4194304",
+        "Error decompressing: size limit, of 4194304 bytes, exceeded while decompressing message",
+        "message size 5242880 is larger than configured max 4194304",
+        "read 5242880 byte message: exceeded 4194304 byte http.MaxBytesReader limit",
         "request too large",
     };
     for (size_t i = 0; i < _Countof(SIZE); i++) {
@@ -600,8 +608,21 @@ static void test_grpc_response_too_large(void)
     r = (grpc_response){ .ok = true, .http_status = 200, .code = GRPC_RESOURCE_EXHAUSTED,
                          .message = "Quota exceeded for quota metric 'Write requests'" };
     CHECK(!grpc_response_too_large(&r));
+    r.message = "The rate of requests exceeds the maximum of 600 a minute";
+    CHECK(!grpc_response_too_large(&r));
     r.message = nullptr;
     CHECK(!grpc_response_too_large(&r));
+
+    r = (grpc_response){ .ok = true, .http_status = 200, .code = GRPC_OUT_OF_RANGE,
+                         .message = "Error, decoded message length too large: found 5242880 bytes, "
+                                    "the limit is: 4194304 bytes" };
+    CHECK(grpc_response_too_large(&r));
+    r.retry_named = true;
+    CHECK(!grpc_response_too_large(&r));
+    r = (grpc_response){ .ok = true, .http_status = 200, .code = GRPC_OUT_OF_RANGE,
+                         .message = "the offset is too large" };
+    CHECK(!grpc_response_too_large(&r));
+
     r = (grpc_response){ .ok = false, .http_status = 413, .error = "no response" };
     CHECK(!grpc_response_too_large(&r));
 }

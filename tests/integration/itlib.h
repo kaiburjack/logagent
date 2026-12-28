@@ -196,6 +196,7 @@ void it_stub_grpc_bad_frame(it_stub *s, bool yes);
 void it_stub_respond(it_stub *s, int status);
 
 void it_stub_max_body(it_stub *s, unsigned long long bytes, int status);
+void it_stub_max_says(it_stub *s, int grpc_status, const char *text);
 
 void it_stub_header_bytes(it_stub *s, unsigned long bytes);
 
