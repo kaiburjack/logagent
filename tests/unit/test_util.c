@@ -1259,6 +1259,49 @@ static void test_utf8_cut(void)
     CHECK_U64(utf8_cut(BINARY, 10, 8), 5);
 }
 
+static size_t written_len(const char *s, size_t n, bool json)
+{
+    buf b  = BUF_INIT;
+    int rc = json ? buf_append_json_escaped(&b, s, n) : buf_append_utf8_fixed(&b, s, n);
+    CHECK(rc == 0);
+    size_t len = b.len;
+    buf_free(&b);
+    return len;
+}
+
+static void test_text_cut(void)
+{
+    static const char *const PART[] = { "a", " ", "\x7f", "\"", "\\", "\n", "\r", "\t", "\b", "\f",
+                                        "\x01", "\x1f", "\xC3\xA9", "\xE2\x82\xAC",
+                                        "\xF0\x9F\x94\xA5", "\xC3", "\xF0\x9F", "\xA9", "\xFF" };
+    uint32_t x = 2463534242u;
+    for (int round = 0; round < 40; round++) {
+        buf in = BUF_INIT;
+        for (int i = 0; i < 40; i++) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            CHECK(buf_puts(&in, PART[x % _Countof(PART)]) == 0);
+        }
+        for (int json = 0; json < 2; json++) {
+            bool   ok = true;
+            size_t n  = 0;
+            for (size_t cap = 0; n < in.len && ok; cap++) {
+                n  = text_cut(in.p, in.len, cap, json);
+                ok = n <= in.len && written_len(in.p, n, json) <= cap;
+                if (n < in.len) {
+                    size_t seq = utf8_seq_len((const unsigned char *)in.p + n, in.len - n);
+                    ok         = ok && written_len(in.p, n + (seq ? seq : 1), json) > cap;
+                }
+            }
+            CHECK(ok);
+        }
+        buf_free(&in);
+    }
+    CHECK_U64(text_cut("", 0, 10, true), 0);
+    CHECK_U64(text_cut("abc", 3, SIZE_MAX, true), 3);
+}
+
 static void test_utf8_valid(void)
 {
     for (size_t n = 0; n <= 40; n++) {
@@ -1818,6 +1861,7 @@ void suite_util(void)
     test_run("buf/compact", test_buf_compact);
     test_run("buf/shrink-decays-after-spike", test_buf_shrink_decays_after_spike);
     test_run("utf8_cut", test_utf8_cut);
+    test_run("text_cut", test_text_cut);
     test_run("utf8_valid", test_utf8_valid);
     test_run("buf_append_utf8_fixed", test_buf_append_utf8_fixed);
     test_run("mem_find/agrees-with-a-byte-loop", test_mem_find);

@@ -96,6 +96,7 @@ typedef struct {
 [[nodiscard]] LA_VPRINTF(2) int buf_vprintf(buf *b, const char *fmt, va_list ap);
 [[nodiscard]] int buf_append_json_escaped(buf *b, const char *s, size_t n);
 [[nodiscard]] size_t utf8_cut(const char *s, size_t len, size_t cap);
+[[nodiscard]] size_t text_cut(const char *s, size_t len, size_t cap, bool json);
 
 [[nodiscard]] size_t utf8_seq_len(const unsigned char *p, size_t avail);
 

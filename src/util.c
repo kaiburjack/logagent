@@ -666,6 +666,30 @@ size_t utf8_cut(const char *s, size_t len, size_t cap)
     return n;
 }
 
+static size_t json_byte_len(unsigned char c)
+{
+    if (c >= 0x20)
+        return c == '"' || c == '\\' ? 2 : 1;
+    return c == '\n' || c == '\r' || c == '\t' || c == '\b' || c == '\f' ? 2 : 6;
+}
+
+size_t text_cut(const char *s, size_t len, size_t cap, bool json)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    size_t               n = 0;
+    while (n < len) {
+        size_t seq  = p[n] < 0x80 ? 1 : utf8_seq_len(p + n, len - n);
+        size_t cost = seq ? seq : 3;
+        if (json && p[n] < 0x80)
+            cost = json_byte_len(p[n]);
+        if (cost > cap)
+            break;
+        cap -= cost;
+        n += seq ? seq : 1;
+    }
+    return n;
+}
+
 bool utf8_valid_walk(const char *s, size_t n)
 {
     const unsigned char *p = (const unsigned char *)s;

@@ -1508,12 +1508,9 @@ static int fit_entry(gcp_sink *gs, const record *r, record_text msg, size_t befo
                 break;
             over = saved < over ? over - saved : 0;
         }
-        if (over && gs->fit.msg_len) {
-            uint64_t share = gs->msg_enc > over
-                                 ? (uint64_t)gs->fit.msg_len * (gs->msg_enc - over) / gs->msg_enc
-                                 : 0;
-            gs->fit.msg_len = utf8_cut(msg.p, msg.len, (size_t)share);
-        }
+        if (over && gs->fit.msg_len)
+            gs->fit.msg_len = text_cut(msg.p, gs->fit.msg_len,
+                                       gs->msg_enc > over ? gs->msg_enc - over : 0, !is_grpc(gs));
         gs->body.len = before;
         if (encode_one(gs, r, msg, first) != 0) {
             rc = -1;

@@ -491,29 +491,18 @@ static int encode_entry(es_sink *es, buf *b, const record *r, record_text msg)
 static int fit_document(es_sink *es, buf *b, const record *r, record_text msg,
                         size_t before, size_t *len)
 {
-    enum { ROUNDS = 8 };
     static constexpr size_t MARK = 64;
-    int rc = 0;
+    size_t over = *len - ES_MAX_DOC + MARK;
 
     es->cut     = true;
-    es->cut_len = msg.len;
-    for (int round = 0; round < ROUNDS && *len > ES_MAX_DOC && es->cut_len; round++) {
-        size_t   over  = *len - ES_MAX_DOC + MARK;
-        uint64_t share = es->msg_enc > over
-                             ? (uint64_t)es->cut_len * (es->msg_enc - over) / es->msg_enc
-                             : 0;
-        es->cut_len = utf8_cut(msg.p, es->cut_len, (size_t)share);
-        b->len      = before;
-        if (encode_entry(es, b, r, msg) != 0) {
-            rc = -1;
-            break;
-        }
-        *len = b->len - before;
-    }
-    if (rc == 0 && *len <= ES_MAX_DOC)
-        rc = 1;
-    es->cut = false;
-    return rc;
+    es->cut_len = text_cut(msg.p, msg.len, es->msg_enc > over ? es->msg_enc - over : 0, true);
+    b->len      = before;
+    int rc      = encode_entry(es, b, r, msg);
+    es->cut     = false;
+    if (rc != 0)
+        return -1;
+    *len = b->len - before;
+    return *len <= ES_MAX_DOC;
 }
 
 static bool encode_gave_up(es_sink *es, uint32_t written, uint32_t from)

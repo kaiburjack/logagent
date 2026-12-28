@@ -394,19 +394,7 @@ static size_t body_that_fits(record_text msg, size_t room, bool repair)
 {
     if (!repair)
         return room >= msg.len ? SIZE_MAX : utf8_cut(msg.p, msg.len, room);
-
-    // Match buf_append_utf8_fixed. Only malformed bytes expand to U+FFFD.
-    const unsigned char *p = (const unsigned char *)msg.p;
-    size_t               keep = 0;
-    while (keep < msg.len && room) {
-        size_t seq  = p[keep] < 0x80 ? 1 : utf8_seq_len(p + keep, msg.len - keep);
-        size_t cost = seq ? seq : 3;
-        if (cost > room)
-            break;
-        room -= cost;
-        keep += seq ? seq : 1;
-    }
-    return keep;
+    return text_cut(msg.p, msg.len, room, false);
 }
 
 static bool encode_tail(otlp_sink *os, buf *b, const record *r, bool cut)

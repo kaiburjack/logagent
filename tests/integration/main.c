@@ -5221,6 +5221,50 @@ static bool es_last_ndjson(const it_stub *stub, bool gzipped, buf *out)
     return buf_append(out, raw, n) == 0 && buf_putc(out, '\0') == 0;
 }
 
+static size_t append_uneven_cri(const char *path, char head, size_t heads, char tail, size_t tails)
+{
+    size_t len  = heads + tails;
+    char  *line = malloc(len);
+    CHECK(line != nullptr);
+    if (!line)
+        return 0;
+    memset(line, head, heads);
+    memset(line + heads, tail, tails);
+    append_long_cri(path, line, len);
+    free(line);
+    return len;
+}
+
+static void scenario_es_cuts_an_uneven_document_to_fit(void)
+{
+    static const struct {
+        char   head, tail;
+        size_t heads, tails;
+    } LINE[] = { { '\x01', 'x', 160000, 102000 }, { 'x', '\x01', 60000, 190000 } };
+    for (size_t i = 0; i < _Countof(LINE); i++) {
+        env e;
+        env_init(&e);
+        it_stub stub;
+        int     port = next_port();
+        es_stub_start(&stub, port, &e, 200);
+        char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+        append_uneven_cri(log, LINE[i].head, LINE[i].heads, LINE[i].tail, LINE[i].tails);
+        es_config(&e, port, "    index: logs-k8s\n    batch_timeout: 100ms\n");
+        env_start_config(&e);
+
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"es\"}", 1, 10000));
+        CHECK_U64(metric_now(e.port, "logagent_es_documents_cut_total{sink=\"es\"}"), 1);
+        CHECK_U64(metric_now(e.port, "logagent_sink_dropped_total{sink=\"es\"}"), 0);
+        unsigned long long sent = it_stub_body_bytes(&stub);
+        CHECK(sent > (1u << 20) - 1024 && sent <= 1u << 20);
+
+        env_stop(&e);
+        it_stub_stop(&stub);
+        free(log);
+        env_done(&e);
+    }
+}
+
 static void es_cuts_a_document_past_its_limit(const char *compression)
 {
     env e;
@@ -7595,6 +7639,37 @@ static void scenario_gcp_cuts_an_oversized_entry_to_fit(void)
     gcp_stubs_stop(&g);
     free(log);
     env_done(&e);
+}
+
+static void scenario_gcp_cuts_an_uneven_entry_to_fit(void)
+{
+    static const struct {
+        char   head, tail;
+        size_t heads, tails;
+    } LINE[] = { { '\a', 'x', 30000, 230000 }, { 'x', '\a', 200000, 60000 } };
+    for (size_t i = 0; i < _Countof(LINE); i++) {
+        env e;
+        env_init(&e);
+        gcp_stubs g;
+        gcp_stubs_start(&g, &e, 200);
+        char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+        append_uneven_cri(log, LINE[i].head, LINE[i].heads, LINE[i].tail, LINE[i].tails);
+        gcp_config(&e, &g, "");
+        env_start_config(&e);
+
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+        CHECK_U64(metric_now(e.port, "logagent_gcp_entries_cut_total{sink=\"gcp\"}"), 1);
+        CHECK_U64(metric_now(e.port, "logagent_sink_dropped_total{sink=\"gcp\"}"), 0);
+        static char body[512 * 1024];
+        size_t      sent = it_stub_last_body(&g.api, body, sizeof(body));
+        CHECK(sent > 256 * 1024 - 1024 && sent <= 256 * 1024);
+        CHECK_U64(times_in(body, "\"truncated\":\"true\""), 1);
+
+        env_stop(&e);
+        gcp_stubs_stop(&g);
+        free(log);
+        env_done(&e);
+    }
 }
 
 static void scenario_gcp_leaves_out_a_field_too_large_to_send(void)
@@ -28460,6 +28535,37 @@ static void scenario_grpc_gcp_an_application_label_leaves_the_node(void)
     env_done(&e);
 }
 
+static void scenario_gcp_grpc_cuts_an_uneven_line_to_fit(void)
+{
+    static const struct {
+        char   head, tail;
+        size_t heads, tails;
+    } LINE[] = { { '\xff', '"', 60000, 200000 }, { '"', '\xff', 200000, 60000 } };
+    for (size_t i = 0; i < _Countof(LINE); i++) {
+        env e;
+        env_init(&e);
+        grpc_gcp gg;
+        grpc_gcp_start(&gg, &e);
+        char *log = it_make_container_dir(e.root, "prod", "api-0", UID_A, "app", "0.log");
+        append_uneven_cri(log, LINE[i].head, LINE[i].heads, LINE[i].tail, LINE[i].tails);
+        grpc_gcp_config(&e, &gg, "");
+        env_start_config(&e);
+
+        CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 1, 10000));
+        CHECK_U64(metric_now(e.port, "logagent_gcp_entries_cut_total{sink=\"gcp\"}"), 1);
+        CHECK(grpc_last_request(&gg.api));
+        pb_field entry, mark;
+        CHECK(grpc_entry(0, &entry));
+        CHECK(entry.len > 256 * 1024 - 1024 && entry.len <= 256 * 1024);
+        CHECK(grpc_entry_label(&entry, "truncated", &mark) && pb_str_is(&mark, "true"));
+
+        env_stop(&e);
+        grpc_gcp_stop(&gg);
+        free(log);
+        env_done(&e);
+    }
+}
+
 static void scenario_gcp_grpc_cuts_a_line_at_the_limit(void)
 {
     for (int as_json = 0; as_json < 2; as_json++) {
@@ -31337,7 +31443,7 @@ static void scenario_otlp_sizes_resource_and_body(void)
     if (overhead < MIB) {
         for (unsigned i = 0; i < 3; i++) {
             before = it_stub_body_bytes(&stub);
-            memset(line, 'a', LIMIT);
+            memset(line, '"', LIMIT);
             // First, one UTF-8 replacement makes the body fit exactly.
             // Then a single extra byte requires a truncation marker.
             if (i != 2)
@@ -35352,6 +35458,7 @@ int main(int argc, char **argv)
              scenario_es_cuts_a_document_past_its_limit_gzip);
     test_run("es cuts a document past its limit, none",
              scenario_es_cuts_a_document_past_its_limit_none);
+    test_run("es cuts an uneven document to fit", scenario_es_cuts_an_uneven_document_to_fit);
     test_run("es counts a cut document once", scenario_es_counts_a_cut_document_once);
     test_run("es gzips a large request", scenario_es_gzips_a_large_request);
     test_run("es sink drops a rejected document", scenario_es_drops_a_rejected_document);
@@ -35780,6 +35887,7 @@ int main(int argc, char **argv)
     test_run("cloud logging records what it had to do", scenario_gcp_record_markers);
     test_run("cloud logging cuts an oversized entry to fit",
              scenario_gcp_cuts_an_oversized_entry_to_fit);
+    test_run("cloud logging cuts an uneven entry to fit", scenario_gcp_cuts_an_uneven_entry_to_fit);
     test_run("cloud logging leaves out a field too large to send",
              scenario_gcp_leaves_out_a_field_too_large_to_send);
     test_run("cloud logging drops what cannot be made to fit",
@@ -35968,6 +36076,8 @@ int main(int argc, char **argv)
              scenario_grpc_gcp_says_a_token_too_long);
     test_run("cloud logging over grpc refreshes the token", scenario_grpc_gcp_refreshes_token);
     test_run("cloud logging over grpc drops and retries", scenario_grpc_gcp_drops_and_retries);
+    test_run("cloud logging over grpc cuts an uneven line to fit",
+             scenario_gcp_grpc_cuts_an_uneven_line_to_fit);
     test_run("cloud logging over grpc cuts a line at the limit",
              scenario_gcp_grpc_cuts_a_line_at_the_limit);
     test_run("cloud logging over grpc holds what was cut short",
