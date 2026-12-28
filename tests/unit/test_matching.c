@@ -1792,6 +1792,114 @@ static void test_restored_time_field_layout(void)
     rig_down(&r);
 }
 
+static void test_a_rejected_time_comes_on_top(void)
+{
+    static const struct {
+        uint32_t max, others, sets, kept, warned;
+    } rows[] = {
+        { 4, 3, 0, 1, 0 },     { 4, 4, 0, 1, 0 },     { 4, 9, 0, 1, 0 },
+        { 1, 1, 3, 1, 0 },     { 125, 125, 2, 1, 0 }, { 126, 126, 2, 0, 1 },
+        { 126, 125, 2, 1, 0 }, { 128, 127, 0, 1, 0 }, { 128, 128, 0, 0, 1 },
+        { 0, 3, 0, 0, 0 },     { 0, 3, 2, 0, 0 },
+    };
+    for (size_t i = 0; i < 2 * _Countof(rows); i++) {
+        uint32_t max    = rows[i / 2].max, others = rows[i / 2].others, sets = rows[i / 2].sets;
+        uint32_t lifted = others < max ? others : max;
+        bool     kept   = rows[i / 2].kept, message = i % 2 == 0;
+        buf      yaml = { 0 }, line = { 0 };
+        bool     made = buf_printf(&yaml,
+                                   "parse: {json: {max_fields: %u}}\n"
+                                   "sinks: [{name: a, type: loki, url: 'http://loki/loki/api/v1/push'}]\n"
+                                   "routes: [{match: {}, sinks: [a]}]\n", max) == 0;
+        for (uint32_t k = 0; k < sets; k++)
+            made &= buf_printf(&yaml, "%s  - set: {set%u: x}\n", k ? "" : "edit:\n", k) == 0;
+        made &= buf_printf(&line, "{\"time\":\"2024-08-21T10:11:12Z\",\"msg\":%s",
+                           message ? "\"m\"" : "null") == 0;
+        for (uint32_t k = 0; k < others; k++)
+            made &= buf_printf(&line, ",\"f%u\":%u", k, k) == 0;
+        CHECK(made && buf_append(&yaml, "", 1) == 0 && buf_append(&line, "}", 2) == 0);
+
+        rig r;
+        if (!rig_up(&r, yaml.p, nullptr))
+            return;
+        sink a = { 0 };
+        CHECK(sink_init(&a, "a", &keeps, 16, 1u << 20));
+        sink *sinks[] = { &a };
+        pipeline_configure(r.pipe, r.cfg, sinks, 1);
+        source  *src    = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 64);
+        uint64_t warned = log_said_count(LOG_WARN);
+        for (unsigned again = 0; again < 3; again++) {
+            CHECK(emit_line(r.pipe, src, 10 * (again + 1), line.p));
+            CHECK(head_has(&a, "time", "2024-08-21T10:11:12Z") == kept);
+            for (uint32_t k = 0; k < lifted + sets; k++) {
+                char key[16], val[16];
+                bool set = k >= lifted;
+                snprintf(key, sizeof(key), set ? "set%u" : "f%u", set ? k - lifted : k);
+                snprintf(val, sizeof(val), set ? "x" : "%u", k);
+                CHECK(head_has(&a, key, val));
+            }
+            record *rec = rqueue_pop(&a.q);
+            CHECK(rec != nullptr);
+            if (rec) {
+                CHECK_U64(rec->field_count, lifted + sets + kept);
+                CHECK_U64(record_message_len(rec), message ? 1 : line.len - 1);
+                record_release(rec);
+            }
+        }
+        CHECK_U64(log_said_count(LOG_WARN), warned + (message ? rows[i / 2].warned : 0));
+        source_release(src);
+        sink_destroy(&a);
+        rig_down(&r);
+        buf_free(&yaml);
+        buf_free(&line);
+    }
+}
+
+static void test_a_rejected_time_that_is_no_field(void)
+{
+#define JSON_LINE "{\"time\":\"2024-08-21T10:11:12Z\",\"msg\":\"m\"}"
+#define PAIR_LINE "start time=2024-08-21T10:11:12Z"
+#define FORMAT(message)                                                                      \
+    "json: {max_field_bytes: 19}, text: {use: custom}, library: {version: 1, "               \
+    "patterns: {row: {scan: [{until: {delimiter: ' ', as: title}}, {pairs: {as: kv}}]}}, "   \
+    "formats: {custom: {rules: [{pattern: row, emit: {" message                              \
+    "time: {from: kv, keys: time_keys, consume: true}, fields: {from: kv}}}], fallback: raw}}}"
+    static const struct {
+        const char *parse, *line, *msg;
+        bool        field, warned;
+    } rows[] = {
+        { "json: {max_field_bytes: 20}", JSON_LINE, "m", true, false },
+        { "json: {max_field_bytes: 19}", JSON_LINE, "m", false, true },
+        { "json: {max_field_bytes: 19}", "{\"time\":\"2024-08-21T10:11:12Z\"}",
+          "{\"time\":\"2024-08-21T10:11:12Z\"}", false, false },
+        { "json: {lift_fields: false}", JSON_LINE, "m", false, false },
+        { FORMAT("message: title, "), PAIR_LINE, "start", false, true },
+        { FORMAT(""), PAIR_LINE, PAIR_LINE, false, false },
+    };
+#undef JSON_LINE
+#undef PAIR_LINE
+#undef FORMAT
+    for (size_t i = 0; i < _Countof(rows); i++) {
+        char yaml[600];
+        snprintf(yaml, sizeof(yaml), "parse: {%s}\n", rows[i].parse);
+        rig r;
+        if (!rig_up(&r, yaml, nullptr))
+            return;
+        source  *src    = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 64);
+        uint64_t warned = log_said_count(LOG_WARN);
+        entry e = { .src = src, .line_count = 1, .ts_ns = UINT64_C(1780000000000000000),
+                    .msg = rows[i].line, .msg_len = strlen(rows[i].line) };
+        parsed_line pl;
+        CHECK_U64(pipeline_preview(r.pipe, &e, &pl), e.ts_ns);
+        CHECK(pl.has_ts && pl.lift_incomplete == !rows[i].field);
+        CHECK_MEM(pl.msg, pl.msg_len, rows[i].msg);
+        CHECK_U64(pl.field_count, rows[i].field);
+        CHECK_U64(log_said_count(LOG_WARN), warned + rows[i].warned);
+        source_release(src);
+        rig_down(&r);
+    }
+}
+
 static uint64_t stored_time(rig *r, const char *line, uint64_t stamp, bool malformed)
 {
     source src = { .pod = ID };
@@ -2420,6 +2528,8 @@ void suite_matching(void)
     test_run("matching/custom-selector-precedence", test_custom_selector_precedence);
     test_run("matching/restored-time-field-layout", test_restored_time_field_layout);
     test_run("matching/restored-time-field-key-limit", test_restored_time_field_key_limit);
+    test_run("matching/a-rejected-time-comes-on-top", test_a_rejected_time_comes_on_top);
+    test_run("matching/a-rejected-time-that-is-no-field", test_a_rejected_time_that_is_no_field);
     test_run("matching/missing-digits-come-from-the-stamp", test_missing_digits_come_from_the_stamp);
     test_run("matching/filled-times-keep-the-order", test_filled_times_keep_the_order);
     test_run("matching/rejected-entries-keep-preference",

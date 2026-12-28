@@ -3501,10 +3501,14 @@ timestamps in `Z` is an hour or two ahead). To a parser, `"t": 3` is the third s
 milliseconds written as seconds are the year 50000.
 
 Outside the window, the record keeps the CRI stamp, the member goes back on it as the field it
-was (when fields are lifted), and `logagent_records_restamped_total` counts it. The window is
-relative to the line's own CRI stamp, not the clock, so a backlog read days late is judged by when
-it was written. Lines in Docker's own JSON format have no such stamp and are judged by when they are
-read.
+was (when fields are lifted), and `logagent_records_restamped_total` counts it. This field comes on
+top of `max_fields`. A record holds 128 fields, counting those that [edit rules](#editing-fields)
+may set. If it has no room, or the time is longer than `max_field_bytes`, the time is left out. The
+agent logs the first one that is lost in this way.
+
+The window is relative to the line's own CRI stamp, not the clock, so a backlog read days late is
+judged by when it was written. Lines in Docker's own JSON format have no such stamp and are judged
+by when they are read.
 
 **Digits a line's time leaves out are filled in from the CRI stamp.** Many loggers write whole
 seconds or milliseconds, so lines of the same second or millisecond would share one timestamp.

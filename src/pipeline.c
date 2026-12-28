@@ -91,6 +91,7 @@ struct pipeline {
     uint32_t route_unmade_tables;
     bool     edit_unmade_said;
     bool     route_unmade_said;
+    bool     time_lost_said;
 
     bool workload_labels;
 
@@ -1173,13 +1174,11 @@ uint32_t pipeline_room(void *ud)
 static constexpr uint64_t BELIEVED_BEFORE_NS = UINT64_C(24) * 3600 * 1000000000;
 static constexpr uint64_t BELIEVED_AFTER_NS  = UINT64_C(5) * 60 * 1000000000;
 
-static void restore_time_field(parsed_line *pl, const json_parse_config *cfg)
+static bool restore_time_field(parsed_line *pl, const json_parse_config *cfg, uint32_t adds)
 {
-    if (!cfg->lift_fields || !pl->ts_key_len || pl->ts_key_len > PARSE_MAX_KEY_BYTES ||
-        pl->ts_val_len > cfg->max_field_bytes) {
-        pl->lift_incomplete = true;
-        return;
-    }
+    if (!pl->ts_key_len || pl->ts_key_len > PARSE_MAX_KEY_BYTES ||
+        pl->ts_val_len > cfg->max_field_bytes)
+        return false;
 
     // The verified names and value lengths describe the projection before
     // restoring the timestamp. Neither a replacement nor an append can
@@ -1191,19 +1190,40 @@ static void restore_time_field(parsed_line *pl, const json_parse_config *cfg)
             f->val     = pl->ts_val;
             f->val_len = pl->ts_val_len;
             pl->lift_incomplete = true;
-            return;
+            return true;
         }
     }
-    if (pl->field_count >= PARSE_MAX_FIELDS || pl->field_count >= cfg->max_fields) {
-        pl->lift_incomplete = true;
-        return;
-    }
+    if (pl->field_count + adds >= PARSE_MAX_FIELDS)
+        return false;
     pl->fields[pl->field_count++] = (log_field){ .key     = pl->ts_key,
                                                  .key_len = pl->ts_key_len,
                                                  .val     = pl->ts_val,
                                                  .val_len = pl->ts_val_len };
     pl->key_bloom |= key_bloom_bit(pl->ts_key, pl->ts_key_len);
     pl->keys_plain = false;
+    return true;
+}
+
+static bool whole_line(const parsed_line *pl, const entry *e)
+{
+    return !pl->msg || (pl->msg == e->msg && pl->msg_len == e->msg_len);
+}
+
+static void keep_rejected_time(pipeline *p, parsed_line *pl, const entry *e)
+{
+    const json_parse_config *cfg   = &p->cfg->json;
+    bool                     lifts = cfg->lift_fields && cfg->max_fields;
+    if (lifts && restore_time_field(pl, cfg, p->edits ? p->edits->adds : 0))
+        return;
+    pl->lift_incomplete = true;
+    if (!lifts || whole_line(pl, e) || p->time_lost_said)
+        return;
+    p->time_lost_said = true;
+    char who[SOURCE_DESCRIBE_MAX];
+    log_warn("%s: a line's own time is outside the trusted window and is lost: its record has no "
+             "room to keep it as a field. A record holds %d fields, less those that edit rules "
+             "may set, and a value has at most parse.json.max_field_bytes. This is said once",
+             source_describe(e->src, who, sizeof who), PARSE_MAX_FIELDS);
 }
 
 static uint64_t filled_time(uint64_t own, uint8_t digits, uint64_t stamp)
@@ -1232,7 +1252,7 @@ static uint64_t believed_time(pipeline *p, parsed_line *pl, const entry *e, bool
         return e->malformed ? pl->ts_ns : filled_time(pl->ts_ns, pl->ts_digits, e->ts_ns);
     *restamped = true;
     if (pl->ts_key)
-        restore_time_field(pl, &p->cfg->json);
+        keep_rejected_time(p, pl, e);
     else if (pl->msg == e->msg && pl->msg_len == e->msg_len)
         // A positional access timestamp now survives only in the raw line.
         pl->lift_incomplete = true;
@@ -1378,7 +1398,7 @@ static void parse_event(pipeline *p, const entry *e, parsed_line *pl, parse_stat
     if (!prog || !format_infers(prog))
         infer_default(e, pl);
 
-    status->message = e->made || (pl->msg && !(pl->msg == e->msg && pl->msg_len == e->msg_len));
+    status->message = e->made || !whole_line(pl, e);
     if (!pl->msg) {
         pl->msg     = e->msg;
         pl->msg_len = e->msg_len;
