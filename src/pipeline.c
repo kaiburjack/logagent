@@ -1279,6 +1279,12 @@ static pat_context format_context(pipeline *p, const entry *e, const parsed_line
     };
 }
 
+static bool compact_event_without_level(const parsed_line *pl)
+{
+    return pl->ts_key_len == 2 && mem_eq("@t", pl->ts_key, 2) &&
+           !parsed_line_has_key(pl, "@l", 2, key_name_bit("@l"));
+}
+
 static void infer_default(const entry *e, parsed_line *pl)
 {
     if (!e->made &&
@@ -1289,7 +1295,11 @@ static void infer_default(const entry *e, parsed_line *pl)
     if (e->joined && pl->severity == LOG_SEV_UNKNOWN &&
         multiline_python_exception(e->msg, e->msg_len))
         pl->severity = LOG_SEV_ERROR;
-    if (pl->severity == LOG_SEV_UNKNOWN && pl->field_count && !e->made) {
+    if (pl->severity != LOG_SEV_UNKNOWN)
+        return;
+    if (compact_event_without_level(pl)) {
+        pl->severity = LOG_SEV_INFO;
+    } else if (pl->field_count && !e->made) {
         uint32_t first = 0, end = pl->field_count;
         // Only a completely verified layout preserves the positions of
         // possible level and status fields. Keep their original priority.

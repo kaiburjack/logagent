@@ -277,6 +277,58 @@ static void test_explicit_json_and_inference(void)
     teardown(&f);
 }
 
+static void test_level_from_the_configured_names(void)
+{
+    static const struct {
+        const char  *line;
+        log_severity want;
+        uint32_t     fields;
+    } rows[] = {
+        { "{\"LogLevel\":\"Error\",\"n\":1}", LOG_SEV_ERROR, 1 },
+        { "{\"LogLevel\":2,\"n\":1}", LOG_SEV_UNKNOWN, 2 },
+        { "{\"Level\":\"2\",\"level\":\"3\"}", LOG_SEV_ERROR, 1 },
+        { "{\"level\":2,\"n\":1}", LOG_SEV_FATAL, 1 },
+        { "{\"level\":\"\",\"LogLevel\":\"\"}", LOG_SEV_UNKNOWN, 2 },
+    };
+    fixture f;
+    compile(&f, "version: 1\n"
+        "patterns:\n"
+        "  obj: {scan: [{json: {as: obj}}]}\n"
+        "formats:\n"
+        "  custom:\n"
+        "    json: explicit\n"
+        "    rules:\n"
+        "      - pattern: obj\n"
+        "        emit:\n"
+        "          severity: {from: obj, keys: severity_keys, consume: true}\n"
+        "          fields: {from: obj}\n"
+        "    fallback: raw\n");
+    for (size_t i = 0; i < _Countof(rows); i++) {
+        CHECK(run(&f, rows[i].line));
+        CHECK_U64(f.out.severity, rows[i].want);
+        CHECK_U64(f.out.field_count, rows[i].fields);
+    }
+    teardown(&f);
+
+    static const char *const severities[] = {
+        "obj.LogLevel", "{from: obj, keys: severity_keys, map: {'3': error}}",
+        "{from: obj, keys: severity_keys, ranges: {'2..4': error}}",
+    };
+    for (size_t i = 0; i < _Countof(severities); i++) {
+        char yaml[400];
+        snprintf(yaml, sizeof(yaml),
+                 "version: 1\n"
+                 "patterns: {obj: {scan: [{json: {as: obj}}]}}\n"
+                 "formats:\n"
+                 "  custom: {json: explicit, rules: [{pattern: obj, emit: {severity: %s}}], fallback: raw}\n",
+                 severities[i]);
+        compile(&f, yaml);
+        CHECK(run(&f, "{\"LogLevel\":3}"));
+        CHECK_U64(f.out.severity, LOG_SEV_ERROR);
+        teardown(&f);
+    }
+}
+
 static void test_preference_and_includes(void)
 {
     fixture f;
@@ -1403,6 +1455,7 @@ void suite_format(void)
     test_run("format/ranked-keys-and-consumption", test_ranked_keys_and_consumption);
     test_run("format/pg-detail-projection", test_pg_detail_projection);
     test_run("format/explicit-json-and-inference", test_explicit_json_and_inference);
+    test_run("format/level-from-the-configured-names", test_level_from_the_configured_names);
     test_run("format/preference-and-includes", test_preference_and_includes);
     test_run("format/lists-and-required-values", test_lists_and_required_values);
     test_run("format/required-time-defaults", test_required_time_defaults);

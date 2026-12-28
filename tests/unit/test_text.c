@@ -309,6 +309,51 @@ static void test_logfmt_indexed_fields(void)
     }
 }
 
+static void test_other_names_in_logfmt(void)
+{
+    static const struct {
+        const char  *line, *msg;
+        log_severity sev;
+        uint32_t     fields;
+    } rows[] = {
+        { "levelname=ERROR name=shop message=down", "down", LOG_SEV_ERROR, 1 },
+        { "log.level=warn name=shop message=down", "down", LOG_SEV_WARN, 1 },
+        { "Timestamp=2026-12-27T20:00:00Z Level=Warning msg=down", "down", LOG_SEV_WARN, 0 },
+        { "Timestamp=2026-12-27T20:00:00Z Level=2 msg=down", "down", LOG_SEV_UNKNOWN, 1 },
+        { "Level= msg=down x=1", "down", LOG_SEV_UNKNOWN, 2 },
+        { "level=2 Level=Warning msg=down", "down", LOG_SEV_FATAL, 1 },
+    };
+    json_parse_config cfg = limits();
+    for (unsigned indexed = 0; indexed < 2; indexed++) {
+        if (indexed)
+            parse_config_index(&cfg);
+        for (size_t i = 0; i < _Countof(rows); i++) {
+            for (unsigned again = 0; again < 4; again++) {
+                parsed_line pl = { 0 };
+                CHECK(text_parse(TEXT_LOGFMT, scratch_arena(), &cfg, rows[i].line,
+                                 strlen(rows[i].line), &pl));
+                CHECK_MEM(pl.msg, pl.msg_len, rows[i].msg);
+                CHECK_U64(pl.severity, rows[i].sev);
+                CHECK_U64(pl.field_count, rows[i].fields);
+            }
+        }
+    }
+
+    static const char *const plain[] = {
+        "method=GET remote_addr=10.0.0.7 line=12 location=shop request=1 address=a labels=b",
+        "method=GET logger=a length=1 event=b app=c error=d duration=3ms short_message=e",
+    };
+    for (size_t i = 0; i < _Countof(plain); i++) {
+        parsed_line pl = { 0 };
+        for (unsigned again = 0; again < 80; again++) {
+            pl = (parsed_line){ 0 };
+            CHECK(text_parse_logfmt_scan(scratch_arena(), &cfg, plain[i], strlen(plain[i]), &pl,
+                                         nullptr));
+        }
+        CHECK(pl.layout_id != 0);
+    }
+}
+
 static void test_logfmt_role_collisions(void)
 {
     static const char line[] = "response_code=503 user_agent=client request_id=abc "
@@ -4328,6 +4373,7 @@ void suite_text(void)
     test_run("text/no-word-is-lost", test_no_word_is_lost);
     test_run("text/pairs-without-a-role-stay-fields", test_pairs_without_a_role_stay_fields);
     test_run("text/logfmt-indexed-fields", test_logfmt_indexed_fields);
+    test_run("text/other-names-in-logfmt", test_other_names_in_logfmt);
     test_run("text/logfmt-role-collisions", test_logfmt_role_collisions);
     test_run("text/logfmt-probe", test_logfmt_probe);
     test_run("text/logfmt-crlf", test_logfmt_crlf);

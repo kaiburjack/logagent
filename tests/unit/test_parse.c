@@ -1757,7 +1757,7 @@ static void test_no_member_is_lost(void)
 {
     static const char *const names[] = {
         "msg", "message", "log", "level", "severity", "lvl", "time", "ts", "timestamp",
-        "@timestamp", "t", "user", "status", "a.b",
+        "@timestamp", "t", "user", "status", "a.b", "@l", "@t", "Level", "Timestamp",
     };
     static const struct {
         const char *json, *text;
@@ -1809,7 +1809,7 @@ static void test_no_member_is_lost(void)
             if (!found && is_text(pl.ts_key, pl.ts_key_len, key))
                 found = is_text(pl.ts_val, pl.ts_val_len, text[i]);
             if (!found && log_severity_parse(text[i], strlen(text[i]), &sev) && sev == pl.severity &&
-                strchr("ls", key[0]))
+                strchr("ls@L", key[0]))
                 found = !levels++;
             test_checks++;
             if (!found)
@@ -1960,6 +1960,117 @@ static void test_the_name_of_a_numbered_level(void)
     setup();
 }
 
+static void test_loggers_with_other_names(void)
+{
+    static const struct {
+        const char  *line, *msg;
+        log_severity sev;
+        uint32_t     fields;
+        bool         ts;
+    } rows[] = {
+        { "{\"@t\":\"2026-12-27T20:00:00.0000#Z\",\"@mt\":\"Order {Id} failed\",\"@l\":\"Error\","
+          "\"Id\":#}", nullptr, LOG_SEV_ERROR, 2, true },
+        { "{\"@t\":\"2026-12-27T20:00:00.0000#Z\",\"@m\":\"Order # failed\",\"@i\":\"7a8b9c0d\","
+          "\"@l\":\"Warning\",\"Id\":#}", nullptr, LOG_SEV_WARN, 3, true },
+        { "{\"Timestamp\":\"2026-12-27T20:00:00.0000#+01:00\",\"Level\":\"Fatal\","
+          "\"MessageTemplate\":\"Order {Id} failed\",\"Properties\":{\"Id\":#}}",
+          nullptr, LOG_SEV_FATAL, 2, true },
+        { "{\"Timestamp\":\"2026-12-27T20:00:00.0000#+01:00\",\"Level\":\"Verbose\","
+          "\"MessageTemplate\":\"Order {Id} failed\",\"RenderedMessage\":\"Order # failed\"}",
+          nullptr, LOG_SEV_TRACE, 2, true },
+        { "{\"Timestamp\":\"2026-12-27T20:00:00.0#Z\",\"EventId\":#,\"LogLevel\":\"Critical\","
+          "\"Category\":\"Shop.Orders\",\"Message\":\"Order # failed\",\"State\":{\"Id\":#}}",
+          nullptr, LOG_SEV_FATAL, 4, true },
+        { "{\"@timestamp\":\"2026-12-27T20:00:00.#Z\",\"log.level\":\"WARN\","
+          "\"message\":\"Order # failed\",\"ecs.version\":\"1.2.0\"}",
+          "Order # failed", LOG_SEV_WARN, 1, true },
+        { "{\"asctime\":\"2026-12-27 20:00:00,#\",\"levelname\":\"CRITICAL\",\"name\":\"shop\","
+          "\"message\":\"Order # failed\"}", "Order # failed", LOG_SEV_FATAL, 2, false },
+    };
+    setup();
+    parse_config_index(&g_cfg);
+    for (size_t r = 0; r < _Countof(rows); r++) {
+        char         line[300], msg[60];
+        parse_layout layout = { 0 };
+        parsed_line  pl;
+        for (int i = 100; i < 160; i++) {
+            fill_number(line, sizeof(line), rows[r].line, i);
+            check_cached(&layout, line);
+        }
+        CHECK_U64(layout.keys.count, 1);
+        CHECK(run(line, &pl));
+        if (rows[r].msg)
+            fill_number(msg, sizeof(msg), rows[r].msg, 159);
+        CHECK_MEM(pl.msg, pl.msg_len, rows[r].msg ? msg : line);
+        CHECK_U64(pl.severity, rows[r].sev);
+        CHECK_U64(pl.has_ts, rows[r].ts);
+        CHECK_U64(pl.field_count, rows[r].fields);
+    }
+    setup();
+}
+
+static void test_the_first_names_go_first(void)
+{
+    setup();
+    parsed_line pl;
+    CHECK(run("{\"@l\":\"Error\",\"Level\":\"Error\",\"LogLevel\":\"Error\",\"levelname\":\"ERROR\","
+              "\"log.level\":\"ERROR\",\"lvl\":\"debug\",\"@t\":1756000001,\"Timestamp\":1756000002,"
+              "\"t\":1756000003}", &pl));
+    CHECK_U64(pl.severity, LOG_SEV_DEBUG);
+    CHECK_U64(pl.ts_ns, UINT64_C(1756000003000000000));
+    CHECK_U64(pl.field_count, 7);
+
+    CHECK(run("{\"@t\":1756000001,\"@l\":\"Error\",\"Level\":\"Warning\","
+              "\"Timestamp\":1756000002}", &pl));
+    CHECK_U64(pl.severity, LOG_SEV_ERROR);
+    CHECK_U64(pl.ts_ns, UINT64_C(1756000001000000000));
+    CHECK_U64(pl.field_count, 2);
+}
+
+static void test_numbers_that_are_no_syslog_levels(void)
+{
+    static const char *const names[] = { "@l", "Level", "LogLevel" };
+    static const struct {
+        const char *json, *text;
+    } values[] = {
+        { "2", "2" },   { "\"2\"", "2" },       { "30", "30" },
+        { "0", "0" },   { "\"0300\"", "0300" }, { "400", "400" },
+    };
+    setup();
+    parse_config_index(&g_cfg);
+    for (size_t i = 0; i < _Countof(names); i++) {
+        for (size_t v = 0; v < _Countof(values); v++) {
+            parse_layout layout = { 0 };
+            char         word[80], number[80];
+            parsed_line  pl;
+            snprintf(word, sizeof(word), "{\"%s\":\"Warn\",\"msg\":\"m\"}", names[i]);
+            snprintf(number, sizeof(number), "{\"%s\":%s,\"msg\":\"m\"}", names[i],
+                     values[v].json);
+            for (unsigned again = 0; again < 40; again++)
+                check_cached(&layout, word);
+            for (unsigned again = 0; again < 40; again++) {
+                check_cached(&layout, number);
+                check_cached(&layout, word);
+            }
+            CHECK(run(number, &pl));
+            CHECK_U64(pl.severity, LOG_SEV_UNKNOWN);
+            CHECK_MEM(pl.msg, pl.msg_len, "m");
+            CHECK_U64(pl.field_count, 1);
+            check_field(&pl, names[i], values[v].text);
+            CHECK(run(word, &pl));
+            CHECK_U64(pl.severity, LOG_SEV_WARN);
+            CHECK_U64(pl.field_count, 0);
+        }
+    }
+    parsed_line pl;
+    CHECK(run("{\"level\":2,\"msg\":\"m\"}", &pl));
+    CHECK_U64(pl.severity, LOG_SEV_FATAL);
+    CHECK(run("{\"Level\":2,\"lvl\":\"3\",\"msg\":\"m\"}", &pl));
+    CHECK_U64(pl.severity, LOG_SEV_ERROR);
+    check_field(&pl, "Level", "2");
+    setup();
+}
+
 static void test_empty_candidate_matches_nothing(void)
 {
     static const char *const keys[] = { "", "level" };
@@ -2089,6 +2200,9 @@ void suite_parse(void)
     test_run("parse/layouts-with-a-second-member", test_layouts_with_a_second_member);
     test_run("parse/layouts-with-a-repeated-name", test_layouts_with_a_repeated_name);
     test_run("parse/the-name-of-a-numbered-level", test_the_name_of_a_numbered_level);
+    test_run("parse/loggers-with-other-names", test_loggers_with_other_names);
+    test_run("parse/the-first-names-go-first", test_the_first_names_go_first);
+    test_run("parse/numbers-that-are-no-syslog-levels", test_numbers_that_are_no_syslog_levels);
     test_run("parse/key-candidates-by-prefix", test_key_candidates_by_prefix);
     test_run("parse/empty-candidate-matches-nothing", test_empty_candidate_matches_nothing);
     test_run("parse/role-slots-that-overflow", test_role_slots_that_overflow);

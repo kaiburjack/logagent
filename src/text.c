@@ -496,13 +496,25 @@ static void append_detail(arena *scratch, parsed_line *out, const char *line, si
         uint64_t bit = key_bloom_bit(k.s, k.len);
         // Most proxy fields have no role. Even a Bloom hit often has the
         // wrong length (e.g. response_code and severity share a slot).
-        if (cfg->indexed) {
-            const parse_role_slot *slot = &cfg->role_slot[__builtin_ctzll(bit)];
-            if (!slot->count || (slot->count == 1 && slot->len[0] != k.len))
-                goto lift;
+        const parse_role_slot *slot = &cfg->role_slot[__builtin_ctzll(bit)];
+        uint32_t rank[] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
+        if (cfg->indexed && slot->count != PARSE_SLOT_WALK) {
+            for (uint8_t r = 0; r < slot->count; r++)
+                if (slot->len[r] == k.len && mem_eq(slot->name[r], k.s, k.len))
+                    rank[slot->role[r]] = slot->rank[r];
+        } else {
+            rank[PARSE_ROLE_TIME] =
+                parse_key_rank(cfg->time_keys, cfg->time_key_count, k.s, k.len);
+            rank[PARSE_ROLE_SEVERITY] =
+                parse_key_rank(cfg->severity_keys, cfg->severity_key_count, k.s, k.len);
+            rank[PARSE_ROLE_MESSAGE] =
+                parse_key_rank(cfg->message_keys, cfg->message_key_count, k.s, k.len);
         }
 
-        uint32_t tr = parse_key_rank(cfg->time_keys, cfg->time_key_count, k.s, k.len);
+        if ((rank[PARSE_ROLE_MESSAGE] & rank[PARSE_ROLE_TIME] & rank[PARSE_ROLE_SEVERITY]) ==
+            UINT32_MAX)
+            goto lift;
+        uint32_t tr = rank[PARSE_ROLE_TIME];
         if (tr < ts_rank) {
             uint64_t ns;
             uint8_t  digits;
@@ -521,10 +533,10 @@ static void append_detail(arena *scratch, parsed_line *out, const char *line, si
                 continue;
             }
         }
-        uint32_t sr = parse_key_rank(cfg->severity_keys, cfg->severity_key_count, k.s, k.len);
+        uint32_t sr = rank[PARSE_ROLE_SEVERITY];
         if (sr < sev_rank) {
             log_severity sev;
-            if (log_severity_parse(v.s, v.len, &sev)) {
+            if (parse_level(k.s, k.len, v.s, v.len, &sev)) {
                 if (sev_rank != UINT32_MAX)
                     lift_replaced(scratch, out, cfg, sev_key, sev_val);
                 sev_rank      = sr;
@@ -534,7 +546,7 @@ static void append_detail(arena *scratch, parsed_line *out, const char *line, si
                 continue;
             }
         }
-        uint32_t mr = parse_key_rank(cfg->message_keys, cfg->message_key_count, k.s, k.len);
+        uint32_t mr = rank[PARSE_ROLE_MESSAGE];
         if (mr < msg_rank) {
             if (msg_rank != UINT32_MAX)
                 lift_replaced(scratch, out, cfg, msg_key, (token){ msg, msg_len });

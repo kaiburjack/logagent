@@ -70,8 +70,8 @@ parse:
   json:
     enabled: true
     lift_fields: true
-    severity_keys: [level, severity, lvl]
-    time_keys: [time, ts, timestamp, "@timestamp", t]
+    severity_keys: [level, severity, lvl, log.level, levelname, "@l", Level, LogLevel]
+    time_keys: [time, ts, timestamp, "@timestamp", t, "@t", Timestamp]
     message_keys: [msg, message, log]
     lift_nulls: false          # a member whose value is null becomes no field
     max_fields: 32
@@ -3485,6 +3485,19 @@ candidate is a field like any other member: `message` beside `msg`, `severity` b
 Severity understands common spellings: names (`warn`, `WARNING`, `err`, `critical`, `panic`),
 syslog's `0`–`7`, bunyan and pino's `10`–`60`, and Cloud Logging's `100`–`800`. Anything else leaves
 it unset rather than guessing `INFO`.
+
+The default lists begin with the common names. After them come those of loggers with names of their
+own: Serilog (`@t` and `@l`, or `Timestamp` and `Level`), .NET's JSON console (`Timestamp` and
+`LogLevel`), Elastic's ECS format (`log.level`) and python-json-logger (`levelname`). A list you set
+replaces the default one. python-json-logger's `asctime` has no zone, so it stays a field and the
+record keeps the CRI stamp.
+
+Under `Level`, `LogLevel` and `@l`, only words count. .NET's loggers count from `0` for trace to `5`
+for critical, syslog from `0` for an emergency to `7` for debug, and a bare number does not say
+which of the two is meant. It stays a field.
+
+Serilog's compact format leaves out the level of an informational event. A line that has its time in
+`@t` and no `@l` is therefore `INFO`.
 
 PHP's Monolog counts in hundreds of its own: its `400` is an error, Cloud Logging's is a warning.
 It writes the word beside the number, in `level_name`. So if the level is a number and the object

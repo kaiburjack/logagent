@@ -119,7 +119,9 @@ preference unchanged. The default is `prefer: ordered`.
   its field unless a named projection has already supplied that key.
 - **Severity** accepts a fixed level, a capture, or a `from` selection.
   Exact `map` entries take priority over inclusive `ranges` of unsigned
-  decimal integers. Ranges must be disjoint.
+  decimal integers. Ranges must be disjoint. With `keys: severity_keys`, no
+  `map` and no `ranges`, only words count under `Level`, `LogLevel` and
+  `@l`, as in [JSON lifting](config.md#json-lifting).
 - **Fields** such as `{from: kv, request_id: kv.id}` emit explicit names
   first, then import the map in input order. Explicit names win collisions.
   Use `{from: tail.4, omit: '-'}` as a field value to skip a sentinel.

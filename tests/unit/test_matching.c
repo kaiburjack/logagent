@@ -544,6 +544,43 @@ static void test_logfmt_severity_after_layout_change(void)
     }
 }
 
+static void test_compact_events_without_a_level(void)
+{
+    rig r;
+    if (!rig_up(&r, "sinks: [{name: a, type: stdout, path: /dev/null}]\n"
+                    "routes: [{match: {}, sinks: [a]}]\n", nullptr))
+        return;
+    source *src = source_new("/var/log/pods/prod_api_uid/app/0.log", 1, 7, 64);
+    static const struct {
+        const char  *line;
+        log_severity want;
+    } rows[] = {
+        { "{\"@t\":\"2026-12-27T20:00:00Z\",\"@mt\":\"up\"}", LOG_SEV_INFO },
+        { "{\"@t\":\"2026-12-27T20:00:00Z\",\"@m\":\"up\",\"Id\":1}", LOG_SEV_INFO },
+        { "{\"@t\":\"2024-12-27T20:00:00Z\",\"@mt\":\"up\"}", LOG_SEV_INFO },
+        { "{\"@t\":\"2026-12-27T20:00:00Z\",\"@mt\":\"up\",\"status\":503}", LOG_SEV_INFO },
+        { "{\"@t\":\"2026-12-27T20:00:00Z\",\"@mt\":\"up\",\"@l\":\"Error\"}", LOG_SEV_ERROR },
+        { "{\"@t\":\"2026-12-27T20:00:00Z\",\"@mt\":\"up\",\"@l\":3}", LOG_SEV_UNKNOWN },
+        { "{\"@t\":\"2026-12-27T20:00:00Z\",\"@mt\":\"up\",\"@l\":\"Audit\"}", LOG_SEV_UNKNOWN },
+        { "{\"@t\":\"yesterday\",\"@mt\":\"up\"}", LOG_SEV_UNKNOWN },
+        { "{\"@timestamp\":\"2026-12-27T20:00:00Z\",\"message\":\"up\"}", LOG_SEV_UNKNOWN },
+        { "{\"ts\":\"2026-12-27T20:00:00Z\",\"message\":\"up\"}", LOG_SEV_UNKNOWN },
+        { "{\"@timestamp\":\"2026-12-27T20:00:00Z\",\"message\":\"up\",\"status\":503}", LOG_SEV_ERROR },
+    };
+    uint64_t now = 0;
+    CHECK(rfc3339_parse("2026-12-27T20:00:01Z", 20, &now));
+    for (size_t j = 0; j < 40 * _Countof(rows); j++) {
+        const char *line = rows[j / 40].line;
+        entry e = { .src = src, .line_count = 1, .ts_ns = now, .msg = line, .msg_len = strlen(line) };
+        parsed_line pl;
+        (void)pipeline_preview(r.pipe, &e, &pl);
+        CHECK(pl.matched);
+        CHECK_U64(pl.severity, rows[j / 40].want);
+    }
+    source_release(src);
+    rig_down(&r);
+}
+
 static void test_json_severity_after_layout_change(void)
 {
     rig r;
@@ -2517,6 +2554,7 @@ static void test_route_a_table_that_asks_nothing(void)
 void suite_matching(void)
 {
     arena_init(&g_arena, 32 * 1024);
+    test_run("matching/compact-events-without-a-level", test_compact_events_without_a_level);
     test_run("matching/json-severity-after-layout-change", test_json_severity_after_layout_change);
     test_run("matching/logfmt-severity-after-layout-change", test_logfmt_severity_after_layout_change);
     test_run("matching/layouts-of-each-stream", test_layouts_of_each_stream);

@@ -10,8 +10,10 @@ void parse_config_defaults(json_parse_config *cfg)
     memset(cfg, 0, sizeof(*cfg));
     cfg->enabled = true;
 
-    static const char *const SEV[]  = { "level", "severity", "lvl" };
-    static const char *const TIME[] = { "time", "ts", "timestamp", "@timestamp", "t" };
+    static const char *const SEV[]  = { "level",     "severity", "lvl",   "log.level",
+                                        "levelname", "@l",       "Level", "LogLevel" };
+    static const char *const TIME[] = { "time", "ts", "timestamp", "@timestamp",
+                                        "t",    "@t", "Timestamp" };
     static const char *const MSG[]  = { "msg", "message", "log" };
 
     for (size_t i = 0; i < _Countof(SEV); i++)
@@ -148,6 +150,17 @@ static bool level_word(const char *key, size_t len)
 static bool level_number(const char *level)
 {
     return (unsigned)(*level - '0') < 10;
+}
+
+static bool only_words(const char *key, size_t len)
+{
+    return (len == 2 && mem_eq("@l", key, 2)) || (len == 5 && mem_eq("Level", key, 5)) ||
+           (len == 8 && mem_eq("LogLevel", key, 8));
+}
+
+bool parse_level(const char *key, size_t key_len, const char *s, size_t len, log_severity *out)
+{
+    return !(len && level_number(s) && only_words(key, key_len)) && log_severity_parse(s, len, out);
 }
 
 static inline bool may_have_level_word(const parsed_line *out)
@@ -344,7 +357,7 @@ static bool fill_role(parsed_line *out, unsigned role, const json_scan_member *m
         return v->kind == JSON_STRING;
     if (role == PARSE_ROLE_SEVERITY) {
         log_severity sev;
-        if (!sev_from_scalar(v, &sev))
+        if (!sev_from_scalar(v, &sev) || (level_number(v->s) && only_words(m->key, m->key_len)))
             return false;
         out->severity = sev;
         return true;
@@ -506,7 +519,10 @@ static bool draft_layout(const json_parse_config *cfg, arena *scratch, const cha
         if (!m.key_len ||
             !json_draft_column(draft, line + from, at - from, (size_t)(m.key - line) - from, m.key_len))
             return false;
-        if (column_role_at(layout, draft->count - 1u) == PARSE_ROLE_FIELD) {
+        unsigned role = column_role_at(layout, draft->count - 1u);
+        if (role == PARSE_ROLE_SEVERITY)
+            layout->only_words = only_words(m.key, m.key_len);
+        if (role == PARSE_ROLE_FIELD) {
             layout->plain &= record_name_is_plain(m.key, m.key_len);
             parse_note_severity(&layout->infer, m.key, m.key_len);
             seen |= key_bloom_bit(m.key, m.key_len);
@@ -686,7 +702,7 @@ static bool apply_layout(const parse_layout *layouts, uint8_t slot, const json_s
             out->msg_len = v->len;
             break;
         case PARSE_ROLE_SEVERITY:
-            if (!sev_from_scalar(v, &out->severity))
+            if (!sev_from_scalar(v, &out->severity) || (layout->only_words && level_number(v->s)))
                 return false;
             break;
         case PARSE_ROLE_TIME:
@@ -807,7 +823,8 @@ static void pattern_number(field_pattern *p, const char *s, size_t i, size_t end
     // require ordinary role selection, so leave out untouched on failure.
     field_position level = pos->sev, ts = pos->ts, msg = pos->msg;
     log_severity severity = LOG_SEV_UNKNOWN;
-    if (level.val && !log_severity_parse(s + level.val, level.val_len, &severity))
+    if (level.val && (!log_severity_parse(s + level.val, level.val_len, &severity) ||
+                      (layout->only_words && level_number(s + level.val))))
         return false;
     if (ts.val) {
         uint64_t stamp;

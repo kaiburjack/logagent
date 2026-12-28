@@ -1030,7 +1030,11 @@ static log_severity read_level(emission *e, const level_spec *spec)
         selected v;
         if (!source_value(e, &spec->from, i, &v))
             continue;
-        log_severity level = map_level(spec, v.item);
+        log_severity level = LOG_SEV_UNKNOWN;
+        if (v.field && spec->from.role && !spec->count)
+            (void)parse_level(v.field->key, v.field->key_len, v.item.s, v.item.len, &level);
+        else
+            level = map_level(spec, v.item);
         if (level != LOG_SEV_UNKNOWN) {
             consume(e, &spec->from, i, &v);
             return level;

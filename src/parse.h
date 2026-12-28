@@ -89,7 +89,8 @@ typedef struct json_parse_config {
 // for a whole logfmt layout. Collisions still go through the full lookup.
 static inline unsigned parse_key_shape(char first, size_t len)
 {
-    return ((unsigned char)first & 31u) * 4 + (unsigned)(len & 3u);
+    unsigned initial = (unsigned char)first & 32u ? (unsigned char)first & 31u : 0;
+    return initial * 4 + (unsigned)(len & 3u);
 }
 
 static inline void parse_note_key_shape(uint64_t shapes[2], char first, size_t len)
@@ -177,6 +178,8 @@ uint32_t parse_key_rank(const char *const *keys, uint32_t count, const char *key
 
 bool parse_ts_from_text(const char *s, size_t len, uint64_t *out_ns, uint8_t *digits);
 
+bool parse_level(const char *key, size_t key_len, const char *s, size_t len, log_severity *out);
+
 bool parse_severity_from_fields(const log_field *fields, uint32_t count, log_severity *out);
 
 static inline log_severity http_status_severity(char first)
@@ -195,7 +198,7 @@ typedef struct {
     uint64_t       key_bloom;
     uint64_t       roles;
     uint32_t       used;
-    bool           plain;
+    bool           plain, only_words;
     severity_range infer;
 } known_layout;
 
