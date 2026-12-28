@@ -10,6 +10,7 @@
 
 #include "deflate.h"
 #include "grpc.h"
+#include "http.h"
 #include "loop.h"
 #include "memstat.h"
 #include "metrics.h"
@@ -2990,6 +2991,32 @@ static void test_loki_reload_queue_limit(void)
     teardown();
 }
 
+static void test_how_an_answer_begins(void)
+{
+    static const struct {
+        const char *body;
+        size_t      len;
+        char        opens;
+        const char *excerpt;
+    } ANSWERS[] = {
+        { "", 0, '\0', "(empty)" },
+        { " \r\n\t", 4, '\0', "    " },
+        { "OK", 2, 'O', "OK" },
+        { "\r\n <a>", 6, '<', "   <a>" },
+        { "\xEF\xBB\xBF\n<a>", 7, '<', "\xEF\xBB\xBF <a>" },
+        { "\xEF\xBB<", 3, '\xEF', "\xEF\xBB<" },
+        { "\xEF\xBB\xBF<", 2, '\xEF', "\xEF\xBB" },
+        { "<\0b\x7f>", 5, '<', "< b >" },
+        { "<html>long", 10, '<', "<html>l" },
+    };
+    for (size_t i = 0; i < _Countof(ANSWERS); i++) {
+        char          out[8];
+        http_response r = { .body = ANSWERS[i].body, .body_len = ANSWERS[i].len };
+        CHECK_U64((unsigned char)netsink_body_opens(&r), (unsigned char)ANSWERS[i].opens);
+        CHECK_STR(netsink_excerpt(&r, out, sizeof(out)), ANSWERS[i].excerpt);
+    }
+}
+
 static void test_a_queue_is_passed_as_far_as_there_is_room(void)
 {
     setup();
@@ -3196,6 +3223,7 @@ void suite_sink(void)
     test_run("sink/teardown-counts-shutdown", test_records_queued_at_teardown_count_as_shutdown);
     test_run("sink/in-flight-at-teardown-counts-as-shutdown",
              test_in_flight_at_teardown_counts_as_shutdown);
+    test_run("sink/how-an-answer-begins", test_how_an_answer_begins);
     test_run("sink/a-queue-is-passed-as-far-as-there-is-room",
              test_a_queue_is_passed_as_far_as_there_is_room);
     test_run("sink/put-down-hands-then-settles-or-abandons",

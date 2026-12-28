@@ -152,9 +152,8 @@ bool sink_init(sink *s, const char *name, const sink_vtable *vt, uint32_t cap, u
                             "Records confirmed delivered by a sink.", s->name);
     s->m.unverified =
         series("logagent_sink_sent_unverified_total", METRIC_COUNTER,
-               "Records counted as sent on a response that was not read in full, or could not be "
-               "read: the destination took the request, but which records it refused, if any, is "
-               "unknown.",
+               "Records counted as sent although the response was not read in full, or was not "
+               "one the destination gives: whether it took all of them is unknown.",
                s->name);
 
     metric_family *dropped = metrics_definev("logagent_sink_dropped_total", METRIC_COUNTER,
@@ -814,6 +813,54 @@ bool netsink_mentions(const http_response *r, const char *needle, bool any_case)
             return true;
     }
     return false;
+}
+
+const char *netsink_excerpt(const http_response *r, char *out, size_t cap)
+{
+    size_t n = r->body_len < cap - 1 ? r->body_len : cap - 1;
+    if (n == 0)
+        return "(empty)";
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)r->body[i];
+        out[i]          = (c < 0x20 || c == 0x7f) ? ' ' : (char)c;
+    }
+    out[n] = '\0';
+    return out;
+}
+
+char netsink_body_opens(const http_response *r)
+{
+    size_t i = r->body_len >= 3 && memcmp(r->body, "\xEF\xBB\xBF", 3) == 0 ? 3 : 0;
+    for (; i < r->body_len; i++)
+        if (!isspace((unsigned char)r->body[i]))
+            return r->body[i];
+    return '\0';
+}
+
+bool netsink_web_page(netsink *ns, uint64_t now_ms, const http_response *r, uint32_t count)
+{
+    if (r->status / 100 != 2 || netsink_body_opens(r) != '<')
+        return false;
+    char excerpt[120], why[320];
+    snprintf(why, sizeof(why),
+             "HTTP %d with a web page -- is something between here and the destination answering "
+             "instead? It begins: %s",
+             r->status, netsink_excerpt(r, excerpt, sizeof(excerpt)));
+    sink_failed(&ns->base, SINK_ERR_ANSWER);
+    netsink_retry(ns, now_ms, r->retry_after_ms, why, count);
+    return true;
+}
+
+void netsink_unverified(netsink *ns, const http_response *r, uint32_t count)
+{
+    char reason[384];
+    log_msg(ns->unverified_said ? LOG_DEBUG : LOG_WARN,
+            "sink %s: the response to %u %s does not show that they were taken (%s); they are "
+            "counted as %s",
+            ns->base.name, count, ns->kind->items, http_response_reason(r, reason, sizeof(reason)),
+            ns->kind->taken);
+    ns->unverified_said = true;
+    metric_add(ns->base.m.unverified, count);
 }
 
 static constexpr uint32_t NETSINK_COMPLAIN_EVERY = 10;

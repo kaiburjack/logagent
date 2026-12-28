@@ -1269,6 +1269,7 @@ there, and a lifted key cannot contain a dot, so it never reaches
 | response | what the agent does |
 |---|---|
 | `2xx` | acknowledges the records; their offsets can be checkpointed |
+| `2xx` with a web page | holds and retries the batch: something in between responded instead of Loki; see below |
 | `4xx` (not 401/403/408/413/429) | drops and counts the push, and logs it loudly with the server's reason |
 | `401`, `403` | holds and retries the batch; logs once what to check |
 | `3xx` | holds and retries the batch; logs where the server redirected to |
@@ -1304,10 +1305,19 @@ would be refused for ever and the other stored twice. Only the body's details ar
 lost, such as which records a partial success refused. The log says the response was
 not read in full, and why. Such a `2xx` is not a failed attempt: its records count
 as sent, and also in `logagent_sink_sent_unverified_total{sink}`, since refusals among
-them went unseen. So does an OTLP `2xx` whose body is not an export response (a
-proxy's `OK`, say), logged once until a response can be read again. Elasticsearch
-instead holds a `2xx` it cannot read or match to the batch, because the body is the
-verdict on each document.
+them went unseen.
+
+**A `2xx` can come from something in between**, such as a proxy or a login page, and
+the destination then has none of the records. What the agent does depends on the body:
+
+| body of the `2xx` | |
+|---|---|
+| begins with `<`, after a byte order mark and white space if any | a web page, however long: the batch is held and retried, and the log quotes how the page begins. The attempt counts in `logagent_sink_errors_total` under the kind `answer` |
+| something else the destination does not send, such as a proxy's `OK` | the records count as sent, and also in `logagent_sink_sent_unverified_total`; logged once, until a usual response comes. Loki sends no body, Cloud Logging a JSON object, an OTLP receiver an export response |
+| empty | the records count as sent. It cannot be told from the destination's own response, so records lost this way show nowhere |
+
+Elasticsearch instead holds every `2xx` it cannot read or match to the batch, because
+the body is the verdict on each document.
 
 `timeout` limits the server's silence, counted from the last byte it accepted, so a
 large batch on a slow link is not cut off mid-upload. The attempt fails if the
@@ -1392,7 +1402,7 @@ equally often.
 | `throttled` | `429`; gRPC `RESOURCE_EXHAUSTED` | the destination's ingestion limits against this cluster's volume |
 | `server` | `5xx`; gRPC `UNAVAILABLE`, `INTERNAL`, `UNKNOWN`, `DEADLINE_EXCEEDED`, `ABORTED`, `CANCELLED` or `DATA_LOSS` | the destination's own health and log |
 | `rejected` | any other non-success, and records refused within a success | the agent's log, which quotes the response; `logagent_sink_dropped_total` for the cost |
-| `answer` | an unusable response: not the protocol, too long to read, a success that does not match the request | something between agent and destination responding in its place |
+| `answer` | an unusable response: not the protocol, too long to read, a web page, a success that does not match the request | something between agent and destination responding in its place |
 | `local` | never sent: the request could not be built or started, or a local file write failed | the agent's memory limit; the stdout sink's file |
 
 The first five got no response, and show how far the attempt came. All eleven series
@@ -2014,7 +2024,7 @@ holds the batch for a retry. A response about the entries gives it up:
 
 | | sent again | given up |
 |---|---|---|
-| `rest` | no response at all, `3xx`, `408`, `409`, `429`, `499`, `5xx`; `401` and `403` after a fresh token | every other `4xx` except `413` |
+| `rest` | no response at all, a `2xx` with [a web page](#what-happens-when-a-push-fails), `3xx`, `408`, `409`, `429`, `499`, `5xx`; `401` and `403` after a fresh token | every other `4xx` except `413` |
 | `grpc` | no response or no `grpc-status`, `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, `INTERNAL`, `UNKNOWN`, `CANCELLED`, `ABORTED`; `UNAUTHENTICATED` and `PERMISSION_DENIED` after a fresh token | `INVALID_ARGUMENT`, `NOT_FOUND`, `FAILED_PRECONDITION`, `OUT_OF_RANGE`, `UNIMPLEMENTED` and the rest |
 
 **A request refused as too large is halved, not dropped.** The sink stays well under the API's ten
@@ -2305,7 +2315,7 @@ is already fixed do not come back.
 A `3xx` is the other departure. It is about the url, not the batch: an ingress redirecting `http`
 to `https`, for example. The batch is held as in an outage, and the retry log line names where
 the receiver pointed. gRPC has no redirects; a proxy that redirects a gRPC call has already failed
-it.
+it. A `2xx` with [a web page](#what-happens-when-a-push-fails) is held the same way.
 
 #### A partial success is final
 

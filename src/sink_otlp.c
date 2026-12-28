@@ -64,7 +64,6 @@ typedef struct {
     char    *secret_values[SINK_MAX_HEADERS];
     uint32_t secret_count;
     bool     secret_complained;
-    bool     unreadable_said;
 
     grpc_md  grpc_meta[2 * SINK_MAX_HEADERS];
     uint32_t grpc_meta_count;
@@ -753,16 +752,16 @@ static void settle_batch(otlp_sink *os, const void *body, size_t body_len)
     otlp_result res;
 
     if (!otlp_response_read(body, body_len, &res)) {
-        log_msg(os->unreadable_said ? LOG_DEBUG : LOG_WARN,
+        log_msg(os->ns.unverified_said ? LOG_DEBUG : LOG_WARN,
                 "sink %s: could not read the export response for %u record(s) (%zu byte(s)); "
                 "counting them as delivered",
                 os->ns.base.name, os->ns.rec_count, body_len);
-        os->unreadable_said = true;
+        os->ns.unverified_said = true;
         metric_add(os->ns.base.m.unverified, os->ns.rec_count);
         sink_count_sent(&os->ns.base, os->ns.rec_count);
         return;
     }
-    os->unreadable_said = false;
+    os->ns.unverified_said = false;
 
     uint64_t rejected = res.rejected;
     if (rejected > os->ns.rec_count) {
@@ -906,6 +905,11 @@ static void otlp_http_done(void *ud, const http_response *r)
     otlp_sink *os  = ud;
     uint64_t   now = now_mono_ms();
     sink_attempt_done(&os->ns.base, now);
+
+    otlp_result said;
+    if (!otlp_response_read(r->body, r->body_len, &said) &&
+        netsink_web_page(&os->ns, now, r, os->ns.rec_count))
+        return;
 
     bool          unread = !r->ok && r->unread;
     http_response heard;

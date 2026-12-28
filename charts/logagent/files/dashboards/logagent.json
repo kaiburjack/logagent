@@ -2943,7 +2943,7 @@
     {
       "type": "timeseries",
       "title": "Requests split, answers not read",
-      "description": "Two things a request can cost that are neither an error nor a drop.\n\n`requests split` -- a request refused as too large, by the destination or by something on the way to it, whose records went again in smaller requests. Steady height is a batch size above what the destination takes.\n\n`records sent unverified` -- records counted as sent on an answer that was not read in full, or could not be read: the destination took the request, and which of them it refused, if any, is not known.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
+      "description": "Two things a request can cost that are neither an error nor a drop.\n\n`requests split` -- a request refused as too large, by the destination or by something on the way to it, whose records went again in smaller requests. Steady height is a batch size above what the destination takes.\n\n`records sent unverified` -- records counted as sent although the answer was not read in full, or was not one the destination gives: whether it took all of them is not known.\n\n_Per agent: no workload dimension, so neither the App nor the Container filter applies._",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

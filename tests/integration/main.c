@@ -11338,6 +11338,7 @@ static void scenario_gcp_settles_an_answer_too_long_to_read(void)
     CHECK_U64(metric_now(e.port, "logagent_sink_sent_unverified_total{sink=\"gcp\"}"), 3);
 
     it_stub_reply_bytes(&g.api, 0);
+    it_stub_set_reply(&g.api, "{}");
     write_lines_at_once(log, 2, "and after it");
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"gcp\"}", 5, 10000));
     CHECK_U64(metric_now(e.port, "logagent_sink_sent_unverified_total{sink=\"gcp\"}"), 3);
@@ -11374,6 +11375,7 @@ static void scenario_loki_settles_an_answer_too_long_to_read(void)
     CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", 2, 10000));
     it_sleep_ms(600);
     CHECK_U64(it_stub_requests(&stub), 2);
+    CHECK_U64(metric_now(e.port, "logagent_sink_sent_unverified_total{sink=\"loki\"}"), 2);
 
     env_stop(&e);
     it_stub_stop(&stub);
@@ -11403,6 +11405,7 @@ static void scenario_loki_settles_an_answer_cut_short(void)
         CHECK(it_wait_metric(e.port, "logagent_sink_sent_total{sink=\"loki\"}", sent, 10000));
         it_sleep_ms(400);
         CHECK_U64(it_stub_requests(&stub), ++requests);
+        CHECK_U64(metric_now(e.port, "logagent_sink_sent_unverified_total{sink=\"loki\"}"), sent);
 
         it_stub_respond(&stub, 400);
         write_lines_at_once(log, 3, "refused, cut short");
@@ -29971,6 +29974,193 @@ static void scenario_otlp_settles_an_answer_cut_short(void)
     env_done(&e);
 }
 
+typedef enum { FRONT_LOKI, FRONT_GCP, FRONT_OTLP } fronted_sink;
+
+typedef struct {
+    env          e;
+    fronted_sink which;
+    const char  *name;
+    gcp_stubs    g;
+    it_stub      stub;
+    it_stub     *front;
+} fronted;
+
+static void fronted_start(fronted *f, fronted_sink which, const char *reply)
+{
+    static const char *const NAMES[] = { "loki", "gcp", "otlp" };
+    f->which = which;
+    f->name  = NAMES[which];
+    env_init(&f->e);
+    if (which == FRONT_GCP) {
+        gcp_stubs_start(&f->g, &f->e, 200);
+        gcp_config(&f->e, &f->g, "");
+        f->front = &f->g.api;
+    } else {
+        int port = next_port();
+        CHECK(it_stub_start(&f->stub, port, f->e.root, 200));
+        f->front = &f->stub;
+        if (which == FRONT_LOKI)
+            loki_config(&f->e, port, "");
+        else
+            otlp_config(&f->e, port, OTLP_DEFAULTS "    compression: none\n");
+    }
+    it_stub_set_reply(f->front, reply);
+    env_start_config(&f->e);
+}
+
+static void fronted_goes_away(fronted *f)
+{
+    if (f->which == FRONT_GCP)
+        it_stub_set_reply(f->front, "{}\n");
+    else
+        it_stub_respond(f->front, 204);
+}
+
+static void fronted_stop(fronted *f)
+{
+    env_stop(&f->e);
+    if (f->which == FRONT_GCP)
+        gcp_stubs_stop(&f->g);
+    else
+        it_stub_stop(&f->stub);
+    env_done(&f->e);
+}
+
+static bool fronted_waits(const fronted *f, const char *family, unsigned long long want)
+{
+    char name[128];
+    snprintf(name, sizeof(name), "%s{sink=\"%s\"}", family, f->name);
+    return it_wait_metric(f->e.port, name, want, 15000);
+}
+
+static unsigned long long fronted_now(const fronted *f, const char *family, const char *labels)
+{
+    char name[128];
+    snprintf(name, sizeof(name), "%s{sink=\"%s\"%s}", family, f->name, labels);
+    return metric_now(f->e.port, name);
+}
+
+static size_t fronted_last_says(const fronted *f, const char *what)
+{
+    static char raw[1024 * 1024];
+    size_t      n     = it_stub_last_body(f->front, raw, sizeof(raw));
+    buf         plain = BUF_INIT;
+    if (f->which == FRONT_LOKI)
+        CHECK(snappy_ref_uncompress(raw, n, &plain));
+    else
+        MUST_OK(buf_append(&plain, raw, n));
+    size_t times = 0;
+    for (const char *p = plain.p, *end = p + plain.len;
+         p && (p = memmem(p, (size_t)(end - p), what, strlen(what))) != nullptr; p += strlen(what))
+        times++;
+    buf_free(&plain);
+    return times;
+}
+
+static void a_web_page_is_no_delivery(fronted_sink which, const char *before, size_t page_len)
+{
+    static char page[128 * 1024];
+    int n = snprintf(page, sizeof(page), "%s<!DOCTYPE html><html><title>Sign in</title>", before);
+    memset(page + n, '.', page_len);
+    page[(size_t)n + page_len] = '\0';
+
+    fronted f;
+    fronted_start(&f, which, page);
+    char *log = it_make_container_dir(f.e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines_at_once(log, 3, "answered with a page");
+    CHECK(it_stub_wait_requests(f.front, 2, 10000));
+    CHECK_U64(fronted_now(&f, "logagent_sink_sent_total", ""), 0);
+    CHECK(fronted_now(&f, "logagent_sink_errors_total", ",kind=\"answer\"") >= 1);
+    CHECK(agent_said(&f.e, "with a web page", "<!DOCTYPE html>"));
+
+    fronted_goes_away(&f);
+    CHECK(fronted_waits(&f, "logagent_sink_sent_total", 3));
+    CHECK_U64(fronted_last_says(&f, "answered with a page"), 3);
+    CHECK_U64(fronted_now(&f, "logagent_sink_dropped_total", ""), 0);
+    CHECK_U64(fronted_now(&f, "logagent_sink_sent_unverified_total", ""), 0);
+
+    it_stub_set_reply(f.front, page);
+    it_stub_respond(f.front, 400);
+    write_lines_at_once(log, 2, "refused with a page");
+    CHECK(fronted_waits(&f, "logagent_sink_dropped_total", 2));
+
+    free(log);
+    fronted_stop(&f);
+}
+
+static void scenario_a_web_page_is_no_delivery(void)
+{
+    static const char ORDER_MARK[] = "\xEF\xBB\xBF";
+    a_web_page_is_no_delivery(FRONT_LOKI, ORDER_MARK, 0);
+    a_web_page_is_no_delivery(FRONT_GCP, ORDER_MARK, 0);
+    a_web_page_is_no_delivery(FRONT_OTLP, ORDER_MARK, 0);
+}
+
+static void scenario_a_long_web_page_is_no_delivery(void)
+{
+    a_web_page_is_no_delivery(FRONT_LOKI, "\r\n ", 100000);
+    a_web_page_is_no_delivery(FRONT_OTLP, "\n", 100000);
+}
+
+static void a_foreign_answer_is_unverified(fronted_sink which)
+{
+    static const char NOT_KNOWN[] = "does not show that they were taken";
+
+    fronted f;
+    fronted_start(&f, which, "OK");
+    char *log = it_make_container_dir(f.e.root, "prod", "api-0", UID_A, "app", "0.log");
+    for (unsigned long long n = 1; n <= 3; n++) {
+        write_lines_at_once(log, 1, "answered with something else");
+        CHECK(fronted_waits(&f, "logagent_sink_sent_total", n));
+    }
+    CHECK_U64(fronted_now(&f, "logagent_sink_sent_unverified_total", ""), 3);
+    CHECK_U64(agent_count(&f.e, NOT_KNOWN), 1);
+    CHECK_U64(it_stub_requests(f.front), 3);
+
+    it_stub_respond(f.front, 204);
+    write_lines_at_once(log, 1, "answered by the destination");
+    CHECK(fronted_waits(&f, "logagent_sink_sent_total", 4));
+    CHECK_U64(fronted_now(&f, "logagent_sink_sent_unverified_total", ""), 3);
+
+    it_stub_respond(f.front, 200);
+    it_stub_set_reply(f.front, "\n");
+    write_lines_at_once(log, 1, "and with something else again");
+    CHECK(fronted_waits(&f, "logagent_sink_sent_total", 5));
+    CHECK_U64(fronted_now(&f, "logagent_sink_sent_unverified_total", ""), 4);
+    CHECK_U64(agent_count(&f.e, NOT_KNOWN), 2);
+    CHECK_U64(fronted_now(&f, "logagent_sink_errors_total", ""), 0);
+
+    free(log);
+    fronted_stop(&f);
+}
+
+static void scenario_a_foreign_answer_is_unverified(void)
+{
+    a_foreign_answer_is_unverified(FRONT_LOKI);
+    a_foreign_answer_is_unverified(FRONT_GCP);
+}
+
+static void scenario_otlp_a_partial_success_that_looks_like_a_page(void)
+{
+    static const char ONE_REFUSED[] = { 0x0a, '<', 0x08, 0x01, 0x12, '<' - 4 };
+    char              reply[2 + '<' + 1];
+    memset(reply, 'x', sizeof(reply));
+    memcpy(reply, ONE_REFUSED, sizeof(ONE_REFUSED));
+    reply[sizeof(reply) - 1] = '\0';
+
+    fronted f;
+    fronted_start(&f, FRONT_OTLP, reply);
+    char *log = it_make_container_dir(f.e.root, "prod", "api-0", UID_A, "app", "0.log");
+    write_lines_at_once(log, 3, "partly refused");
+    CHECK(fronted_waits(&f, "logagent_sink_sent_total", 2));
+    CHECK_U64(fronted_now(&f, "logagent_sink_dropped_total", ",reason=\"rejected\""), 1);
+    CHECK_U64(fronted_now(&f, "logagent_sink_sent_unverified_total", ""), 0);
+    CHECK_U64(it_stub_requests(f.front), 1);
+
+    free(log);
+    fronted_stop(&f);
+}
+
 static void scenario_otlp_partial_success(void)
 {
     env e;
@@ -35015,6 +35205,11 @@ int main(int argc, char **argv)
              scenario_gcp_counts_the_labels_it_leaves_out);
     test_run("loki settles an answer cut short", scenario_loki_settles_an_answer_cut_short);
     test_run("otlp settles an answer cut short", scenario_otlp_settles_an_answer_cut_short);
+    test_run("a web page is no delivery", scenario_a_web_page_is_no_delivery);
+    test_run("a long web page is no delivery", scenario_a_long_web_page_is_no_delivery);
+    test_run("a foreign answer is unverified", scenario_a_foreign_answer_is_unverified);
+    test_run("otlp reads a partial success that looks like a page",
+             scenario_otlp_a_partial_success_that_looks_like_a_page);
 #if LOGAGENT_HAVE_H2
     test_run("otlp over grpc takes an answer given early",
              scenario_otlp_grpc_takes_an_answer_given_early);

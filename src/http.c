@@ -142,6 +142,21 @@ static void finish(http_client *hc, const http_response *r)
         done(ud, r);
 }
 
+static const char *body_begun(const http_client *hc, size_t *len)
+{
+    const char *p   = hc->in.p + hc->chunk_pos;
+    const char *end = hc->in.p + hc->in.len;
+    if (hc->framing == BODY_CHUNKED && hc->out_body.len) {
+        p   = hc->out_body.p;
+        end = p + hc->out_body.len;
+    } else if (hc->framing == BODY_CHUNKED) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        p              = nl ? nl + 1 : end;
+    }
+    *len = (size_t)(end - p);
+    return p;
+}
+
 static void finish_error(http_client *hc, net_failure why, const char *what)
 {
     if (what != hc->err)
@@ -158,6 +173,8 @@ static void finish_error(http_client *hc, net_failure why, const char *what)
                              .status   = unread ? hc->status : 0,
                              .unread   = unread,
                              .too_long = unread && hc->too_long };
+    if (unread && hc->head_end)
+        r.body = body_begun(hc, &r.body_len);
     finish(hc, &r);
 }
 
@@ -438,15 +455,18 @@ static bool parse_head(http_client *hc)
     if (hc->framing == BODY_UNTIL_CLOSE)
         hc->close_after = true;
 
-    if (hc->framing == BODY_LENGTH && hc->content_length > hc->max_response_bytes) {
-        snprintf(hc->err, sizeof(hc->err), "response body of %zu bytes exceeds the %zu-byte limit",
-                 hc->content_length, hc->max_response_bytes);
-        hc->answered = true;
-        hc->too_long = true;
-        return false;
-    }
-
     hc->chunk_pos = hc->head_end;
+    return true;
+}
+
+static bool length_too_long(http_client *hc)
+{
+    if (hc->framing != BODY_LENGTH || hc->content_length <= hc->max_response_bytes ||
+        hc->in.len == hc->head_end)
+        return false;
+    snprintf(hc->err, sizeof(hc->err), "response body of %zu bytes exceeds the %zu-byte limit",
+             hc->content_length, hc->max_response_bytes);
+    hc->too_long = true;
     return true;
 }
 
@@ -508,6 +528,8 @@ static bool decode_chunked(http_client *hc, bool *complete)
 
         size_t held = hc->on_chunk ? 0 : hc->out_body.len;
         if (held > hc->max_response_bytes || size > hc->max_response_bytes - held) {
+            if (data == n)
+                return true;
             str_copy(hc->err, sizeof(hc->err), "response body too large");
             hc->too_long = true;
             return false;
@@ -689,6 +711,10 @@ static bool process_buffered(http_client *hc, uint32_t seq)
                 continue;
             }
             hc->answered = true;
+        }
+        if (length_too_long(hc)) {
+            finish_error(hc, hc->err_why, hc->err);
+            return false;
         }
 
         try_complete(hc, false);

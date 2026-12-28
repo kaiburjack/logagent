@@ -1748,15 +1748,16 @@ static void gcp_done(void *ud, const http_response *r)
     uint64_t  now = now_mono_ms();
     sink_attempt_done(&gs->ns.base, now);
 
-    bool taken_unread = !r->ok && r->unread && r->status >= 200 && r->status < 300;
-    if (taken_unread) {
-        char said[384];
-        log_warn("sink %s: Cloud Logging took %u entr(ies) with %s; all are counted as written",
-                 gs->ns.base.name, gs->enc_count, http_response_reason(r, said, sizeof(said)));
-        metric_add(gs->ns.base.m.unverified, gs->enc_count);
-    }
+    if (netsink_web_page(&gs->ns, now, r, gs->enc_count))
+        return;
 
+    bool taken_unread = !r->ok && r->unread && r->status >= 200 && r->status < 300;
     if ((r->ok || taken_unread) && r->status >= 200 && r->status < 300) {
+        if (taken_unread || (r->body_len && netsink_body_opens(r) != '{'))
+            netsink_unverified(&gs->ns, r, gs->enc_count);
+        else
+            gs->ns.unverified_said = false;
+
         uint32_t refused = 0;
         if (!taken_unread && r->body_len > 2 && netsink_mentions(r, "error", false)) {
             refused = partial_failures(r);

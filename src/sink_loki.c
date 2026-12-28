@@ -1353,11 +1353,18 @@ static void loki_done(void *ud, const http_response *r)
     uint64_t   now = now_mono_ms();
     sink_attempt_done(&ls->ns.base, now);
 
+    if (netsink_web_page(&ls->ns, now, r, ls->send_count))
+        return;
+
     http_response heard;
     char          heard_text[192];
     r = http_response_heard(r, &heard, heard_text, sizeof(heard_text));
 
     if (r->ok && r->status >= 200 && r->status < 300) {
+        if (r->body_len)
+            netsink_unverified(&ls->ns, r, ls->send_count);
+        else
+            ls->ns.unverified_said = false;
         sink_count_sent(&ls->ns.base, ls->send_count);
         metric_inc(ls->m_batches);
         metric_add(ls->m_bytes, ls->packed.len);

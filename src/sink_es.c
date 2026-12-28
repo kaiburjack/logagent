@@ -654,19 +654,6 @@ static void send_batch(es_sink *es)
     netsink_post(&es->ns, es->path, hdrs, nh, wire, wire_len, es_done);
 }
 
-static const char *body_excerpt(const http_response *r, char *out, size_t cap)
-{
-    size_t n = r->body_len < cap - 1 ? r->body_len : cap - 1;
-    if (n == 0)
-        return "(empty)";
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)r->body[i];
-        out[i]          = (c < 0x20 || c == 0x7f) ? ' ' : (char)c;
-    }
-    out[n] = '\0';
-    return out;
-}
-
 static const char *rejection_hint(const es_sink *es, const http_response *r)
 {
     if (es->gzip && (r->status == 400 || r->status == 406 || r->status == 415))
@@ -708,7 +695,8 @@ static void es_done(void *ud, const http_response *r)
                      "HTTP %d, but the %zu-byte body is not a bulk response for the %u "
                      "document(s) sent -- is something between here and Elasticsearch "
                      "answering instead? It begins: %s",
-                     r->status, r->body_len, encoded, body_excerpt(r, excerpt, sizeof(excerpt)));
+                     r->status, r->body_len, encoded,
+                     netsink_excerpt(r, excerpt, sizeof(excerpt)));
             netsink_retry(&es->ns, now, r->retry_after_ms, why, es->ns.rec_count);
             return;
         }

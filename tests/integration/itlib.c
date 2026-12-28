@@ -2433,7 +2433,7 @@ static void stub_serve(it_stub *s, int lfd)
                 if (write(fd, resp, (size_t)n) != n)
                     break;
                 static char filler[65536];
-                memset(filler, 'x', sizeof(filler));
+                memset(filler, '{', sizeof(filler));
                 while (want) {
                     ssize_t w = write(fd, filler, want < sizeof(filler) ? want : sizeof(filler));
                     if (w <= 0)

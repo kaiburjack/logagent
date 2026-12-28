@@ -319,6 +319,7 @@ typedef struct {
     uint64_t first_added_ms;
     bool     flush_now;
     bool     auth_complained;
+    bool     unverified_said;
 
     uint32_t attempt;
     bool     hurried;
@@ -392,6 +393,10 @@ void netsink_sending(netsink *ns);
 void netsink_post(netsink *ns, const char *path, const http_header *hdrs, size_t nh,
                   const char *body, size_t len, http_done_fn done);
 bool netsink_mentions(const http_response *r, const char *needle, bool any_case);
+const char *netsink_excerpt(const http_response *r, char *out, size_t cap);
+char netsink_body_opens(const http_response *r);
+bool netsink_web_page(netsink *ns, uint64_t now_ms, const http_response *r, uint32_t count);
+void netsink_unverified(netsink *ns, const http_response *r, uint32_t count);
 #endif
 #ifdef LOGAGENT_GRPC_H
 void netsink_call(netsink *ns, const char *method, const char *bearer, const char *msg,

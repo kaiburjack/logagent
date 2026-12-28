@@ -754,6 +754,124 @@ static void test_a_streamed_chunk_is_held_to_the_cap_alone(void)
     }
 }
 
+typedef struct {
+    bool done;
+    bool unread;
+    int  status;
+    char body[32];
+} begun;
+
+static void on_begun(void *ud, const http_response *r)
+{
+    begun *b  = ud;
+    b->done   = true;
+    b->unread = !r->ok && r->unread;
+    b->status = r->status;
+    snprintf(b->body, sizeof(b->body), "%.*s", (int)r->body_len, r->body ? r->body : "");
+}
+
+static bool on_part(void *ud, const char *p, size_t n)
+{
+    (void)ud;
+    (void)p;
+    (void)n;
+    return true;
+}
+
+static bool read_request(evloop *loop, int l, int *fd)
+{
+    char   req[1024];
+    size_t have = 0;
+    for (int k = 0; k < 500; k++) {
+        loop_run_once(loop, 2);
+        if (*fd < 0 && (*fd = accept(l, nullptr, nullptr)) >= 0)
+            (void)fcntl(*fd, F_SETFL, O_NONBLOCK);
+        ssize_t r = *fd < 0 ? 0 : recv(*fd, req + have, sizeof(req) - 1 - have, 0);
+        if (r <= 0)
+            continue;
+        have += (size_t)r;
+        req[have] = '\0';
+        if (strstr(req, "\r\n\r\n"))
+            return true;
+    }
+    return false;
+}
+
+static void test_an_answer_not_read_in_full_shows_how_it_begins(void)
+{
+#define PAGE "<html>as long as it takes to pass the sixty-four bytes this client reads"
+    static char header[70000];
+    memset(header, 'h', sizeof(header) - 1);
+    static const struct {
+        const char *head;
+        const char *body;
+        const char *begins;
+        bool        streamed;
+    } ANSWERS[] = {
+        { "Content-Length: 100000\r\n\r\n", PAGE, "<html>as", false },
+        { "Content-Length: 60\r\n\r\n", "<html>cut short", "<html>cut", false },
+        { "\r\n", PAGE, "<html>as", false },
+        { "Transfer-Encoding: chunked\r\n\r\n", "ffff\r\n" PAGE, "<html>as", false },
+        { "Transfer-Encoding: chunked\r\n\r\nffff\r\n", PAGE, "<html>as", false },
+        { "Transfer-Encoding: chunked\r\n\r\n", "6\r\n<html>\r\nffff\r\nas", "<html>", false },
+        { "Transfer-Encoding: chunked\r\n\r\n", "20\r\n<html>cut short", "<html>cut", false },
+        { "Transfer-Encoding: chunked\r\n\r\n", "20\r\n<html>cut short", "", true },
+        { "X-Long: ", header, "", false },
+    };
+#undef PAGE
+    for (size_t i = 0; i < _Countof(ANSWERS); i++) {
+        uint16_t port = 0;
+        int      l    = listen_at("127.0.0.1", &port);
+        CHECK(l >= 0);
+        if (l < 0)
+            return;
+        (void)fcntl(l, F_SETFL, O_NONBLOCK);
+        evloop      *loop = loop_new();
+        http_config  cfg  = { .host               = "127.0.0.1",
+                              .port               = port,
+                              .request_timeout_ms = 5000,
+                              .max_response_bytes = 64 };
+        http_client *hc   = loop ? http_new(loop, &cfg) : nullptr;
+        CHECK(hc != nullptr);
+        int fd = -1;
+        if (hc) {
+            begun b = { 0 };
+            if (ANSWERS[i].streamed)
+                CHECK(http_request_stream(hc, "GET", "/", nullptr, 0, nullptr, 0, on_part, on_begun,
+                                          &b));
+            else
+                CHECK(http_request(hc, "GET", "/", nullptr, 0, nullptr, 0, on_begun, &b));
+            CHECK(read_request(loop, l, &fd));
+            char head[128];
+            int  n = snprintf(head, sizeof(head), "HTTP/1.1 200 OK\r\n%s", ANSWERS[i].head);
+            CHECK(send(fd, head, (size_t)n, MSG_NOSIGNAL) == n);
+            for (int k = 0; k < 20; k++)
+                loop_run_once(loop, 1);
+            const char *body = ANSWERS[i].body;
+            for (int k = 0; k < 500 && *body && !b.done; k++) {
+                ssize_t w = send(fd, body, strlen(body), MSG_NOSIGNAL);
+                body += w > 0 ? w : 0;
+                loop_run_once(loop, 1);
+            }
+            shutdown(fd, SHUT_WR);
+            for (int k = 0; k < 500 && !b.done; k++)
+                loop_run_once(loop, 2);
+            CHECK(b.done);
+            CHECK(b.unread == !ANSWERS[i].streamed);
+            CHECK_U64((uint64_t)b.status, ANSWERS[i].streamed ? 0 : 200);
+            size_t n_begins = strlen(ANSWERS[i].begins);
+            if (n_begins ? strncmp(b.body, ANSWERS[i].begins, n_begins) != 0 : b.body[0] != '\0')
+                test_failf(__FILE__, __LINE__, "answer %zu begins \"%s\"", i, b.body);
+            http_free(hc);
+        }
+        if (fd >= 0)
+            close(fd);
+        if (loop)
+            loop_free(loop);
+        close(l);
+    }
+}
+
 static void test_a_connect_that_finished_during_a_freeze_is_kept(void)
 {
     uint16_t port = 0;
@@ -1614,6 +1732,8 @@ void suite_conn(void)
              test_an_answer_that_came_during_a_freeze_is_read);
     test_run("conn/a-streamed-chunk-is-held-to-the-cap-alone",
              test_a_streamed_chunk_is_held_to_the_cap_alone);
+    test_run("conn/an-answer-not-read-in-full-shows-how-it-begins",
+             test_an_answer_not_read_in_full_shows_how_it_begins);
     test_run("conn/a-connect-that-finished-during-a-freeze-is-kept",
              test_a_connect_that_finished_during_a_freeze_is_kept);
     test_run("conn/attempts-are-counted-by-how-they-end",
